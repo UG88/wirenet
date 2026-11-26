@@ -85,7 +85,7 @@ impl DockerWatcher {
                     ProtocolType::Both
                 };
 
-                if host_port >= 1024
+                if !is_reserved_infra_port(host_port)
                     && !mappings
                         .iter()
                         .any(|m: &PortMapping| m.port == host_port && m.protocol == proto)
@@ -166,7 +166,7 @@ impl DockerWatcher {
                             _ => ProtocolType::Tcp,
                         };
 
-                        if public_port >= 1024
+                        if !is_reserved_infra_port(public_port)
                             && !mappings
                                 .iter()
                                 .any(|m: &PortMapping| m.port == public_port && m.protocol == proto)
@@ -319,8 +319,14 @@ fn decode_http_response_body(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(body.to_vec())
 }
 
+/// Ports reserved for host SSH, DNS, Panel/Wings, DB/cache, WireNet control, and WireGuard.
+/// Excluded from node game-port blocking so pre-installed Wings/Panel/infra stays reachable.
+pub fn is_reserved_infra_port(port: u16) -> bool {
+    port < 1024 || matches!(port, 2022 | 3306 | 5432 | 6379 | 8080 | 8443 | 9000 | 51820)
+}
+
 pub fn is_game_port(port: u16) -> bool {
-    if matches!(port, 22 | 53 | 80 | 443 | 8080 | 9000 | 51820) {
+    if is_reserved_infra_port(port) {
         return false;
     }
     (25565..=25700).contains(&port)
@@ -344,6 +350,12 @@ mod tests {
         assert!(!is_game_port(80));
         assert!(!is_game_port(51820));
         assert!(!is_game_port(9000));
+        assert!(is_reserved_infra_port(2022));
+        assert!(is_reserved_infra_port(3306));
+        assert!(is_reserved_infra_port(6379));
+        assert!(is_reserved_infra_port(8080));
+        assert!(is_reserved_infra_port(8443));
+        assert!(!is_reserved_infra_port(25565));
     }
 
     #[test]

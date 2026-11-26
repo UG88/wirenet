@@ -509,6 +509,9 @@ pub fn read_kernel_tuning() -> KernelTuningConfig {
 
 pub fn apply_kernel_tuning(cfg: &KernelTuningConfig) -> Result<KernelApplyReport> {
     cfg.validate()?;
+    let _ = crate::net::routing::PolicyRoutingManager::snapshot_sysctls_if_missing(Path::new(
+        crate::net::routing::SYSCTL_BACKUP_PATH,
+    ));
     let mut report = KernelApplyReport::default();
 
     let params: Vec<(&str, String)> = vec![

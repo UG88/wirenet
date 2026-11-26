@@ -5,10 +5,9 @@ use std::sync::Arc;
 use wirenet_daemon::config::{
     NodeConfig, DEFAULT_CONTROL_TOKEN_PATH, DEFAULT_GATEWAY_TUNNEL_IP, DEFAULT_NODE_TUNNEL_IP,
 };
-use wirenet_daemon::net::sys::run_output;
 use wirenet_daemon::node::NodeAgent;
-use wirenet_daemon::ops::setup::SetupManager;
-use wirenet_daemon::ops::{DoctorManager, StatusManager};
+use wirenet_daemon::ops::setup::{PersistedNodeConfig, SetupManager};
+use wirenet_daemon::ops::{DoctorManager, StatusManager, UninstallManager};
 
 #[derive(Parser)]
 #[command(name = "wirenet-node")]
@@ -76,6 +75,11 @@ enum Commands {
     Apply,
     /// Install and enable wirenet-node.service
     InstallService,
+    /// Clean removal of WireNet node services, nftables, policy routes, sysctls, and configs
+    Uninstall {
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+    },
 }
 
 #[tokio::main]
@@ -163,39 +167,21 @@ async fn main() -> Result<()> {
             SetupManager::apply_real_ip_routing()?;
         }
         Some(Commands::InstallService) => {
-            let persisted = SetupManager::load_persisted_node_config();
-            let vip = persisted
-                .as_ref()
-                .map(|p| p.virtual_ip.as_str())
-                .unwrap_or(DEFAULT_NODE_TUNNEL_IP);
-            let nid = persisted
-                .as_ref()
-                .map(|p| p.node_id.as_str())
-                .unwrap_or("node-1");
-            let gw_vip = persisted
-                .as_ref()
-                .map(|p| p.gateway_tunnel_ip.as_str())
-                .unwrap_or(DEFAULT_GATEWAY_TUNNEL_IP);
-
-            let unit = format!(
-                "[Unit]\n\
-                 Description=WireNet Pterodactyl Node Agent\n\
-                 After=network-online.target docker.service\n\
-                 Wants=network-online.target\n\n\
-                 [Service]\n\
-                 Type=simple\n\
-                 ExecStart=/usr/local/bin/wirenet-node run --node-id {nid} --virtual-ip {vip} --gateway {gw_vip}:9000\n\
-                 Restart=always\n\
-                 RestartSec=3\n\
-                 LimitNOFILE=65535\n\n\
-                 [Install]\n\
-                 WantedBy=multi-user.target\n"
-            );
-            std::fs::write("/etc/systemd/system/wirenet-node.service", unit)?;
-            let _ = run_output("systemctl", &["daemon-reload"]);
-            let _ = run_output("systemctl", &["enable", "--now", "wirenet-node.service"]);
+            let persisted =
+                SetupManager::load_persisted_node_config().unwrap_or_else(|| PersistedNodeConfig {
+                    node_id: "node-1".to_string(),
+                    node_name: "Pterodactyl Node 1".to_string(),
+                    gateway_endpoint: String::new(),
+                    gateway_key: String::new(),
+                    virtual_ip: DEFAULT_NODE_TUNNEL_IP.to_string(),
+                    gateway_tunnel_ip: DEFAULT_GATEWAY_TUNNEL_IP.to_string(),
+                    control_port: 9000,
+                    wg_iface: "wg0".to_string(),
+                });
+            SetupManager::install_node_systemd(&persisted)?;
             println!(" [✓] wirenet-node.service installed and started.");
         }
+        Some(Commands::Uninstall { yes }) => UninstallManager::deep_uninstall(yes)?,
     }
 
     Ok(())

@@ -111,6 +111,10 @@ sudo conntrack -L
 
 # Anti-DDoS Shield mode
 sudo wirenet shield strict                     # standard | strict | off
+
+# Cleanly revert WireNet (removes tables, policy routes, WireNet wg0, and restores pre-WireNet sysctls)
+sudo wirenet-node uninstall                    # on Node VPS
+sudo wirenet uninstall                         # on Gateway VPS
 ```
 
 ---

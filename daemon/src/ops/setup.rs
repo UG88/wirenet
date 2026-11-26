@@ -4,6 +4,7 @@ use crate::config::{
 };
 use crate::controller::{NodeInput, Store};
 use crate::gateway::GatewayReconciler;
+use crate::net::routing::{PolicyRoutingManager, SYSCTL_BACKUP_PATH};
 use crate::net::sys::{
     default_wan_iface, detect_role, ensure_token, os_release_pretty, run_output, validate_iface,
     validate_ipv4, validate_ipv4_cidr, validate_wg_key, write_secret_file, HostRole,
@@ -33,6 +34,56 @@ pub struct PersistedNodeConfig {
 
 pub struct SetupManager;
 
+fn validate_setup_target_state(
+    expected: HostRole,
+    existing_role: Option<&str>,
+    node_cfg_exists: bool,
+    db_exists: bool,
+    wirenet_owns_wg: bool,
+    wg_link_exists: bool,
+    wg_iface: &str,
+) -> Result<()> {
+    match expected {
+        HostRole::Gateway => {
+            if existing_role == Some("node") || node_cfg_exists {
+                bail!("this host is already configured as a WireNet Node ({NODE_CONFIG_PATH}); run `wirenet-node uninstall --yes` before setting up a Gateway here");
+            }
+        }
+        HostRole::Node => {
+            if existing_role == Some("gateway") || db_exists {
+                bail!("this host is already configured as a WireNet Gateway ({DEFAULT_DATABASE_PATH}); run `wirenet uninstall --yes` before setting up a Node here");
+            }
+        }
+        HostRole::Unconfigured => {}
+    }
+    if !wirenet_owns_wg && wg_link_exists {
+        bail!("interface `{wg_iface}` already exists on this host and is not managed by WireNet; refusing to overwrite existing tunnel");
+    }
+    Ok(())
+}
+
+fn ensure_safe_setup_target(expected: HostRole, wg_iface: &str) -> Result<()> {
+    let existing_role = fs::read_to_string(ROLE_FILE_PATH)
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let wirenet_owns_wg = Path::new(ROLE_FILE_PATH).exists()
+        || Path::new("/etc/wireguard/gateway_private.key").exists()
+        || Path::new("/etc/wireguard/node_private.key").exists()
+        || Path::new(DEFAULT_WG_CONF_PATH).exists();
+    let wg_link_exists = run_output("ip", &["link", "show", "dev", wg_iface])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    validate_setup_target_state(
+        expected,
+        existing_role.as_deref(),
+        Path::new(NODE_CONFIG_PATH).exists(),
+        Path::new(DEFAULT_DATABASE_PATH).exists(),
+        wirenet_owns_wg,
+        wg_link_exists,
+        wg_iface,
+    )
+}
+
 impl SetupManager {
     pub fn setup_gateway(
         wan_iface: Option<&str>,
@@ -60,6 +111,7 @@ impl SetupManager {
             }
         }
         let shield = ShieldProfile::parse(shield_mode)?;
+        ensure_safe_setup_target(HostRole::Gateway, DEFAULT_WG_IFACE)?;
         let detected_wan = wan_iface.map(str::to_string).or_else(default_wan_iface);
 
         println!("==========================================================");
@@ -69,6 +121,7 @@ impl SetupManager {
 
         fs::create_dir_all("/etc/wirenet").context("creating /etc/wirenet")?;
         fs::create_dir_all("/etc/wireguard").context("creating /etc/wireguard")?;
+        let _ = PolicyRoutingManager::snapshot_sysctls_if_missing(Path::new(SYSCTL_BACKUP_PATH));
         fs::write(ROLE_FILE_PATH, "gateway\n").context("writing /etc/wirenet/role")?;
 
         let store = Store::open(Path::new(DEFAULT_DATABASE_PATH))?;
@@ -132,6 +185,7 @@ impl SetupManager {
         validate_ipv4(virtual_ip)?;
         validate_ipv4(gateway_tunnel_ip)?;
         let gw_key = validate_wg_key(gateway_key)?;
+        ensure_safe_setup_target(HostRole::Node, DEFAULT_WG_IFACE)?;
         let endpoint = if gateway.contains(':') {
             gateway.trim().to_string()
         } else {
@@ -145,6 +199,7 @@ impl SetupManager {
 
         fs::create_dir_all("/etc/wirenet").context("creating /etc/wirenet")?;
         fs::create_dir_all("/etc/wireguard").context("creating /etc/wireguard")?;
+        let _ = PolicyRoutingManager::snapshot_sysctls_if_missing(Path::new(SYSCTL_BACKUP_PATH));
         fs::write(ROLE_FILE_PATH, "node\n").context("writing /etc/wirenet/role")?;
 
         if let Some(tok) = control_token.filter(|t| !t.trim().is_empty()) {
@@ -401,12 +456,13 @@ impl SetupManager {
             fs::write("/etc/systemd/system/wirenet-gateway.service", unit)
                 .context("writing wirenet-gateway.service")?;
             let _ = run_output("systemctl", &["daemon-reload"]);
-            let _ = run_output("systemctl", &["enable", "--now", "wirenet-gateway.service"]);
+            let _ = run_output("systemctl", &["enable", "wirenet-gateway.service"]);
+            let _ = run_output("systemctl", &["restart", "wirenet-gateway.service"]);
         }
         Ok(())
     }
 
-    fn install_node_systemd(cfg: &PersistedNodeConfig) -> Result<()> {
+    pub fn install_node_systemd(cfg: &PersistedNodeConfig) -> Result<()> {
         let bin = if Path::new("/usr/local/bin/wirenet-node").exists() {
             "/usr/local/bin/wirenet-node"
         } else {
@@ -431,12 +487,62 @@ impl SetupManager {
             fs::write("/etc/systemd/system/wirenet-node.service", unit)
                 .context("writing wirenet-node.service")?;
             let _ = run_output("systemctl", &["daemon-reload"]);
-            let _ = run_output("systemctl", &["enable", "--now", "wirenet-node.service"]);
+            let _ = run_output("systemctl", &["enable", "wirenet-node.service"]);
+            let _ = run_output("systemctl", &["restart", "wirenet-node.service"]);
         }
         Ok(())
     }
 
     pub fn default_gateway_cidr() -> &'static str {
         DEFAULT_GATEWAY_TUNNEL_CIDR
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_setup_target_safety_guards() {
+        assert!(validate_setup_target_state(
+            HostRole::Gateway,
+            Some("node"),
+            true,
+            false,
+            true,
+            true,
+            "wg0"
+        )
+        .is_err());
+        assert!(validate_setup_target_state(
+            HostRole::Node,
+            Some("gateway"),
+            false,
+            true,
+            true,
+            true,
+            "wg0"
+        )
+        .is_err());
+        assert!(validate_setup_target_state(
+            HostRole::Node,
+            None,
+            false,
+            false,
+            false,
+            true,
+            "wg0"
+        )
+        .is_err());
+        assert!(validate_setup_target_state(
+            HostRole::Node,
+            Some("node"),
+            true,
+            false,
+            true,
+            true,
+            "wg0"
+        )
+        .is_ok());
     }
 }

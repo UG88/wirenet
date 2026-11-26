@@ -1,6 +1,6 @@
 use crate::config::DEFAULT_WG_IFACE;
 use crate::net::firewall::FirewallEngine;
-use crate::net::routing::PolicyRoutingManager;
+use crate::net::routing::{PolicyRoutingManager, SYSCTL_BACKUP_PATH};
 use crate::net::sys::run_output;
 use anyhow::{bail, Result};
 use std::io::{self, IsTerminal, Write};
@@ -42,6 +42,10 @@ impl UninstallManager {
         FirewallEngine::remove_table("wirenet_gateway");
         FirewallEngine::remove_table("wirenet_node");
         let _ = PolicyRoutingManager::teardown_node_policy_routing(100, 0x1);
+        let restored = PolicyRoutingManager::restore_sysctls_from(Path::new(SYSCTL_BACKUP_PATH));
+        if restored > 0 {
+            println!(" [✓] Restored {restored} pre-WireNet sysctl setting(s).");
+        }
 
         let wirenet_owns_wg = Path::new("/etc/wirenet/role").exists()
             || Path::new("/etc/wireguard/gateway_private.key").exists()
