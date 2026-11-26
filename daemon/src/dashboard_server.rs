@@ -1,40 +1,97 @@
-use crate::controller::{BanInput, MappingInput, NodeInput, ServerInput, StateView, Store};
-use crate::net::telemetry::{SystemTelemetry, TelemetryCollector};
+use crate::config::{DEFAULT_WG_CONF_PATH, DEFAULT_WG_IFACE};
+use crate::controller::{
+    AuditEvent, BanInput, MappingInput, MappingUpdateInput, NodeInput, NodeUpdateInput,
+    ServerInput, ServerUpdateInput, StateView, Store,
+};
+use crate::gateway::GatewayReconciler;
+use crate::net::firewall::{CustomFirewallRule, FirewallEngine, ShieldCustomConfig};
+use crate::net::sys::{
+    apply_kernel_tuning, compute_cpu_percent, list_wan_ipv4s, os_release_pretty,
+    pbkdf2_hmac_sha256, primary_src_ip, random_hex, read_cpu_sample, read_host_uptime_secs,
+    read_kernel_tuning, read_load_avg, read_mem_mb, read_root_disk_gb, resolve_bin, run_checked,
+    sha256_hex, tail_file_lines, validate_ipv4, write_secret_file, CpuSample, KernelTuningConfig,
+};
+use crate::net::telemetry::{
+    read_protection_status, scan_real_connections, scan_source_ip_stats, SystemTelemetry,
+    TelemetryCollector,
+};
+use crate::net::ShieldProfile;
+use crate::ops::doctor::{DoctorManager, DoctorReport};
+use crate::protocol::{NodeRemoteAction, NodeTelemetrySnapshot};
 use anyhow::{bail, Context, Result};
 use axum::{
-    extract::{Path as AxumPath, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{Html, IntoResponse},
+    extract::{ConnectInfo, Path as AxumPath, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Html, IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
-use rand::RngCore;
+use bytes::Bytes;
+use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
-    net::SocketAddr,
-    path::Path,
+    collections::{HashMap, VecDeque},
+    convert::Infallible,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     process::Command,
     sync::Arc,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
+
+const SESSION_COOKIE_NAME: &str = "wirenet_session";
+const SESSION_TTL_SECS: i64 = 43_200; // 12 hours
+const PBKDF2_ITERS: u32 = 120_000;
+const INDEX_HTML: &str = include_str!("dashboard_ui.html");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SystemLogEntry {
     pub timestamp: String,
-    pub level: String, // "INFO", "WARN", "ERROR", "SECURITY", "KERNEL", "MINECRAFT"
-    pub source: String, // "DAEMON", "KERNEL", "MINECRAFT", "CONSOLE"
+    pub level: String,
+    pub source: String,
     pub message: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredAdminPassword {
+    username: String,
+    salt_hex: String,
+    hash_hex: String,
+    iterations: u32,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    allow_token_web_login: bool,
+}
+
+#[derive(Default)]
+struct LoginAttemptBucket {
+    failures: u32,
+    locked_until: Option<Instant>,
 }
 
 #[derive(Clone)]
 struct AppState {
     store: Store,
-    token: String,
+    database_path: PathBuf,
+    wg_conf_path: PathBuf,
+    token_file: Option<PathBuf>,
+    token: Arc<RwLock<String>>,
     telemetry: Arc<Mutex<TelemetryCollector>>,
     logs: Arc<Mutex<VecDeque<SystemLogEntry>>>,
+    shield_events: Arc<Mutex<VecDeque<SystemLogEntry>>>,
+    login_limiter: Arc<Mutex<HashMap<IpAddr, LoginAttemptBucket>>>,
+    gateway_cpu: Arc<Mutex<Option<CpuSample>>>,
 }
 
 #[derive(Deserialize)]
@@ -52,11 +109,46 @@ pub struct CommandOutput {
     pub duration_ms: u64,
 }
 
+#[derive(Serialize)]
+pub struct MutationResult {
+    pub ok: bool,
+    pub reconciled: bool,
+    pub detail: String,
+}
+
+#[derive(Deserialize)]
+pub struct ShieldInput {
+    pub mode: String,
+    pub custom: Option<ShieldCustomConfig>,
+}
+
+#[derive(Deserialize, Default)]
+struct ForceDeleteInput {
+    #[serde(default)]
+    force: bool,
+}
+
 #[derive(Deserialize)]
 pub struct DropConnectionInput {
     pub client_ip: String,
     pub client_port: u16,
     pub protocol: String,
+    #[serde(default)]
+    pub ban_ip: bool,
+    pub ban_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DropIpInput {
+    client_ip: String,
+    #[serde(default)]
+    ban_ip: bool,
+    ban_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FirewallRuleToggleInput {
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -76,89 +168,306 @@ pub struct McRconInput {
 #[derive(Deserialize)]
 pub struct LogQuery {
     pub level: Option<String>,
+    pub source: Option<String>,
     pub limit: Option<usize>,
 }
 
-pub async fn serve(store: Store, listen: SocketAddr, token: String) -> Result<()> {
-    let telemetry = Arc::new(Mutex::new(TelemetryCollector::new("wg0")));
+#[derive(Deserialize)]
+pub struct BanApiInput {
+    pub ip: String,
+    pub mapping_id: Option<String>,
+    pub reason: String,
+    pub expires_in_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct LoginInput {
+    token: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PasswordUpdateInput {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    enabled: Option<bool>,
+    allow_token_web_login: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct SuggestPortQuery {
+    public_ip: String,
+    preferred: Option<u16>,
+    protocol: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AssignPortInput {
+    node_id: String,
+    container_name: String,
+    backend_port: u16,
+    protocol: String,
+    public_ip: String,
+    public_port: Option<u16>,
+    mapping_id: Option<String>,
+    customer_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NodeCommandApiInput {
+    action: String,
+    source: Option<String>,
+    lines: Option<usize>,
+    tuning: Option<KernelTuningConfig>,
+}
+
+#[derive(Serialize)]
+struct OptimizationsView {
+    shield_mode: String,
+    shield_custom: ShieldCustomConfig,
+    whitelist_ips: Vec<String>,
+    wg_mtu: u16,
+    gateway_ips: Vec<String>,
+    kernel_tuning: KernelTuningConfig,
+}
+
+#[derive(Deserialize)]
+struct ApplyOptimizationsInput {
+    kernel_tuning: KernelTuningConfig,
+    wg_mtu: Option<u16>,
+    #[serde(default)]
+    apply_to_nodes: bool,
+}
+
+#[derive(Deserialize)]
+struct WhitelistInput {
+    ips: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct DashboardSnapshot {
+    telemetry: SystemTelemetry,
+    state: StateView,
+    gateway_host: NodeTelemetrySnapshot,
+    logs: Vec<SystemLogEntry>,
+    shield_logs: Vec<SystemLogEntry>,
+    optimizations: OptimizationsView,
+}
+
+enum AuthActor {
+    Bearer,
+    Session {
+        username: String,
+        token_hash: String,
+    },
+}
+
+impl AuthActor {
+    fn label(&self) -> String {
+        match self {
+            Self::Bearer => "api.bearer".to_string(),
+            Self::Session { username, .. } => format!("web:{username}"),
+        }
+    }
+}
+
+pub fn build_router(
+    store: Store,
+    database_path: PathBuf,
+    wg_conf_path: PathBuf,
+    token: String,
+) -> Router {
+    build_router_with_token_file(store, database_path, wg_conf_path, token, None)
+}
+
+pub fn build_router_with_token_file(
+    store: Store,
+    database_path: PathBuf,
+    wg_conf_path: PathBuf,
+    token: String,
+    token_file: Option<PathBuf>,
+) -> Router {
+    let app = create_app_state(store, database_path, wg_conf_path, token, token_file);
+    router_from_state(app)
+}
+
+fn create_app_state(
+    store: Store,
+    database_path: PathBuf,
+    wg_conf_path: PathBuf,
+    token: String,
+    token_file: Option<PathBuf>,
+) -> AppState {
+    let telemetry = Arc::new(Mutex::new(TelemetryCollector::new(DEFAULT_WG_IFACE)));
+    let ts = current_time_string();
     let mut initial_logs = VecDeque::with_capacity(500);
     initial_logs.push_back(SystemLogEntry {
-        timestamp: current_time_string(),
+        timestamp: ts.clone(),
         level: "INFO".to_string(),
         source: "DAEMON".to_string(),
-        message: "WireNet Kernel Ingress Engine initialized successfully.".to_string(),
+        message: "WireNet Control Plane initialized (Kernel nftables + WireGuard).".to_string(),
     });
-    initial_logs.push_back(SystemLogEntry {
-        timestamp: current_time_string(),
+    let mut initial_shield = VecDeque::with_capacity(300);
+    initial_shield.push_back(SystemLogEntry {
+        timestamp: ts,
         level: "INFO".to_string(),
-        source: "DAEMON".to_string(),
-        message: "Pure Linux DNAT & Symmetric Return Policy Active (Zero-Proxy)".to_string(),
+        source: "SHIELD".to_string(),
+        message: format!(
+            "Kernel Shield & Firewall monitor armed (profile: {}).",
+            store.get_shield_mode().as_str()
+        ),
     });
-    let logs = Arc::new(Mutex::new(initial_logs));
 
-    let app = Router::new()
+    AppState {
+        store,
+        database_path,
+        wg_conf_path,
+        token_file,
+        token: Arc::new(RwLock::new(token)),
+        telemetry,
+        logs: Arc::new(Mutex::new(initial_logs)),
+        shield_events: Arc::new(Mutex::new(initial_shield)),
+        login_limiter: Arc::new(Mutex::new(HashMap::new())),
+        gateway_cpu: Arc::new(Mutex::new(read_cpu_sample())),
+    }
+}
+
+fn router_from_state(app: AppState) -> Router {
+    Router::new()
         .route("/", get(index))
         .route("/api/health", get(health))
+        .route("/api/auth/session", get(auth_session_handler))
+        .route("/api/auth/login", post(auth_login_handler))
+        .route("/api/auth/logout", post(auth_logout_handler))
+        .route("/api/auth/revoke-all", post(auth_revoke_all_handler))
+        .route("/api/auth/sessions", get(auth_sessions_list_handler))
+        .route("/api/auth/password", post(auth_password_handler))
+        .route("/api/auth/rotate-token", post(auth_rotate_token_handler))
+        .route("/api/stream", get(stream_handler))
+        .route("/api/snapshot", get(snapshot_handler))
         .route("/api/telemetry", get(telemetry_handler))
-        .route("/api/state", get(state))
+        .route("/api/state", get(state_handler))
+        .route("/api/apply", post(apply_handler))
+        .route("/api/shield", post(set_shield_handler))
+        .route(
+            "/api/firewall/rules",
+            get(list_firewall_rules).post(upsert_firewall_rule),
+        )
+        .route("/api/firewall/rules/:id/toggle", post(toggle_firewall_rule))
+        .route("/api/firewall/rules/:id/delete", post(delete_firewall_rule))
+        .route("/api/firewall/logs", get(firewall_logs_handler))
+        .route("/api/optimizations", get(get_optimizations_handler))
+        .route(
+            "/api/optimizations/apply",
+            post(apply_optimizations_handler),
+        )
+        .route("/api/optimizations/whitelist", post(set_whitelist_handler))
+        .route("/api/doctor", get(doctor_handler))
+        .route("/api/audit", get(audit_handler))
         .route("/api/nodes", post(create_node))
+        .route("/api/nodes/:id/update", post(update_node_handler))
+        .route("/api/nodes/:id/delete", post(delete_node))
+        .route("/api/nodes/:id/command", post(node_command_handler))
+        .route("/api/nodes/:id/onboarding", get(node_onboarding_handler))
         .route("/api/servers", post(create_server))
+        .route("/api/servers/:id/update", post(update_server_handler))
+        .route("/api/servers/:id/delete", post(delete_server_handler))
         .route("/api/mappings", post(create_mapping))
+        .route("/api/mappings/:id/update", post(update_mapping_handler))
         .route("/api/mappings/:id/enable", post(enable_mapping))
         .route("/api/mappings/:id/disable", post(disable_mapping))
+        .route("/api/mappings/:id/delete", post(delete_mapping))
+        .route("/api/ports/suggest", get(suggest_port_handler))
+        .route("/api/ports/assign", post(assign_port_handler))
         .route("/api/bans", post(create_ban))
         .route("/api/bans/:id/delete", post(delete_ban))
         .route("/api/logs", get(logs_handler))
         .route("/api/commands/exec", post(exec_command_handler))
         .route("/api/connections/drop", post(drop_connection_handler))
+        .route(
+            "/api/connections/drop-ip",
+            post(drop_ip_connections_handler),
+        )
         .route("/api/minecraft/status", get(minecraft_status_handler))
         .route("/api/minecraft/rcon", post(minecraft_rcon_handler))
         .route("/api/packets/sniff", get(sniff_packets_handler))
-        .with_state(AppState {
-            store,
-            token,
-            telemetry,
-            logs,
-        });
+        .layer(middleware::from_fn(security_headers_middleware))
+        .with_state(app)
+}
 
+pub async fn serve(
+    store: Store,
+    database_path: PathBuf,
+    listen: SocketAddr,
+    token: String,
+) -> Result<()> {
+    serve_with_token_file(store, database_path, listen, token, None).await
+}
+
+pub async fn serve_with_token_file(
+    store: Store,
+    database_path: PathBuf,
+    listen: SocketAddr,
+    token: String,
+    token_file: Option<PathBuf>,
+) -> Result<()> {
+    let state = create_app_state(
+        store,
+        database_path,
+        PathBuf::from(DEFAULT_WG_CONF_PATH),
+        token,
+        token_file,
+    );
+    tokio::spawn(run_shield_monitor(state.clone()));
+    let app = router_from_state(state);
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .context("binding dashboard listener")?;
-    axum::serve(listener, app)
-        .await
-        .context("running dashboard")
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .context("running dashboard")
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_sse = req.uri().path() == "/api/stream";
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if !is_sse {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, max-age=0"),
+        );
+    }
+    headers.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ),
+    );
+    resp
 }
 
 pub fn load_token(path: &Path) -> Result<String> {
-    let token = std::fs::read_to_string(path)
-        .with_context(|| format!("reading dashboard token {}", path.display()))?;
-    let token = token.trim().to_owned();
-    if token.len() < 32 {
-        bail!("dashboard token must contain at least 32 characters");
-    }
-    Ok(token)
+    crate::net::sys::load_token(path)
 }
 
 pub fn create_token(path: &Path) -> Result<String> {
-    if path.exists() {
-        bail!(
-            "refusing to overwrite existing dashboard token {}",
-            path.display()
-        );
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    std::fs::write(path, format!("{token}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(token)
+    crate::net::sys::create_token(path)
 }
 
 pub fn validate_listen(listen: SocketAddr, allow_remote: bool) -> Result<()> {
@@ -177,7 +486,7 @@ pub fn install_service(
     validate_listen(listen, allow_remote)?;
     let unit = format!(
         "[Unit]\n\
-         Description=WireNet optional dashboard\n\
+         Description=WireNet Control Center Dashboard\n\
          After=network-online.target\n\
          Wants=network-online.target\n\n\
          [Service]\n\
@@ -185,9 +494,7 @@ pub fn install_service(
          ExecStart=/usr/local/bin/wirenet dashboard serve --database {} --token-file {} --listen {}{}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
-         NoNewPrivileges=true\n\
-         PrivateTmp=true\n\
-         ProtectHome=true\n\n\
+         LimitNOFILE=65535\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n",
         database.display(),
@@ -197,85 +504,1235 @@ pub fn install_service(
     );
     std::fs::write("/etc/systemd/system/wirenet-dashboard.service", unit)
         .context("writing dashboard unit")?;
-    run_systemctl(&["daemon-reload"])
+    run_checked("systemctl", &["daemon-reload"])?;
+    Ok(())
 }
 
 pub fn set_enabled(enabled: bool) -> Result<()> {
     if enabled {
-        run_systemctl(&["enable", "--now", "wirenet-dashboard.service"])
+        run_checked(
+            "systemctl",
+            &["enable", "--now", "wirenet-dashboard.service"],
+        )?;
     } else {
-        run_systemctl(&["disable", "--now", "wirenet-dashboard.service"])
-    }
-}
-
-pub fn service_status() -> Result<String> {
-    let out = Command::new("systemctl")
-        .args(["is-active", "wirenet-dashboard.service"])
-        .output()
-        .context("checking dashboard service")?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn run_systemctl(args: &[&str]) -> Result<()> {
-    let out = Command::new("systemctl")
-        .args(args)
-        .output()
-        .context("running systemctl")?;
-    if !out.status.success() {
-        bail!(
-            "systemctl {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        run_checked(
+            "systemctl",
+            &["disable", "--now", "wirenet-dashboard.service"],
+        )?;
     }
     Ok(())
 }
 
+pub fn service_status() -> Result<String> {
+    let out =
+        crate::net::sys::run_output("systemctl", &["is-active", "wirenet-dashboard.service"])?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+async fn try_reconcile(app: &AppState) -> (bool, String) {
+    let has_gw_key = Path::new("/etc/wireguard/gateway_private.key").exists();
+    if !has_gw_key && !app.wg_conf_path.exists() {
+        return (
+            false,
+            "Saved in desired state (Gateway WireGuard not initialized on this host yet)"
+                .to_string(),
+        );
+    }
+    let store = app.store.clone();
+    let wg_conf = app.wg_conf_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        GatewayReconciler::apply_desired_state(&store, &wg_conf, None)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(count)) => (
+            true,
+            format!("Applied atomically to kernel nftables & wg0 ({count} active mappings)"),
+        ),
+        Ok(Err(e)) => (
+            false,
+            format!("Desired state saved; kernel apply skipped/failed: {e:#}"),
+        ),
+        Err(e) => (false, format!("Desired state saved; worker error: {e}")),
+    }
+}
+
 async fn index() -> Html<&'static str> {
-    Html(INDEX)
+    Html(INDEX_HTML)
 }
 
 async fn health() -> &'static str {
     "ok"
 }
 
+fn client_ip_from_headers_and_req(headers: &HeaderMap, req_ip: Option<IpAddr>) -> IpAddr {
+    if let Some(ip) = req_ip {
+        return ip;
+    }
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for pair in raw.split(';') {
+        let (k, v) = pair.trim().split_once('=')?;
+        if k.trim() == name {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn session_cookie_header(sid: &str, max_age: i64) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+async fn authorize_request(
+    headers: &HeaderMap,
+    app: &AppState,
+    require_csrf: bool,
+) -> ApiResult<AuthActor> {
+    if let Some(bearer) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        let master = app.token.read().await;
+        if !bearer.is_empty() && bool::from(bearer.as_bytes().ct_eq(master.as_bytes())) {
+            return Ok(AuthActor::Bearer);
+        }
+    }
+
+    if let Some(raw_sid) = extract_cookie(headers, SESSION_COOKIE_NAME) {
+        let sid_hash = sha256_hex(raw_sid.as_bytes());
+        if let Ok(Some(sess)) = app.store.lookup_valid_session(&sid_hash) {
+            if require_csrf {
+                let csrf = headers
+                    .get("x-wirenet-csrf")
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or("");
+                if csrf.is_empty() || !bool::from(csrf.as_bytes().ct_eq(sess.csrf_token.as_bytes()))
+                {
+                    return Err(ApiError(
+                        StatusCode::FORBIDDEN,
+                        "missing or invalid CSRF token".into(),
+                    ));
+                }
+            }
+            return Ok(AuthActor::Session {
+                username: sess.username,
+                token_hash: sess.token_hash,
+            });
+        }
+    }
+
+    Err(ApiError(
+        StatusCode::UNAUTHORIZED,
+        "dashboard authentication required".into(),
+    ))
+}
+
+fn auth_policy(app: &AppState) -> (Option<StoredAdminPassword>, bool, bool, bool) {
+    let stored = app
+        .store
+        .get_setting_json::<StoredAdminPassword>("admin_auth_json")
+        .filter(|s| !s.hash_hex.is_empty());
+    let has_password = stored.is_some();
+    let password_login_enabled = stored.as_ref().map(|s| s.enabled).unwrap_or(false);
+    let allow_token_web_login = if password_login_enabled {
+        stored
+            .as_ref()
+            .map(|s| s.allow_token_web_login)
+            .unwrap_or(true)
+    } else {
+        true
+    };
+    (
+        stored,
+        has_password,
+        password_login_enabled,
+        allow_token_web_login,
+    )
+}
+
+async fn auth_session_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> Json<serde_json::Value> {
+    let (stored, has_password, password_login_enabled, allow_token_web_login) = auth_policy(&app);
+
+    if let Some(raw_sid) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        let sid_hash = sha256_hex(raw_sid.as_bytes());
+        if let Ok(Some(sess)) = app.store.lookup_valid_session(&sid_hash) {
+            return Json(serde_json::json!({
+                "authenticated": true,
+                "username": sess.username,
+                "csrf_token": sess.csrf_token,
+                "has_password": has_password,
+                "password_login_enabled": password_login_enabled,
+                "allow_token_web_login": allow_token_web_login,
+                "configured_username": stored.map(|s| s.username),
+            }));
+        }
+    }
+    Json(serde_json::json!({
+        "authenticated": false,
+        "has_password": has_password,
+        "password_login_enabled": password_login_enabled,
+        "allow_token_web_login": allow_token_web_login,
+    }))
+}
+
+async fn auth_login_handler(
+    headers: HeaderMap,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    State(app): State<AppState>,
+    Json(input): Json<LoginInput>,
+) -> Response {
+    let remote_ip = client_ip_from_headers_and_req(&headers, connect.map(|c| c.0.ip()));
+    let (stored_opt, _has_password, password_login_enabled, allow_token_web_login) =
+        auth_policy(&app);
+
+    {
+        let mut lim = app.login_limiter.lock().await;
+        if let Some(bucket) = lim.get(&remote_ip) {
+            if let Some(until) = bucket.locked_until {
+                let now = Instant::now();
+                if until > now {
+                    let wait = until.duration_since(now).as_secs().max(1);
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(serde_json::json!({
+                            "error": format!("Too many failed sign-in attempts. Retry in {wait}s."),
+                            "retry_after_secs": wait,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        lim.retain(|_, b| b.failures > 0 || b.locked_until.is_some());
+    }
+
+    let mut authed_user: Option<String> = None;
+
+    if let Some(tok) = input
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !allow_token_web_login {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Dashboard token web sign-in is disabled by policy. Sign in with Operator Username and Password." })),
+            )
+                .into_response();
+        }
+        let master = app.token.read().await;
+        if bool::from(tok.as_bytes().ct_eq(master.as_bytes())) {
+            authed_user = Some("admin (token)".to_string());
+        }
+    } else if let Some(pass) = input.password.as_deref() {
+        if !password_login_enabled {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Operator password login is disabled. Sign in with the Dashboard Token or enable Operator Password login." })),
+            )
+                .into_response();
+        }
+        let user = input.username.as_deref().unwrap_or("admin").trim();
+        if let Some(stored) = stored_opt {
+            if user == stored.username {
+                let derived = pbkdf2_hmac_sha256(
+                    pass.as_bytes(),
+                    stored.salt_hex.as_bytes(),
+                    stored.iterations,
+                );
+                let derived_hex: String = derived.iter().map(|b| format!("{b:02x}")).collect();
+                if bool::from(derived_hex.as_bytes().ct_eq(stored.hash_hex.as_bytes())) {
+                    authed_user = Some(stored.username);
+                }
+            }
+        }
+    }
+
+    let Some(username) = authed_user else {
+        let mut wait_secs = 0u64;
+        {
+            let mut lim = app.login_limiter.lock().await;
+            let bucket = lim.entry(remote_ip).or_default();
+            bucket.failures = bucket.failures.saturating_add(1);
+            if bucket.failures >= 5 {
+                wait_secs = if bucket.failures >= 10 { 300 } else { 60 };
+                bucket.locked_until = Some(Instant::now() + Duration::from_secs(wait_secs));
+            }
+        }
+        log_event(
+            &app,
+            "SECURITY",
+            "AUTH",
+            &format!("Failed dashboard sign-in attempt from {remote_ip}"),
+        )
+        .await;
+        let msg = if wait_secs > 0 {
+            format!("Invalid credentials. Rate limited for {wait_secs}s.")
+        } else {
+            "Invalid dashboard token or operator credentials.".to_string()
+        };
+        return (
+            if wait_secs > 0 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::UNAUTHORIZED
+            },
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    };
+
+    app.login_limiter.lock().await.remove(&remote_ip);
+    let sid = random_hex(32);
+    let sid_hash = sha256_hex(sid.as_bytes());
+    let csrf = random_hex(16);
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .chars()
+        .take(120)
+        .collect::<String>();
+
+    if let Err(e) = app.store.create_session(
+        &sid_hash,
+        &username,
+        &csrf,
+        &ua,
+        &remote_ip.to_string(),
+        SESSION_TTL_SECS,
+    ) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Session persistence failed: {e}") })),
+        )
+            .into_response();
+    }
+
+    log_event(
+        &app,
+        "INFO",
+        "AUTH",
+        &format!("Operator {username} signed in from {remote_ip}"),
+    )
+    .await;
+
+    let mut resp = Json(serde_json::json!({
+        "ok": true,
+        "username": username,
+        "csrf_token": csrf,
+        "expires_in_secs": SESSION_TTL_SECS,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie_header(&sid, SESSION_TTL_SECS),
+    );
+    resp
+}
+
+async fn auth_logout_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Response> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    if let AuthActor::Session { token_hash, .. } = &actor {
+        let _ = app.store.delete_session(token_hash);
+    }
+    log_event(
+        &app,
+        "INFO",
+        "AUTH",
+        &format!("{} signed out", actor.label()),
+    )
+    .await;
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, session_cookie_header("", 0));
+    Ok(resp)
+}
+
+async fn auth_revoke_all_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let count = app.store.delete_all_sessions().map_err(ApiError::from)?;
+    log_event(
+        &app,
+        "SECURITY",
+        "AUTH",
+        &format!(
+            "{} revoked {count} active browser session(s)",
+            actor.label()
+        ),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "ok": true, "revoked": count })))
+}
+
+async fn auth_sessions_list_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<Vec<crate::controller::DashboardSessionView>>> {
+    authorize_request(&headers, &app, false).await?;
+    Ok(Json(app.store.list_sessions().map_err(ApiError::from)?))
+}
+
+async fn auth_password_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<PasswordUpdateInput>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let existing = app
+        .store
+        .get_setting_json::<StoredAdminPassword>("admin_auth_json")
+        .filter(|s| !s.hash_hex.is_empty());
+
+    // Toggle-only update without changing password
+    if input.password.is_empty()
+        && (input.enabled.is_some() || input.allow_token_web_login.is_some())
+    {
+        let Some(mut stored) = existing else {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "configure an operator username and password before toggling login options".into(),
+            ));
+        };
+        if let Some(en) = input.enabled {
+            stored.enabled = en;
+            if !en {
+                stored.allow_token_web_login = true;
+            }
+        }
+        if let Some(allow_tok) = input.allow_token_web_login {
+            if !allow_tok && !stored.enabled {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "cannot disable Dashboard Token web sign-in while Operator Password login is disabled".into(),
+                ));
+            }
+            stored.allow_token_web_login = allow_tok;
+        }
+        app.store
+            .set_setting_json("admin_auth_json", &stored, &actor.label())
+            .map_err(ApiError::from)?;
+        log_event(
+            &app,
+            "SECURITY",
+            "AUTH",
+            &format!(
+                "{} updated login toggles (password_enabled={}, token_web_login={})",
+                actor.label(),
+                stored.enabled,
+                stored.allow_token_web_login
+            ),
+        )
+        .await;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "has_password": true,
+            "password_login_enabled": stored.enabled,
+            "allow_token_web_login": stored.allow_token_web_login,
+        })));
+    }
+
+    if input.password.is_empty() {
+        let _ = app.store.set_setting("admin_auth_json", "", &actor.label());
+        log_event(
+            &app,
+            "SECURITY",
+            "AUTH",
+            &format!("{} removed operator password credentials", actor.label()),
+        )
+        .await;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "has_password": false,
+            "password_login_enabled": false,
+            "allow_token_web_login": true,
+        })));
+    }
+
+    let user = input.username.trim();
+    if user.is_empty()
+        || user.len() > 48
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "username must be 1-48 ASCII letters, digits, '_' or '-'".into(),
+        ));
+    }
+    if input.password.len() < 10 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "password must be at least 10 characters".into(),
+        ));
+    }
+    let salt_hex = random_hex(16);
+    let hash = pbkdf2_hmac_sha256(input.password.as_bytes(), salt_hex.as_bytes(), PBKDF2_ITERS);
+    let hash_hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let enabled = input.enabled.unwrap_or(true);
+    let allow_tok = if enabled {
+        input.allow_token_web_login.unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map(|e| e.allow_token_web_login)
+                .unwrap_or(true)
+        })
+    } else {
+        true
+    };
+    app.store
+        .set_setting_json(
+            "admin_auth_json",
+            &StoredAdminPassword {
+                username: user.to_string(),
+                salt_hex,
+                hash_hex,
+                iterations: PBKDF2_ITERS,
+                enabled,
+                allow_token_web_login: allow_tok,
+            },
+            &actor.label(),
+        )
+        .map_err(ApiError::from)?;
+    log_event(
+        &app,
+        "SECURITY",
+        "AUTH",
+        &format!("{} updated operator password for {user}", actor.label()),
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "has_password": true,
+        "password_login_enabled": enabled,
+        "allow_token_web_login": allow_tok,
+    })))
+}
+
+async fn auth_rotate_token_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let new_token = random_hex(32);
+    if let Some(path) = &app.token_file {
+        write_secret_file(path, &format!("{new_token}\n")).map_err(ApiError::from)?;
+    }
+    {
+        let mut guard = app.token.write().await;
+        *guard = new_token.clone();
+    }
+    let revoked = match &actor {
+        AuthActor::Session { token_hash, .. } => app
+            .store
+            .delete_other_sessions(token_hash)
+            .map_err(ApiError::from)?,
+        AuthActor::Bearer => app.store.delete_all_sessions().map_err(ApiError::from)?,
+    };
+    log_event(
+        &app,
+        "SECURITY",
+        "AUTH",
+        &format!(
+            "{} rotated master dashboard token (revoked {revoked} other session(s))",
+            actor.label()
+        ),
+    )
+    .await;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "token": new_token, "revoked": revoked }),
+    ))
+}
+
+async fn collect_gateway_host_snapshot(app: &AppState) -> NodeTelemetrySnapshot {
+    let cpu_percent = if let Some(curr) = read_cpu_sample() {
+        let mut prev_g = app.gateway_cpu.lock().await;
+        let pct = prev_g
+            .as_ref()
+            .map(|p| compute_cpu_percent(p, &curr))
+            .unwrap_or(0.0);
+        *prev_g = Some(curr);
+        pct
+    } else {
+        0.0
+    };
+    let (mem_used_mb, mem_total_mb) = read_mem_mb();
+    let (disk_used_gb, disk_total_gb) = read_root_disk_gb();
+    let prot = read_protection_status(None);
+    NodeTelemetrySnapshot {
+        os_name: os_release_pretty(),
+        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime_secs: read_host_uptime_secs(),
+        cpu_percent,
+        load_avg: read_load_avg(),
+        mem_used_mb,
+        mem_total_mb,
+        disk_used_gb,
+        disk_total_gb,
+        wg_rx_bytes: 0,
+        wg_tx_bytes: 0,
+        wg_handshake_ago: String::new(),
+        nft_accept_pkts: 0,
+        nft_drop_direct_pkts: 0,
+        conntrack_count: prot.conntrack_count,
+        conntrack_max: prot.conntrack_max,
+        kernel_tuning: read_kernel_tuning(),
+    }
+}
+
+fn current_optimizations(app: &AppState) -> OptimizationsView {
+    let wan_iface = app.store.get_setting("wan_iface").ok().flatten();
+    OptimizationsView {
+        shield_mode: app.store.get_shield_mode().as_str().to_string(),
+        shield_custom: app.store.get_shield_custom(),
+        whitelist_ips: app.store.get_whitelist_ips(),
+        wg_mtu: app.store.get_wg_mtu().unwrap_or(1420),
+        gateway_ips: list_wan_ipv4s(wan_iface.as_deref()),
+        kernel_tuning: app
+            .store
+            .get_kernel_tuning_desired()
+            .unwrap_or_else(read_kernel_tuning),
+    }
+}
+
+async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
+    let _ = app.store.prune_expired_bans();
+    let st = app.store.state().map_err(ApiError::from)?;
+    let tracked_ports: Vec<u16> = st
+        .mappings
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.public_port)
+        .collect();
+    let mut collector = app.telemetry.lock().await;
+    let tele = collector.collect(&tracked_ports, Some(&st.shield_mode));
+    drop(collector);
+
+    let logs: Vec<SystemLogEntry> = {
+        let g = app.logs.lock().await;
+        g.iter()
+            .rev()
+            .take(80)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    };
+    let shield_logs: Vec<SystemLogEntry> = {
+        let g = app.shield_events.lock().await;
+        g.iter()
+            .rev()
+            .take(100)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    };
+    let gateway_host = collect_gateway_host_snapshot(app).await;
+    let optimizations = current_optimizations(app);
+    Ok(DashboardSnapshot {
+        telemetry: tele,
+        state: st,
+        gateway_host,
+        logs,
+        shield_logs,
+        optimizations,
+    })
+}
+
+async fn snapshot_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<DashboardSnapshot>> {
+    authorize_request(&headers, &app, false).await?;
+    Ok(Json(build_snapshot(&app).await?))
+}
+
+async fn stream_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    authorize_request(&headers, &app, false).await?;
+    let stream = stream::unfold(app, |app| async move {
+        let ev = match build_snapshot(&app).await {
+            Ok(snap) => Event::default()
+                .event("snapshot")
+                .json_data(&snap)
+                .unwrap_or_else(|_| Event::default().event("error").data("encode failed")),
+            Err(e) => Event::default().event("error").data(e.1),
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Some((Ok(ev), app))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
 async fn telemetry_handler(
     headers: HeaderMap,
     State(app): State<AppState>,
 ) -> ApiResult<Json<SystemTelemetry>> {
-    authorize(&headers, &app)?;
-    let mapped_ports: Vec<u16> = app
+    authorize_request(&headers, &app, false).await?;
+    let (mapped_ports, shield_mode) = app
         .store
         .state()
         .map(|s| {
-            s.mappings
+            let ports = s
+                .mappings
                 .into_iter()
                 .filter(|m| m.enabled)
                 .map(|m| m.public_port)
-                .collect()
+                .collect();
+            (ports, Some(s.shield_mode))
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|_| (Vec::new(), None));
 
     let mut collector = app.telemetry.lock().await;
-    let tele = collector.collect(&mapped_ports);
+    let tele = collector.collect(&mapped_ports, shield_mode.as_deref());
     Ok(Json(tele))
 }
 
-async fn state(headers: HeaderMap, State(app): State<AppState>) -> ApiResult<Json<StateView>> {
-    authorize(&headers, &app)?;
+async fn state_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<StateView>> {
+    authorize_request(&headers, &app, false).await?;
+    let _ = app.store.prune_expired_bans();
     Ok(Json(app.store.state().map_err(ApiError::from)?))
+}
+
+async fn doctor_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<DoctorReport>> {
+    authorize_request(&headers, &app, false).await?;
+    let db = app.database_path.clone();
+    let report = tokio::task::spawn_blocking(move || DoctorManager::collect_report(&db))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(report))
+}
+
+async fn audit_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<Vec<AuditEvent>>> {
+    authorize_request(&headers, &app, false).await?;
+    let events = app.store.query_audit_events(150).map_err(ApiError::from)?;
+    Ok(Json(events))
+}
+
+async fn apply_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        if reconciled { "INFO" } else { "WARN" },
+        "KERNEL",
+        &format!("{detail} ({})", actor.label()),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: reconciled,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn set_shield_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<ShieldInput>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let profile = ShieldProfile::parse(&input.mode).map_err(ApiError::from)?;
+    let custom = match input.custom {
+        Some(c) => {
+            c.validate().map_err(ApiError::from)?;
+            c
+        }
+        None => ShieldCustomConfig::from_profile(profile),
+    };
+    app.store
+        .set_shield_mode(profile, &actor.label())
+        .map_err(ApiError::from)?;
+    app.store
+        .set_setting_json("shield_custom", &custom, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "SECURITY",
+        "SHIELD",
+        &format!("Shield set to {} ({detail})", profile.as_str()),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn get_optimizations_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<OptimizationsView>> {
+    authorize_request(&headers, &app, false).await?;
+    Ok(Json(current_optimizations(&app)))
+}
+
+async fn list_firewall_rules(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<Vec<CustomFirewallRule>>> {
+    authorize_request(&headers, &app, false).await?;
+    Ok(Json(app.store.get_firewall_rules()))
+}
+
+async fn upsert_firewall_rule(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<CustomFirewallRule>,
+) -> ApiResult<(StatusCode, Json<MutationResult>)> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let id = input.id.trim().to_string();
+    let desc = format!(
+        "{} {} {}{}",
+        input.action.trim().to_uppercase(),
+        input.source_cidr.trim(),
+        input.protocol.trim().to_uppercase(),
+        input
+            .public_port
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default()
+    );
+    app.store
+        .upsert_firewall_rule(input, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "SECURITY",
+        "FIREWALL",
+        &format!("Rule [{id}] {desc} ({detail})"),
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(MutationResult {
+            ok: true,
+            reconciled,
+            detail,
+        }),
+    ))
+}
+
+async fn toggle_firewall_rule(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<FirewallRuleToggleInput>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    app.store
+        .toggle_firewall_rule(&id, input.enabled, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "SECURITY",
+        "FIREWALL",
+        &format!(
+            "{} firewall rule [{id}] ({detail})",
+            if input.enabled { "Enabled" } else { "Disabled" }
+        ),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn delete_firewall_rule(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    app.store
+        .remove_firewall_rule(&id, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "WARN",
+        "FIREWALL",
+        &format!("Deleted firewall rule [{id}] ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn firewall_logs_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Query(query): Query<LogQuery>,
+) -> ApiResult<Json<Vec<SystemLogEntry>>> {
+    authorize_request(&headers, &app, false).await?;
+    let limit = query.limit.unwrap_or(150).min(400);
+    let level_filter = query
+        .level
+        .unwrap_or_else(|| "ALL".to_string())
+        .to_uppercase();
+    let evs = app.shield_events.lock().await;
+    let mut out: Vec<SystemLogEntry> = evs
+        .iter()
+        .filter(|e| level_filter == "ALL" || e.level.to_uppercase() == level_filter)
+        .rev()
+        .take(limit)
+        .cloned()
+        .collect();
+    out.reverse();
+    Ok(Json(out))
+}
+
+async fn set_whitelist_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<WhitelistInput>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let mut cleaned = Vec::new();
+    for ip in &input.ips {
+        let parsed = validate_ipv4(ip).map_err(ApiError::from)?;
+        let s = parsed.to_string();
+        if !cleaned.contains(&s) {
+            cleaned.push(s);
+        }
+    }
+    app.store
+        .set_setting_json("whitelist_ips", &cleaned, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "SECURITY",
+        "FIREWALL",
+        &format!("Updated trusted IPv4 whitelist ({} IPs)", cleaned.len()),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn apply_optimizations_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<ApplyOptimizationsInput>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    input.kernel_tuning.validate().map_err(ApiError::from)?;
+    if let Some(mtu) = input.wg_mtu {
+        if !(1280..=1500).contains(&mtu) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "wg_mtu must be between 1280 and 1500".into(),
+            ));
+        }
+        app.store
+            .set_setting("wg_mtu", &mtu.to_string(), &actor.label())
+            .map_err(ApiError::from)?;
+    }
+    app.store
+        .set_setting_json("kernel_tuning", &input.kernel_tuning, &actor.label())
+        .map_err(ApiError::from)?;
+
+    let kt = input.kernel_tuning.clone();
+    let gw_report = tokio::task::spawn_blocking(move || apply_kernel_tuning(&kt))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(ApiError::from)?;
+
+    let (_reconciled, wg_detail) = try_reconcile(&app).await;
+    let mut text = format!(
+        "Gateway kernel tuning: {} applied, {} skipped.\nApplied: {}\nSkipped: {}\nWireGuard: {}",
+        gw_report.applied.len(),
+        gw_report.skipped.len(),
+        gw_report.applied.join(", "),
+        if gw_report.skipped.is_empty() {
+            "none".to_string()
+        } else {
+            gw_report.skipped.join("; ")
+        },
+        wg_detail
+    );
+
+    if input.apply_to_nodes {
+        let st = app.store.state().map_err(ApiError::from)?;
+        for hb in st.node_heartbeats.into_iter().filter(|h| h.online) {
+            let (ok, out) = dispatch_node_command(
+                &app,
+                &hb.node_id,
+                NodeRemoteAction::ApplyTuning {
+                    tuning: input.kernel_tuning.clone(),
+                },
+                &actor.label(),
+            )
+            .await;
+            text.push_str(&format!(
+                "\n\n--- Node {} ({}) ---\n{}",
+                hb.node_id,
+                if ok { "OK" } else { "WARN" },
+                out
+            ));
+        }
+    }
+
+    log_event(
+        &app,
+        "INFO",
+        "OPTIMIZER",
+        &format!(
+            "{} applied kernel tuning (nodes={})",
+            actor.label(),
+            input.apply_to_nodes
+        ),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "report": text,
+    })))
 }
 
 async fn create_node(
     headers: HeaderMap,
     State(app): State<AppState>,
     Json(input): Json<NodeInput>,
-) -> ApiResult<StatusCode> {
-    authorize(&headers, &app)?;
+) -> ApiResult<(StatusCode, Json<MutationResult>)> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let id = input.id.clone();
     app.store
-        .add_node(input, "dashboard")
+        .add_node(input, &actor.label())
         .map_err(ApiError::from)?;
-    Ok(StatusCode::CREATED)
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "INFO",
+        "CONTROLLER",
+        &format!("Enrolled node {id} ({detail})"),
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(MutationResult {
+            ok: true,
+            reconciled,
+            detail,
+        }),
+    ))
+}
+
+async fn update_node_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<NodeUpdateInput>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    app.store
+        .update_node(&id, input, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "INFO",
+        "CONTROLLER",
+        &format!("Updated node {id} ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+fn parse_optional_force(body: &[u8]) -> Result<bool> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(false);
+    }
+    let parsed: ForceDeleteInput = serde_json::from_slice(body)?;
+    Ok(parsed.force)
+}
+
+async fn delete_node(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let force = parse_optional_force(&body).map_err(ApiError::from)?;
+    app.store
+        .remove_node_with_force(&id, force, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "WARN",
+        "CONTROLLER",
+        &format!("Removed node {id} force={force} ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn dispatch_node_command(
+    app: &AppState,
+    node_id: &str,
+    action: NodeRemoteAction,
+    actor: &str,
+) -> (bool, String) {
+    let cmd_id = format!("cmd-{}", random_hex(8));
+    if let Err(e) = app
+        .store
+        .enqueue_node_command(&cmd_id, node_id, &action, actor)
+    {
+        return (false, format!("Failed queueing command: {e:#}"));
+    }
+
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(Some(rec)) = app.store.get_node_command(&cmd_id) {
+            if rec.status == "done" {
+                return (true, rec.output);
+            }
+            if rec.status == "error" {
+                return (false, rec.output);
+            }
+        }
+    }
+    (
+        false,
+        format!("Timed out waiting 6s for node {node_id} response (ensure node agent is online)."),
+    )
+}
+
+async fn node_command_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<NodeCommandApiInput>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let action = match input.action.as_str() {
+        "reconcile" => NodeRemoteAction::Reconcile,
+        "self_check" => NodeRemoteAction::SelfCheck,
+        "fetch_logs" => NodeRemoteAction::FetchLogs {
+            source: input.source.unwrap_or_else(|| "agent".to_string()),
+            lines: input.lines.unwrap_or(100),
+        },
+        "apply_tuning" => {
+            let tuning = input.tuning.ok_or_else(|| {
+                ApiError(StatusCode::BAD_REQUEST, "tuning payload required".into())
+            })?;
+            tuning.validate().map_err(ApiError::from)?;
+            NodeRemoteAction::ApplyTuning { tuning }
+        }
+        other => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported node action {other:?}"),
+            ))
+        }
+    };
+    let (ok, output) = dispatch_node_command(&app, &id, action, &actor.label()).await;
+    log_event(
+        &app,
+        if ok { "INFO" } else { "WARN" },
+        "NODE",
+        &format!("Remote action on {id} -> ok={ok}"),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "ok": ok, "output": output })))
+}
+
+async fn node_onboarding_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    authorize_request(&headers, &app, false).await?;
+    let st = app.store.state().map_err(ApiError::from)?;
+    let node = st
+        .nodes
+        .into_iter()
+        .find(|n| n.id == id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("node {id} not found")))?;
+    let gw_ip = primary_src_ip()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "<GATEWAY_PUBLIC_IP>".to_string());
+    let gw_pub = std::fs::read_to_string("/etc/wireguard/gateway_public.key")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "<GATEWAY_WG_PUBKEY>".to_string());
+    let ctrl_tok = std::fs::read_to_string(crate::config::DEFAULT_CONTROL_TOKEN_PATH)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "<CONTROL_TOKEN>".to_string());
+    let install_command = format!(
+        "wirenet-node setup --gateway {gw_ip}:51820 --gateway-key \"{gw_pub}\" --virtual-ip {} --node-id {} --name \"{}\" --token \"{ctrl_tok}\"",
+        node.tunnel_ip, node.id, node.name
+    );
+    Ok(Json(
+        serde_json::json!({ "install_command": install_command }),
+    ))
 }
 
 async fn create_server(
@@ -283,71 +1740,392 @@ async fn create_server(
     State(app): State<AppState>,
     Json(input): Json<ServerInput>,
 ) -> ApiResult<StatusCode> {
-    authorize(&headers, &app)?;
+    let actor = authorize_request(&headers, &app, true).await?;
+    let id = input.id.clone();
     app.store
-        .add_server(input, "dashboard")
+        .add_server(input, &actor.label())
         .map_err(ApiError::from)?;
+    log_event(
+        &app,
+        "INFO",
+        "CONTROLLER",
+        &format!("Registered server {id}"),
+    )
+    .await;
     Ok(StatusCode::CREATED)
+}
+
+async fn update_server_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<ServerUpdateInput>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    app.store
+        .update_server(&id, input, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "INFO",
+        "CONTROLLER",
+        &format!("Updated server {id} ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn delete_server_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let force = parse_optional_force(&body).map_err(ApiError::from)?;
+    app.store
+        .remove_server(&id, force, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "WARN",
+        "CONTROLLER",
+        &format!("Deleted server {id} force={force}"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn suggest_port_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Query(query): Query<SuggestPortQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    authorize_request(&headers, &app, false).await?;
+    let proto = query.protocol.unwrap_or_else(|| "tcp".to_string());
+    let preferred = query.preferred.unwrap_or(25565);
+    let suggested = app
+        .store
+        .suggest_free_public_port(&query.public_ip, preferred, &proto)
+        .map_err(ApiError::from)?;
+    Ok(Json(serde_json::json!({
+        "public_ip": query.public_ip.trim(),
+        "suggested_port": suggested,
+        "protocol": proto.to_ascii_lowercase(),
+    })))
+}
+
+async fn assign_port_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<AssignPortInput>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let state = app.store.state().map_err(ApiError::from)?;
+    let proto = input.protocol.trim().to_ascii_lowercase();
+    let ptero_key = input.container_name.trim().to_string();
+    if ptero_key.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "container_name is required".into(),
+        ));
+    }
+
+    let server_id = if let Some(existing_srv) = state
+        .servers
+        .iter()
+        .find(|s| s.node_id == input.node_id && s.pterodactyl_id == ptero_key)
+    {
+        existing_srv.id.clone()
+    } else {
+        let mut idx = state.servers.len() + 1;
+        let short: String = ptero_key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(10)
+            .collect();
+        let mut candidate = format!("srv-{}-{short}", input.node_id);
+        while state.servers.iter().any(|s| s.id == candidate) {
+            idx += 1;
+            candidate = format!("srv-{}-{idx}", input.node_id);
+        }
+        app.store
+            .add_server(
+                ServerInput {
+                    id: candidate.clone(),
+                    node_id: input.node_id.clone(),
+                    customer_id: input.customer_id.unwrap_or_else(|| "auto".to_string()),
+                    pterodactyl_id: ptero_key.clone(),
+                },
+                &actor.label(),
+            )
+            .map_err(ApiError::from)?;
+        candidate
+    };
+
+    let public_port = match input.public_port.filter(|&p| p > 0) {
+        Some(p) => p,
+        None => app
+            .store
+            .suggest_free_public_port(&input.public_ip, input.backend_port, &proto)
+            .map_err(ApiError::from)?,
+    };
+
+    let mut map_id = input
+        .mapping_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("map-{}-{proto}-{public_port}", input.node_id));
+    while state.mappings.iter().any(|m| m.id == map_id) {
+        map_id = format!("{map_id}-{}", random_hex(2));
+    }
+
+    app.store
+        .add_mapping(
+            MappingInput {
+                id: map_id.clone(),
+                server_id: server_id.clone(),
+                public_ip: input.public_ip.trim().to_string(),
+                public_port,
+                backend_port: input.backend_port,
+                protocol: proto.clone(),
+            },
+            &actor.label(),
+        )
+        .map_err(ApiError::from)?;
+
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "INFO",
+        "CONTROLLER",
+        &format!(
+            "Auto-assigned {map_id}: {}:{} -> {} ({}:{}/{proto})",
+            input.public_ip.trim(),
+            public_port,
+            server_id,
+            input.node_id,
+            input.backend_port
+        ),
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "ok": true,
+            "reconciled": reconciled,
+            "detail": detail,
+            "mapping_id": map_id,
+            "server_id": server_id,
+            "public_ip": input.public_ip.trim(),
+            "public_port": public_port,
+            "backend_port": input.backend_port,
+            "protocol": proto,
+        })),
+    ))
 }
 
 async fn create_mapping(
     headers: HeaderMap,
     State(app): State<AppState>,
     Json(input): Json<MappingInput>,
-) -> ApiResult<StatusCode> {
-    authorize(&headers, &app)?;
+) -> ApiResult<(StatusCode, Json<MutationResult>)> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let id = input.id.clone();
     app.store
-        .add_mapping(input, "dashboard")
+        .add_mapping(input, &actor.label())
         .map_err(ApiError::from)?;
-    Ok(StatusCode::CREATED)
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "INFO",
+        "CONTROLLER",
+        &format!("Created mapping {id} ({detail})"),
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(MutationResult {
+            ok: true,
+            reconciled,
+            detail,
+        }),
+    ))
+}
+
+async fn update_mapping_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<MappingUpdateInput>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    app.store
+        .update_mapping(&id, input, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "INFO",
+        "CONTROLLER",
+        &format!("Updated mapping {id} ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
 }
 
 async fn enable_mapping(
     headers: HeaderMap,
     State(app): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> ApiResult<StatusCode> {
-    authorize(&headers, &app)?;
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
     app.store
-        .toggle_mapping(&id, true, "dashboard")
+        .toggle_mapping(&id, true, &actor.label())
         .map_err(ApiError::from)?;
-    Ok(StatusCode::NO_CONTENT)
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "INFO",
+        "CONTROLLER",
+        &format!("Enabled mapping {id} ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
 }
 
 async fn disable_mapping(
     headers: HeaderMap,
     State(app): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> ApiResult<StatusCode> {
-    authorize(&headers, &app)?;
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
     app.store
-        .toggle_mapping(&id, false, "dashboard")
+        .toggle_mapping(&id, false, &actor.label())
         .map_err(ApiError::from)?;
-    Ok(StatusCode::NO_CONTENT)
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "WARN",
+        "CONTROLLER",
+        &format!("Disabled mapping {id} ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn delete_mapping(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    app.store
+        .remove_mapping(&id, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "WARN",
+        "CONTROLLER",
+        &format!("Deleted mapping {id} ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
 }
 
 async fn create_ban(
     headers: HeaderMap,
     State(app): State<AppState>,
-    Json(input): Json<BanInput>,
-) -> ApiResult<StatusCode> {
-    authorize(&headers, &app)?;
+    Json(input): Json<BanApiInput>,
+) -> ApiResult<(StatusCode, Json<MutationResult>)> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let expires_at = input.expires_in_secs.map(|s| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+            + s as i64
+    });
+    let banned_ip = input.ip.clone();
     app.store
-        .add_ban(input, "dashboard")
+        .add_ban(
+            BanInput {
+                ip: input.ip,
+                mapping_id: input.mapping_id,
+                reason: input.reason,
+                expires_at,
+            },
+            &actor.label(),
+        )
         .map_err(ApiError::from)?;
-    Ok(StatusCode::CREATED)
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "SECURITY",
+        "SHIELD",
+        &format!("Banned IP {banned_ip} ({detail})"),
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(MutationResult {
+            ok: true,
+            reconciled,
+            detail,
+        }),
+    ))
 }
 
 async fn delete_ban(
     headers: HeaderMap,
     State(app): State<AppState>,
     AxumPath(id): AxumPath<i64>,
-) -> ApiResult<StatusCode> {
-    authorize(&headers, &app)?;
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
     app.store
-        .remove_ban(id, "dashboard")
+        .remove_ban(id, &actor.label())
         .map_err(ApiError::from)?;
-    Ok(StatusCode::NO_CONTENT)
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "INFO",
+        "SHIELD",
+        &format!("Removed ban #{id} ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
 }
 
 async fn logs_handler(
@@ -355,14 +2133,57 @@ async fn logs_handler(
     State(app): State<AppState>,
     Query(query): Query<LogQuery>,
 ) -> ApiResult<Json<Vec<SystemLogEntry>>> {
-    authorize(&headers, &app)?;
-    let logs = app.logs.lock().await;
-    let limit = query.limit.unwrap_or(100).min(500);
+    authorize_request(&headers, &app, false).await?;
+    let limit = query.limit.unwrap_or(150).min(500);
     let level_filter = query
         .level
         .unwrap_or_else(|| "ALL".to_string())
         .to_uppercase();
+    let source = query.source.unwrap_or_else(|| "events".to_string());
 
+    if source == "gateway" || source == "dashboard" {
+        let log_path = if source == "gateway" {
+            Path::new("/var/log/wirenet-gw.log")
+        } else {
+            Path::new("/var/log/wirenet-dash.log")
+        };
+        let mut lines = tail_file_lines(log_path, limit);
+        if lines.is_empty() {
+            let unit = if source == "gateway" {
+                "wirenet-gateway"
+            } else {
+                "wirenet-dashboard"
+            };
+            if let Ok(out) = crate::net::sys::run_output(
+                "journalctl",
+                &["-u", unit, "--no-pager", "-n", &limit.to_string()],
+            ) {
+                lines = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+            }
+        }
+        let mapped = lines
+            .into_iter()
+            .map(|msg| SystemLogEntry {
+                timestamp: current_time_string(),
+                level: if msg.contains("ERROR") {
+                    "ERROR".into()
+                } else if msg.contains("WARN") {
+                    "WARN".into()
+                } else {
+                    "INFO".into()
+                },
+                source: source.to_uppercase(),
+                message: msg,
+            })
+            .filter(|e| level_filter == "ALL" || e.level == level_filter)
+            .collect();
+        return Ok(Json(mapped));
+    }
+
+    let logs = app.logs.lock().await;
     let mut filtered: Vec<SystemLogEntry> = logs
         .iter()
         .filter(|e| level_filter == "ALL" || e.level.to_uppercase() == level_filter)
@@ -374,83 +2195,199 @@ async fn logs_handler(
     Ok(Json(filtered))
 }
 
+/// Validates and runs bounded allowlisted console operations + Minecraft RCON (no raw `sh -c`).
+pub fn resolve_console_command(raw: &str) -> Result<ConsoleAction> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("empty command");
+    }
+    if trimmed.eq_ignore_ascii_case("help") || trimmed == "?" {
+        return Ok(ConsoleAction::Help);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("mc:")
+        .or_else(|| trimmed.strip_prefix("rcon:"))
+    {
+        return Ok(ConsoleAction::Rcon(rest.trim().to_string()));
+    }
+
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    match parts.as_slice() {
+        ["wirenet", "status"] => Ok(ConsoleAction::Wirenet(vec!["status".into()])),
+        ["wirenet", "doctor"] => Ok(ConsoleAction::Wirenet(vec!["doctor".into()])),
+        ["wirenet", "apply"] => Ok(ConsoleAction::Wirenet(vec!["apply".into()])),
+        ["wirenet", "shield", mode] => {
+            ShieldProfile::parse(mode)?;
+            Ok(ConsoleAction::Wirenet(vec![
+                "shield".into(),
+                (*mode).to_string(),
+            ]))
+        }
+        ["wirenet", "controller", "show"] => {
+            Ok(ConsoleAction::Wirenet(vec!["controller".into(), "show".into()]))
+        }
+        ["wirenet", "ping", host] => Ok(ConsoleAction::Wirenet(vec![
+            "ping".into(),
+            (*host).to_string(),
+        ])),
+        ["wirenet", "ping", host, port] => {
+            let _: u16 = port.parse().context("invalid port")?;
+            Ok(ConsoleAction::Wirenet(vec![
+                "ping".into(),
+                (*host).to_string(),
+                (*port).to_string(),
+            ]))
+        }
+        ["conntrack", "-L"] => Ok(ConsoleAction::System("conntrack", vec!["-L".into()])),
+        ["nft", "list", "ruleset"] => Ok(ConsoleAction::System(
+            "nft",
+            vec!["list".into(), "ruleset".into()],
+        )),
+        ["nft", "list", "counters", "table", "inet", tbl]
+            if matches!(*tbl, "wirenet_gateway" | "wirenet_node") =>
+        {
+            Ok(ConsoleAction::System(
+                "nft",
+                vec![
+                    "list".into(),
+                    "counters".into(),
+                    "table".into(),
+                    "inet".into(),
+                    (*tbl).to_string(),
+                ],
+            ))
+        }
+        ["ip", "rule", "show"] => Ok(ConsoleAction::System(
+            "ip",
+            vec!["rule".into(), "show".into()],
+        )),
+        ["ip", "route", "show", "table", "100"] => Ok(ConsoleAction::System(
+            "ip",
+            vec![
+                "route".into(),
+                "show".into(),
+                "table".into(),
+                "100".into(),
+            ],
+        )),
+        ["wg", "show"] => Ok(ConsoleAction::System("wg", vec!["show".into()])),
+        _ => bail!(
+            "unsupported console command {trimmed:?}. Type `help` for safe diagnostic commands or prefix with `mc:` for RCON."
+        ),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConsoleAction {
+    Help,
+    Rcon(String),
+    Wirenet(Vec<String>),
+    System(&'static str, Vec<String>),
+}
+
 async fn exec_command_handler(
     headers: HeaderMap,
     State(app): State<AppState>,
     Json(input): Json<CommandInput>,
 ) -> ApiResult<Json<CommandOutput>> {
-    authorize(&headers, &app)?;
+    authorize_request(&headers, &app, true).await?;
     let start = Instant::now();
     let cmd = input.command.trim();
 
-    // Check if it's an RCON command
-    if cmd.starts_with("mc:")
-        || cmd.starts_with("rcon:")
-        || (input.password.is_some() && !cmd.is_empty())
+    if input.password.is_some() && !cmd.starts_with("wirenet ") && !cmd.eq_ignore_ascii_case("help")
     {
         let rcon_cmd = cmd
             .strip_prefix("mc:")
             .or_else(|| cmd.strip_prefix("rcon:"))
             .unwrap_or(cmd)
             .trim();
-        let host = input.host.as_deref().unwrap_or("127.0.0.1");
-        let port = input.port.unwrap_or(25575);
-        let pass = input.password.as_deref().unwrap_or("");
-
-        match crate::protocol::minecraft::exec_rcon(
-            host,
-            port,
-            pass,
+        return run_rcon_console(
+            &app,
+            input.host.as_deref(),
+            input.port,
+            input.password.as_deref(),
             rcon_cmd,
-            Duration::from_secs(4),
+            start,
         )
-        .await
-        {
-            Ok(output) => {
-                let duration_ms = start.elapsed().as_millis() as u64;
-                log_event(
-                    &app,
-                    "INFO",
-                    "MINECRAFT",
-                    &format!("RCON [{host}:{port}]: {rcon_cmd}"),
-                )
-                .await;
-                return Ok(Json(CommandOutput {
-                    success: true,
-                    output,
-                    duration_ms,
-                }));
-            }
-            Err(e) => {
-                let duration_ms = start.elapsed().as_millis() as u64;
-                log_event(
-                    &app,
-                    "WARN",
-                    "MINECRAFT",
-                    &format!("RCON error [{host}:{port}]: {e:#}"),
-                )
-                .await;
-                return Ok(Json(CommandOutput {
-                    success: false,
-                    output: format!("RCON Error: {e:#}"),
-                    duration_ms,
-                }));
-            }
-        }
+        .await;
     }
 
-    // Execute system / WireNet CLI command
-    #[cfg(unix)]
-    let out = Command::new("sh").args(["-c", cmd]).output();
-    #[cfg(windows)]
-    let out = Command::new("cmd").args(["/C", cmd]).output();
+    let action = match resolve_console_command(cmd) {
+        Ok(a) => a,
+        Err(e) => {
+            return Ok(Json(CommandOutput {
+                success: false,
+                output: e.to_string(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            }))
+        }
+    };
 
+    match action {
+        ConsoleAction::Help => Ok(Json(CommandOutput {
+            success: true,
+            output: concat!(
+                "Available WireNet Console Commands:\n",
+                "  wirenet status               Show live tunnel, peers, players, and firewall counters\n",
+                "  wirenet doctor               Run non-destructive 7-point kernel diagnostics\n",
+                "  wirenet apply                Reconcile desired state into nftables + WireGuard\n",
+                "  wirenet shield <mode>        Set DDoS shield (standard | strict | off)\n",
+                "  wirenet controller show      Print nodes, servers, mappings, and bans\n",
+                "  wirenet ping <host> [port]   Probe Minecraft Java SLP / Bedrock RakNet server\n",
+                "  wg show                      Show WireGuard interfaces and peer handshakes\n",
+                "  nft list ruleset             Inspect active nftables tables and counters\n",
+                "  conntrack -L                 List active kernel conntrack sessions\n",
+                "  ip rule show                 Inspect policy routing rules\n",
+                "  ip route show table 100      Inspect Node return routing table 100\n",
+                "  mc: <command>                Execute Minecraft RCON command (e.g. mc: list)\n"
+            )
+            .to_string(),
+            duration_ms: start.elapsed().as_millis() as u64,
+        })),
+        ConsoleAction::Rcon(rcon_cmd) => {
+            run_rcon_console(
+                &app,
+                input.host.as_deref(),
+                input.port,
+                input.password.as_deref(),
+                &rcon_cmd,
+                start,
+            )
+            .await
+        }
+        ConsoleAction::Wirenet(mut args) => {
+            if matches!(
+                args.first().map(String::as_str),
+                Some("status" | "controller" | "shield")
+            ) {
+                args.push("--database".into());
+                args.push(app.database_path.to_string_lossy().to_string());
+            }
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wirenet"));
+            run_bounded_command(&app, cmd, exe, args, start).await
+        }
+        ConsoleAction::System(bin_name, args) => {
+            let bin = resolve_bin(bin_name);
+            run_bounded_command(&app, cmd, bin, args, start).await
+        }
+    }
+}
+
+async fn run_bounded_command(
+    app: &AppState,
+    display_cmd: &str,
+    bin: PathBuf,
+    args: Vec<String>,
+    start: Instant,
+) -> ApiResult<Json<CommandOutput>> {
+    let task = tokio::task::spawn_blocking(move || Command::new(bin).args(&args).output());
+    let timed = tokio::time::timeout(Duration::from_secs(5), task).await;
     let duration_ms = start.elapsed().as_millis() as u64;
-    match out {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+
+    match timed {
+        Ok(Ok(Ok(o))) => {
+            let mut output = String::from_utf8_lossy(&o.stdout).to_string();
             let stderr = String::from_utf8_lossy(&o.stderr).to_string();
-            let mut output = stdout;
             if !stderr.is_empty() {
                 if !output.is_empty() {
                     output.push('\n');
@@ -458,29 +2395,80 @@ async fn exec_command_handler(
                 output.push_str(&stderr);
             }
             if output.is_empty() && o.status.success() {
-                output = "Command executed successfully (no output).".to_string();
+                output = "Command completed cleanly (no output).".to_string();
             }
-
-            let log_lvl = if o.status.success() { "INFO" } else { "WARN" };
             log_event(
-                &app,
-                log_lvl,
+                app,
+                if o.status.success() { "INFO" } else { "WARN" },
                 "CONSOLE",
-                &format!("Executed `{cmd}` ({duration_ms}ms)"),
+                &format!("Executed `{display_cmd}` ({duration_ms}ms)"),
             )
             .await;
-
             Ok(Json(CommandOutput {
                 success: o.status.success(),
                 output,
                 duration_ms,
             }))
         }
+        Ok(Ok(Err(e))) => Ok(Json(CommandOutput {
+            success: false,
+            output: format!("Failed to spawn command: {e:#}"),
+            duration_ms,
+        })),
+        Ok(Err(e)) => Ok(Json(CommandOutput {
+            success: false,
+            output: format!("Command task panicked: {e}"),
+            duration_ms,
+        })),
+        Err(_) => Ok(Json(CommandOutput {
+            success: false,
+            output: "Command timed out after 5s.".to_string(),
+            duration_ms,
+        })),
+    }
+}
+
+async fn run_rcon_console(
+    app: &AppState,
+    host: Option<&str>,
+    port: Option<u16>,
+    password: Option<&str>,
+    rcon_cmd: &str,
+    start: Instant,
+) -> ApiResult<Json<CommandOutput>> {
+    let host = host.unwrap_or("127.0.0.1");
+    let port = port.unwrap_or(25575);
+    let pass = password.unwrap_or("");
+    match crate::protocol::minecraft::exec_rcon(host, port, pass, rcon_cmd, Duration::from_secs(4))
+        .await
+    {
+        Ok(output) => {
+            let duration_ms = start.elapsed().as_millis() as u64;
+            log_event(
+                app,
+                "INFO",
+                "MINECRAFT",
+                &format!("RCON [{host}:{port}]: {rcon_cmd}"),
+            )
+            .await;
+            Ok(Json(CommandOutput {
+                success: true,
+                output,
+                duration_ms,
+            }))
+        }
         Err(e) => {
-            log_event(&app, "ERROR", "CONSOLE", &format!("Failed `{cmd}`: {e:#}")).await;
+            let duration_ms = start.elapsed().as_millis() as u64;
+            log_event(
+                app,
+                "WARN",
+                "MINECRAFT",
+                &format!("RCON error [{host}:{port}]: {e:#}"),
+            )
+            .await;
             Ok(Json(CommandOutput {
                 success: false,
-                output: format!("Execution failed: {e:#}"),
+                output: format!("RCON Error: {e:#}"),
                 duration_ms,
             }))
         }
@@ -491,21 +2479,111 @@ async fn drop_connection_handler(
     headers: HeaderMap,
     State(app): State<AppState>,
     Json(input): Json<DropConnectionInput>,
-) -> ApiResult<StatusCode> {
-    authorize(&headers, &app)?;
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    validate_ipv4(&input.client_ip).map_err(ApiError::from)?;
     crate::net::telemetry::drop_connection(&input.client_ip, input.client_port, &input.protocol)
         .map_err(ApiError::from)?;
-    log_event(
-        &app,
-        "SECURITY",
-        "KERNEL",
-        &format!(
-            "Terminated active flow {}:{} ({})",
-            input.client_ip, input.client_port, input.protocol
-        ),
-    )
-    .await;
-    Ok(StatusCode::OK)
+    let mut banned = false;
+    let mut detail = format!(
+        "Dropped active session {}:{} ({})",
+        input.client_ip, input.client_port, input.protocol
+    );
+    if input.ban_ip {
+        let reason = input
+            .ban_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Dropped and blocked via Live Monitor")
+            .to_string();
+        app.store
+            .add_ban(
+                BanInput {
+                    ip: input.client_ip.clone(),
+                    mapping_id: None,
+                    reason,
+                    expires_at: None,
+                },
+                &actor.label(),
+            )
+            .map_err(ApiError::from)?;
+        let (reconciled, rec_detail) = try_reconcile(&app).await;
+        banned = true;
+        detail = format!(
+            "Dropped {}:{} and banned {} ({}, reconciled={reconciled})",
+            input.client_ip, input.client_port, input.client_ip, rec_detail
+        );
+    }
+    log_event(&app, "SECURITY", "SHIELD", &detail).await;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "banned": banned, "detail": detail }),
+    ))
+}
+
+async fn drop_ip_connections_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<DropIpInput>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let target_ip = validate_ipv4(&input.client_ip)
+        .map_err(ApiError::from)?
+        .to_string();
+    let tracked: Vec<u16> = app
+        .store
+        .state()
+        .map(|s| {
+            s.mappings
+                .into_iter()
+                .filter(|m| m.enabled)
+                .map(|m| m.public_port)
+                .collect()
+        })
+        .unwrap_or_default();
+    let conns = tokio::task::spawn_blocking(move || scan_real_connections(&tracked))
+        .await
+        .unwrap_or_default();
+    let mut dropped = 0usize;
+    for c in conns.into_iter().filter(|c| c.client_ip == target_ip) {
+        if crate::net::telemetry::drop_connection(&c.client_ip, c.client_port, &c.protocol).is_ok()
+        {
+            dropped += 1;
+        }
+    }
+    if input.ban_ip {
+        let reason = input
+            .ban_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("IP flows dropped and banned via Shield")
+            .to_string();
+        app.store
+            .add_ban(
+                BanInput {
+                    ip: target_ip.clone(),
+                    mapping_id: None,
+                    reason,
+                    expires_at: None,
+                },
+                &actor.label(),
+            )
+            .map_err(ApiError::from)?;
+        let _ = try_reconcile(&app).await;
+    }
+    let detail = format!(
+        "Terminated {dropped} active flow(s) from {target_ip}{}",
+        if input.ban_ip {
+            " and applied kernel ban"
+        } else {
+            ""
+        }
+    );
+    log_event(&app, "SECURITY", "SHIELD", &detail).await;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "dropped": dropped, "detail": detail }),
+    ))
 }
 
 async fn minecraft_status_handler(
@@ -513,7 +2591,7 @@ async fn minecraft_status_handler(
     State(app): State<AppState>,
     Query(query): Query<McStatusQuery>,
 ) -> ApiResult<Json<crate::protocol::minecraft::MinecraftStatus>> {
-    authorize(&headers, &app)?;
+    authorize_request(&headers, &app, false).await?;
     let host = query.host.unwrap_or_else(|| "127.0.0.1".to_string());
     let port = query.port.unwrap_or(25565);
     let status = crate::protocol::minecraft::query_minecraft_status(&host, port).await;
@@ -525,65 +2603,192 @@ async fn minecraft_rcon_handler(
     State(app): State<AppState>,
     Json(input): Json<McRconInput>,
 ) -> ApiResult<Json<CommandOutput>> {
-    authorize(&headers, &app)?;
+    authorize_request(&headers, &app, true).await?;
     let start = Instant::now();
-    match crate::protocol::minecraft::exec_rcon(
-        &input.host,
-        input.port,
-        &input.password,
+    run_rcon_console(
+        &app,
+        Some(&input.host),
+        Some(input.port),
+        Some(&input.password),
         &input.command,
-        Duration::from_secs(4),
+        start,
     )
     .await
-    {
-        Ok(out) => {
-            let duration_ms = start.elapsed().as_millis() as u64;
-            log_event(
-                &app,
-                "INFO",
-                "MINECRAFT",
-                &format!("RCON [{}]: {}", input.command, out.trim()),
-            )
-            .await;
-            Ok(Json(CommandOutput {
-                success: true,
-                output: out,
-                duration_ms,
-            }))
-        }
-        Err(e) => {
-            let duration_ms = start.elapsed().as_millis() as u64;
-            log_event(&app, "WARN", "MINECRAFT", &format!("RCON Error: {:?}", e)).await;
-            Ok(Json(CommandOutput {
-                success: false,
-                output: format!("RCON Error: {:#}", e),
-                duration_ms,
-            }))
-        }
-    }
 }
 
 async fn sniff_packets_handler(
     headers: HeaderMap,
     State(app): State<AppState>,
 ) -> ApiResult<Json<Vec<String>>> {
-    authorize(&headers, &app)?;
-    let packets = crate::net::telemetry::sniff_interface_packets("wg0", 25).unwrap_or_default();
+    authorize_request(&headers, &app, false).await?;
+    let packets = tokio::task::spawn_blocking(|| {
+        crate::net::telemetry::sniff_interface_packets(DEFAULT_WG_IFACE, 20).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
     Ok(Json(packets))
 }
 
 async fn log_event(app: &AppState, level: &str, source: &str, msg: &str) {
-    let now = current_time_string();
-    let mut logs = app.logs.lock().await;
-    if logs.len() >= 500 {
-        logs.pop_front();
-    }
-    logs.push_back(SystemLogEntry {
-        timestamp: now,
+    let entry = SystemLogEntry {
+        timestamp: current_time_string(),
         level: level.to_string(),
         source: source.to_string(),
         message: msg.to_string(),
-    });
+    };
+    {
+        let mut logs = app.logs.lock().await;
+        if logs.len() >= 500 {
+            logs.pop_front();
+        }
+        logs.push_back(entry.clone());
+    }
+    if level == "SECURITY" || matches!(source, "SHIELD" | "FIREWALL" | "AUTO-BAN" | "KERNEL") {
+        let mut shield = app.shield_events.lock().await;
+        if shield.len() >= 300 {
+            shield.pop_front();
+        }
+        shield.push_back(entry);
+    }
+}
+
+async fn run_shield_monitor(app: AppState) {
+    let mut prev = FirewallEngine::read_counters();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let curr = tokio::task::spawn_blocking(FirewallEngine::read_counters)
+            .await
+            .unwrap_or_default();
+
+        let ban_d = curr
+            .dropped_banned_packets
+            .saturating_sub(prev.dropped_banned_packets);
+        let inv_d = curr
+            .dropped_invalid_packets
+            .saturating_sub(prev.dropped_invalid_packets);
+        let rl_d = curr
+            .dropped_ratelimit_packets
+            .saturating_sub(prev.dropped_ratelimit_packets);
+        let cust_d = curr
+            .dropped_custom_rule_packets
+            .saturating_sub(prev.dropped_custom_rule_packets);
+        let unmap_d = curr
+            .dropped_unmapped_packets
+            .saturating_sub(prev.dropped_unmapped_packets);
+        let node_d = curr
+            .dropped_direct_node_packets
+            .saturating_sub(prev.dropped_direct_node_packets);
+        let total_d = ban_d + inv_d + rl_d + cust_d + unmap_d + node_d;
+        prev = curr;
+
+        let Ok(st) = app.store.state() else {
+            continue;
+        };
+        let tracked_ports: Vec<u16> = st
+            .mappings
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.public_port)
+            .collect();
+        let src_stats = tokio::task::spawn_blocking(move || scan_source_ip_stats(&tracked_ports))
+            .await
+            .unwrap_or_default();
+
+        if total_d > 0 {
+            let mut vecs = Vec::new();
+            if rl_d > 0 {
+                vecs.push(format!("RateLimit=+{rl_d}"));
+            }
+            if inv_d > 0 {
+                vecs.push(format!("Malformed/Frag=+{inv_d}"));
+            }
+            if cust_d > 0 {
+                vecs.push(format!("CustomRule=+{cust_d}"));
+            }
+            if ban_d > 0 {
+                vecs.push(format!("BannedIP=+{ban_d}"));
+            }
+            if unmap_d > 0 {
+                vecs.push(format!("Unmapped=+{unmap_d}"));
+            }
+            if node_d > 0 {
+                vecs.push(format!("DirectBypass=+{node_d}"));
+            }
+            let top_hint = src_stats
+                .iter()
+                .take(2)
+                .map(|s| format!("{}({}c)", s.ip, s.total_conns))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msg = if top_hint.is_empty() {
+                format!(
+                    "Kernel Shield blocked +{total_d} pkt(s) [{}]",
+                    vecs.join(", ")
+                )
+            } else {
+                format!(
+                    "Kernel Shield blocked +{total_d} pkt(s) [{}] | Active sources: {top_hint}",
+                    vecs.join(", ")
+                )
+            };
+            log_event(&app, "SECURITY", "SHIELD", &msg).await;
+        }
+
+        let cfg = app.store.get_shield_custom();
+        if cfg.auto_ban_enabled && cfg.auto_ban_conns_threshold > 0 {
+            let wl = app.store.get_whitelist_ips();
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let expires_at =
+                (cfg.auto_ban_ttl_secs > 0).then_some(now_ts + cfg.auto_ban_ttl_secs as i64);
+            let mut need_reconcile = false;
+
+            for src in src_stats {
+                let trigger = src.total_conns >= cfg.auto_ban_conns_threshold
+                    || src.syn_recv_conns >= cfg.auto_ban_conns_threshold;
+                if !trigger {
+                    continue;
+                }
+                if wl.iter().any(|w| w == &src.ip) || st.bans.iter().any(|b| b.ip == src.ip) {
+                    continue;
+                }
+                let reason = format!(
+                    "Auto-Mitigation ({} conns, {} SYN_RECV >= threshold {})",
+                    src.total_conns, src.syn_recv_conns, cfg.auto_ban_conns_threshold
+                );
+                if app
+                    .store
+                    .add_ban(
+                        BanInput {
+                            ip: src.ip.clone(),
+                            mapping_id: None,
+                            reason: reason.clone(),
+                            expires_at,
+                        },
+                        "shield:auto",
+                    )
+                    .is_ok()
+                {
+                    need_reconcile = true;
+                    log_event(
+                        &app,
+                        "SECURITY",
+                        "AUTO-BAN",
+                        &format!(
+                            "Auto-banned {} (ttl={}s): {reason}",
+                            src.ip, cfg.auto_ban_ttl_secs
+                        ),
+                    )
+                    .await;
+                }
+            }
+            if need_reconcile {
+                let _ = try_reconcile(&app).await;
+            }
+        }
+    }
 }
 
 fn current_time_string() -> String {
@@ -591,26 +2796,12 @@ fn current_time_string() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let hrs = (now / 3600) % 24;
-    let mins = (now % 3600) / 60;
-    let secs = now % 60;
-    format!("{:02}:{:02}:{:02}", hrs, mins, secs)
-}
-
-fn authorize(headers: &HeaderMap, app: &AppState) -> ApiResult<()> {
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-    if provided.as_bytes().ct_eq(app.token.as_bytes()).into() {
-        Ok(())
-    } else {
-        Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "dashboard authentication required".into(),
-        ))
-    }
+    format!(
+        "{:02}:{:02}:{:02}",
+        (now / 3600) % 24,
+        (now % 3600) / 60,
+        now % 60
+    )
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -621,1443 +2812,10 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 impl IntoResponse for ApiError {
-    fn into_response(self) -> axum::response::Response {
+    fn into_response(self) -> Response {
         (self.0, self.1).into_response()
     }
 }
-
-const INDEX: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>WireNet — High-Performance Kernel Control Center</title>
-<style>
-:root {
-  --bg: #070b14;
-  --surface: #0e1526;
-  --card: #131c33;
-  --card-border: #1e293b;
-  --card-hover: #182340;
-  --text: #f8fafc;
-  --text-muted: #94a3b8;
-  --cyan: #00f0ff;
-  --green: #10b981;
-  --amber: #f59e0b;
-  --rose: #ef4444;
-  --purple: #a855f7;
-  --mono: 'JetBrains Mono', 'Fira Code', 'Courier New', monospace;
-}
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body {
-  background: var(--bg);
-  color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-  line-height: 1.5;
-  padding: 1.5rem;
-  max-width: 1450px;
-  margin: 0 auto;
-}
-/* Header */
-header {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  background: var(--surface);
-  border: 1px solid var(--card-border);
-  border-radius: 12px;
-  padding: 1rem 1.5rem;
-  margin-bottom: 1.25rem;
-  box-shadow: 0 4px 20px rgba(0,0,0,0.4);
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 0.85rem;
-}
-.brand h1 {
-  font-size: 1.35rem;
-  font-weight: 700;
-  color: #fff;
-  letter-spacing: -0.3px;
-}
-.badge-version {
-  background: rgba(0,240,255,0.15);
-  color: var(--cyan);
-  font-size: 0.75rem;
-  padding: 0.2rem 0.6rem;
-  border-radius: 20px;
-  font-family: var(--mono);
-  font-weight: 600;
-}
-.auth-bar {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-.input-token {
-  background: #050811;
-  border: 1px solid var(--card-border);
-  color: #fff;
-  padding: 0.45rem 0.75rem;
-  border-radius: 6px;
-  font-family: var(--mono);
-  font-size: 0.85rem;
-  width: 260px;
-}
-.input-token:focus { outline: none; border-color: var(--cyan); }
-.btn {
-  background: var(--cyan);
-  color: #000;
-  border: none;
-  font-weight: 600;
-  font-size: 0.85rem;
-  padding: 0.45rem 1rem;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.2s;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-}
-.btn:hover { filter: brightness(1.15); transform: translateY(-1px); }
-.btn-secondary {
-  background: var(--card);
-  color: var(--text);
-  border: 1px solid var(--card-border);
-}
-.btn-secondary:hover { background: var(--card-hover); color: #fff; }
-.btn-danger {
-  background: rgba(239, 68, 68, 0.2);
-  color: var(--rose);
-  border: 1px solid var(--rose);
-}
-.btn-danger:hover { background: var(--rose); color: #fff; }
-.btn-success {
-  background: rgba(16, 185, 129, 0.2);
-  color: var(--green);
-  border: 1px solid var(--green);
-}
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.25rem 0.75rem;
-  border-radius: 20px;
-  font-size: 0.8rem;
-  font-weight: 600;
-}
-.status-pill.online {
-  background: rgba(16, 185, 129, 0.15);
-  color: var(--green);
-  border: 1px solid rgba(16, 185, 129, 0.3);
-}
-.status-pill.offline {
-  background: rgba(239, 68, 68, 0.15);
-  color: var(--rose);
-  border: 1px solid rgba(239, 68, 68, 0.3);
-}
-.dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: currentColor;
-  box-shadow: 0 0 8px currentColor;
-}
-/* Navigation Tabs */
-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-  margin-bottom: 1.5rem;
-  border-bottom: 1px solid var(--card-border);
-  padding-bottom: 0.5rem;
-}
-.tab-btn {
-  background: transparent;
-  color: var(--text-muted);
-  border: none;
-  font-size: 0.9rem;
-  font-weight: 600;
-  padding: 0.5rem 0.9rem;
-  cursor: pointer;
-  border-radius: 6px;
-  transition: all 0.2s;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-}
-.tab-btn:hover {
-  color: #fff;
-  background: rgba(255,255,255,0.05);
-}
-.tab-btn.active {
-  color: var(--cyan);
-  background: rgba(0,240,255,0.1);
-  border-bottom: 2px solid var(--cyan);
-}
-/* Metrics Grid */
-.metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 1rem;
-  margin-bottom: 1.5rem;
-}
-.card {
-  background: var(--surface);
-  border: 1px solid var(--card-border);
-  border-radius: 12px;
-  padding: 1.25rem;
-  box-shadow: 0 4px 15px rgba(0,0,0,0.25);
-  transition: border-color 0.2s;
-}
-.card:hover { border-color: rgba(0,240,255,0.3); }
-.card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 0.75rem;
-}
-.card-title {
-  font-size: 0.8rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  color: var(--text-muted);
-  letter-spacing: 0.5px;
-}
-.card-value {
-  font-size: 1.75rem;
-  font-weight: 700;
-  font-family: var(--mono);
-  color: #fff;
-}
-.card-subtext {
-  font-size: 0.8rem;
-  color: var(--text-muted);
-  margin-top: 0.35rem;
-  font-family: var(--mono);
-}
-.sparkline-container {
-  margin-top: 0.75rem;
-  height: 45px;
-  display: flex;
-  align-items: flex-end;
-}
-.progress-bar-bg {
-  background: #050811;
-  border-radius: 6px;
-  height: 8px;
-  overflow: hidden;
-  margin-top: 0.75rem;
-  border: 1px solid var(--card-border);
-}
-.progress-bar-fill {
-  height: 100%;
-  background: linear-gradient(90deg, var(--cyan), var(--green));
-  width: 0%;
-  transition: width 0.3s ease;
-}
-/* Tables */
-table {
-  width: 100%;
-  border-collapse: collapse;
-  margin-top: 0.5rem;
-}
-th {
-  background: #0a0f1d;
-  color: var(--text-muted);
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  padding: 0.75rem 1rem;
-  text-align: left;
-  border-bottom: 1px solid var(--card-border);
-}
-td {
-  padding: 0.75rem 1rem;
-  font-size: 0.85rem;
-  border-bottom: 1px solid rgba(255,255,255,0.03);
-}
-tr:hover td { background: rgba(255,255,255,0.02); }
-.mono { font-family: var(--mono); }
-.tag-proto {
-  background: rgba(0,240,255,0.15);
-  color: var(--cyan);
-  padding: 0.15rem 0.5rem;
-  border-radius: 4px;
-  font-size: 0.75rem;
-  font-weight: 600;
-}
-.tag-state {
-  background: rgba(16,185,129,0.15);
-  color: var(--green);
-  padding: 0.15rem 0.5rem;
-  border-radius: 4px;
-  font-size: 0.75rem;
-  font-weight: 600;
-}
-/* Terminal & Log Viewer */
-.log-terminal {
-  background: #04060c;
-  border: 1px solid var(--card-border);
-  border-radius: 8px;
-  padding: 1rem;
-  height: 380px;
-  overflow-y: auto;
-  font-family: var(--mono);
-  font-size: 0.82rem;
-  line-height: 1.6;
-}
-.log-line {
-  display: flex;
-  gap: 0.75rem;
-  margin-bottom: 0.25rem;
-  word-break: break-all;
-}
-.log-time { color: #64748b; }
-.log-source { color: #94a3b8; font-weight: 600; min-width: 90px; }
-.log-lvl-info { color: var(--cyan); }
-.log-lvl-warn { color: var(--amber); }
-.log-lvl-error { color: var(--rose); font-weight: 700; }
-.log-lvl-security { color: var(--purple); font-weight: 700; }
-.log-lvl-packet { color: var(--green); }
-.log-msg { color: #e2e8f0; }
-
-/* Interactive Command Console */
-.console-box {
-  background: #030509;
-  border: 1px solid var(--card-border);
-  border-radius: 8px;
-  height: 340px;
-  overflow-y: auto;
-  padding: 1rem;
-  font-family: var(--mono);
-  font-size: 0.85rem;
-  color: #38bdf8;
-  white-space: pre-wrap;
-  line-height: 1.5;
-}
-.console-prompt-bar {
-  display: flex;
-  gap: 0.5rem;
-  margin-top: 0.75rem;
-  align-items: center;
-}
-.console-input {
-  flex: 1;
-  background: #050811;
-  border: 1px solid var(--card-border);
-  color: #fff;
-  padding: 0.6rem 0.9rem;
-  border-radius: 6px;
-  font-family: var(--mono);
-  font-size: 0.9rem;
-}
-.console-input:focus { outline: none; border-color: var(--cyan); }
-.quick-ops-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-  margin-bottom: 0.75rem;
-}
-
-/* Minecraft Server Cards */
-.mc-cards-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-  gap: 1.25rem;
-}
-.mc-card {
-  background: var(--surface);
-  border: 1px solid var(--card-border);
-  border-radius: 12px;
-  padding: 1.25rem;
-  box-shadow: 0 4px 15px rgba(0,0,0,0.3);
-  display: flex;
-  flex-direction: column;
-  gap: 0.75rem;
-}
-.mc-card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-.mc-title { font-size: 1.05rem; font-weight: 700; color: #fff; }
-.mc-motd-box {
-  background: #060912;
-  border: 1px solid var(--card-border);
-  border-radius: 6px;
-  padding: 0.75rem;
-  font-family: var(--mono);
-  font-size: 0.85rem;
-  min-height: 48px;
-  color: #cbd5e1;
-}
-.mc-stat-row {
-  display: flex;
-  justify-content: space-between;
-  font-size: 0.85rem;
-  color: var(--text-muted);
-}
-.mc-rcon-input-group {
-  display: flex;
-  gap: 0.5rem;
-  margin-top: 0.5rem;
-}
-
-/* Forms */
-.form-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 0.75rem;
-  margin-top: 0.75rem;
-}
-.form-input {
-  background: #050811;
-  border: 1px solid var(--card-border);
-  color: #fff;
-  padding: 0.5rem 0.75rem;
-  border-radius: 6px;
-  font-size: 0.85rem;
-  font-family: var(--mono);
-}
-.form-input:focus { outline: none; border-color: var(--cyan); }
-.alert {
-  padding: 0.75rem 1rem;
-  border-radius: 8px;
-  margin-bottom: 1rem;
-  font-size: 0.85rem;
-  display: none;
-}
-.alert-error { background: rgba(239,68,68,0.2); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
-.alert-success { background: rgba(16,185,129,0.2); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); }
-.hidden { display: none; }
-</style>
-</head>
-<body>
-
-<header>
-  <div class="brand">
-    <span style="font-size: 1.8rem">🌐</span>
-    <div>
-      <div style="display:flex; align-items:center; gap:0.5rem">
-        <h1>WireNet Control Center</h1>
-        <span class="badge-version">Pure Kernel Engine</span>
-      </div>
-      <div style="font-size:0.8rem; color:var(--text-muted); margin-top:2px">
-        Real-Time Zero-Proxy Ingress • Authentic Client IP Delivery • Kernel Telemetry
-      </div>
-    </div>
-  </div>
-
-  <div class="auth-bar">
-    <span id="connStatusPill" class="status-pill offline">
-      <span class="dot"></span> <span id="connStatusText">Connecting...</span>
-    </span>
-    <input id="authToken" class="input-token" type="password" placeholder="Dashboard Bearer Token...">
-    <button class="btn" onclick="saveAndConnect()">Connect</button>
-  </div>
-</header>
-
-<div id="alertBox" class="alert"></div>
-
-<nav>
-  <button class="tab-btn active" onclick="switchTab('monitor')">📊 Live Monitor & Real IP Stream</button>
-  <button class="tab-btn" onclick="switchTab('minecraft')">🎮 Minecraft Servers & RCON</button>
-  <button class="tab-btn" onclick="switchTab('mappings')">🔀 Port Mappings</button>
-  <button class="tab-btn" onclick="switchTab('nodes')">🖥️ Nodes & Servers</button>
-  <button class="tab-btn" onclick="switchTab('security')">🛡️ Anti-DDoS & IP Bans</button>
-  <button class="tab-btn" onclick="switchTab('logs')">📜 Real-Time Logs</button>
-  <button class="tab-btn" onclick="switchTab('console')">💻 Command Console</button>
-</nav>
-
-<!-- Tab 1: Live Monitor -->
-<div id="tab-monitor">
-  <div class="metrics-grid">
-    <div class="card">
-      <div class="card-header">
-        <span class="card-title">Kernel Link Status</span>
-        <span id="linkPill" class="status-pill online"><span class="dot"></span> ONLINE</span>
-      </div>
-      <div id="metricInterface" class="card-value">wg0</div>
-      <div id="metricUptime" class="card-subtext">Uptime: 00:00:00</div>
-    </div>
-
-    <div class="card">
-      <div class="card-header">
-        <span class="card-title">Tunnel Throughput (wg0)</span>
-        <span style="color:var(--cyan); font-weight:600; font-family:var(--mono)" id="livePps">0 pkts/s</span>
-      </div>
-      <div id="metricTotalPackets" class="card-value">0</div>
-      <div id="metricBytes" class="card-subtext">RX: 0 B │ TX: 0 B</div>
-      <div class="sparkline-container">
-        <svg id="sparklineSvg" width="100%" height="45" style="overflow:visible">
-          <polyline id="sparklinePoly" fill="none" stroke="var(--cyan)" stroke-width="2" points="0,45 300,45" />
-        </svg>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-header">
-        <span class="card-title">Tunnel Load Capacity</span>
-        <span id="loadPercentText" style="color:var(--green); font-weight:600; font-family:var(--mono)">0%</span>
-      </div>
-      <div id="activePlayersCount" class="card-value">0 Players</div>
-      <div id="peerHandshake" class="card-subtext">Peer: Active Handshake</div>
-      <div class="progress-bar-bg">
-        <div id="loadProgressBar" class="progress-bar-fill"></div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-header">
-        <span class="card-title">Anti-DDoS Shield</span>
-        <span style="color:var(--green); font-weight:600">ACTIVE</span>
-      </div>
-      <div id="metricShield" class="card-value" style="font-size:1.2rem">STANDARD</div>
-      <div id="metricConntrack" class="card-subtext">Conntrack: 0 states</div>
-    </div>
-  </div>
-
-  <!-- Live Connected Player IPs Table (100% Real IP Stream) -->
-  <div class="card" style="margin-bottom: 1.5rem">
-    <div class="card-header">
-      <div>
-        <h2 style="font-size:1.1rem; font-weight:700">Live Connected Player IPs (100% Real IP Stream)</h2>
-        <p style="font-size:0.8rem; color:var(--text-muted); margin-top:2px">
-          Authentic client source IPs parsed directly from Linux Kernel /proc/net/nf_conntrack & TCP sockets (Zero proxy masking)
-        </p>
-      </div>
-      <button class="btn btn-secondary" style="font-size:0.75rem" onclick="poll()">⟳ Refresh Now</button>
-    </div>
-    <table>
-      <thead>
-        <tr>
-          <th>Real Player IP</th>
-          <th>Source Port</th>
-          <th>Target Game Port</th>
-          <th>Protocol</th>
-          <th>Connection State</th>
-          <th>Transferred</th>
-          <th>Control Actions</th>
-        </tr>
-      </thead>
-      <tbody id="playerTableBody">
-        <tr><td colspan="7" style="text-align:center; color:var(--text-muted)">Waiting for player connection packets on wg0...</td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <!-- Real-Time Packet & IP Event Log -->
-  <div class="card">
-    <div class="card-header">
-      <div>
-        <h2 style="font-size:1.1rem; font-weight:700">Real-Time Packet & IP Event Stream</h2>
-        <p style="font-size:0.8rem; color:var(--text-muted); margin-top:2px">
-          Kernel packet arrivals, player handshake events, and connection lifecycle
-        </p>
-      </div>
-      <div style="display:flex; gap:0.5rem">
-        <button id="pauseBtn" class="btn btn-secondary" style="font-size:0.75rem" onclick="togglePause()">Pause Stream</button>
-        <button class="btn btn-secondary" style="font-size:0.75rem" onclick="clearLogs()">Clear</button>
-      </div>
-    </div>
-    <div id="eventLogContainer" class="log-terminal" style="height:200px">
-      <div class="log-line"><span class="log-time">[SYSTEM]</span> <span class="log-msg">WireNet Real-Time Packet Sniffer Active. Listening on tunnel fastpath...</span></div>
-    </div>
-  </div>
-</div>
-
-<!-- Tab 2: Minecraft Servers & RCON -->
-<div id="tab-minecraft" class="hidden">
-  <div class="card" style="margin-bottom: 1.5rem">
-    <div class="card-header">
-      <div>
-        <h2 style="font-size:1.15rem; font-weight:700">🎮 Genuine Minecraft Server Status & Ping</h2>
-        <p style="font-size:0.85rem; color:var(--text-muted)">
-          Direct Server List Ping (SLP) for Java and RakNet Unconnected Ping for Bedrock. No fake simulation.
-        </p>
-      </div>
-      <button class="btn btn-secondary" style="font-size:0.75rem" onclick="refreshMinecraftServers()">⟳ Refresh All Statuses</button>
-    </div>
-    <div id="mcCardsGrid" class="mc-cards-grid" style="margin-top:0.75rem">
-      <div style="color:var(--text-muted); padding:1rem">No configured server mappings to inspect. Add mappings in the Port Mappings tab.</div>
-    </div>
-  </div>
-
-  <!-- On-Demand Manual Ping Inspector -->
-  <div class="card">
-    <h2 style="font-size:1.1rem; font-weight:700; margin-bottom:0.5rem">🔍 Manual Minecraft SLP Ping Probe</h2>
-    <p style="font-size:0.85rem; color:var(--text-muted)">Send an authentic Server List Ping or RakNet query to any target host and port.</p>
-    <div class="form-grid">
-      <input id="probe_host" class="form-input" placeholder="Host / IP (e.g. 127.0.0.1)" value="127.0.0.1">
-      <input id="probe_port" class="form-input" type="number" placeholder="Port (e.g. 25565)" value="25565">
-      <button class="btn" onclick="runManualProbe()">Ping Server</button>
-    </div>
-    <div id="probeResultBox" style="margin-top:1rem; display:none" class="mc-motd-box"></div>
-  </div>
-</div>
-
-<!-- Tab 3: Port Mappings -->
-<div id="tab-mappings" class="hidden">
-  <div class="card" style="margin-bottom: 1.5rem">
-    <h2 style="font-size:1.1rem; font-weight:700; margin-bottom:0.5rem">Reserve New Ingress Mapping</h2>
-    <p style="font-size:0.85rem; color:var(--text-muted)">Maps an external public IP and port to a private Pterodactyl backend via Layer-3 DNAT.</p>
-    <div class="form-grid">
-      <input id="m_id" class="form-input" placeholder="Mapping ID (e.g. map-mc-01)">
-      <input id="m_server" class="form-input" placeholder="Server ID (e.g. srv-01)">
-      <input id="m_ip" class="form-input" placeholder="Public IPv4 (e.g. 198.51.100.10)">
-      <input id="m_port" class="form-input" type="number" placeholder="Public Port (e.g. 25565)">
-      <input id="m_bport" class="form-input" type="number" placeholder="Backend Port (e.g. 25565)">
-      <select id="m_proto" class="form-input">
-        <option value="tcp">TCP (Minecraft Java / Standard)</option>
-        <option value="udp">UDP (Minecraft Bedrock / Voice Chat)</option>
-      </select>
-    </div>
-    <button class="btn" style="margin-top:1rem" onclick="submitMapping()">Reserve Mapping</button>
-  </div>
-
-  <div class="card">
-    <h2 style="font-size:1.1rem; font-weight:700; margin-bottom:0.75rem">Active Ingress Mappings</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Mapping ID</th>
-          <th>Server ID</th>
-          <th>Public Endpoint</th>
-          <th>Backend Port</th>
-          <th>Protocol</th>
-          <th>Status</th>
-          <th>Actions</th>
-        </tr>
-      </thead>
-      <tbody id="mappingsTableBody">
-        <tr><td colspan="7" style="text-align:center; color:var(--text-muted)">No ingress mappings configured.</td></tr>
-      </tbody>
-    </table>
-  </div>
-</div>
-
-<!-- Tab 4: Nodes & Servers -->
-<div id="tab-nodes" class="hidden">
-  <div class="card" style="margin-bottom: 1.5rem">
-    <h2 style="font-size:1.1rem; font-weight:700; margin-bottom:0.5rem">Enroll Node</h2>
-    <div class="form-grid">
-      <input id="n_id" class="form-input" placeholder="Node ID (e.g. node-ptero-01)">
-      <input id="n_name" class="form-input" placeholder="Node Name (e.g. EU-Node-1)">
-      <input id="n_ip" class="form-input" placeholder="Tunnel IP (e.g. 10.200.0.2)">
-      <input id="n_key" class="form-input" placeholder="WireGuard Public Key">
-    </div>
-    <button class="btn" style="margin-top:1rem" onclick="submitNode()">Add Node</button>
-  </div>
-
-  <div class="card" style="margin-bottom: 1.5rem">
-    <h2 style="font-size:1.1rem; font-weight:700; margin-bottom:0.75rem">Enrolled Nodes</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Node ID</th>
-          <th>Name</th>
-          <th>Virtual IP</th>
-          <th>WireGuard Key</th>
-        </tr>
-      </thead>
-      <tbody id="nodesTableBody">
-        <tr><td colspan="4" style="text-align:center; color:var(--text-muted)">No nodes enrolled.</td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <div class="card" style="margin-bottom: 1.5rem">
-    <h2 style="font-size:1.1rem; font-weight:700; margin-bottom:0.5rem">Register Pterodactyl Server</h2>
-    <div class="form-grid">
-      <input id="s_id" class="form-input" placeholder="Server ID (e.g. srv-mc-01)">
-      <input id="s_node" class="form-input" placeholder="Node ID (e.g. node-ptero-01)">
-      <input id="s_cust" class="form-input" placeholder="Customer ID (e.g. cust-88)">
-      <input id="s_ptero" class="form-input" placeholder="Pterodactyl UUID">
-    </div>
-    <button class="btn" style="margin-top:1rem" onclick="submitServer()">Register Server</button>
-  </div>
-
-  <div class="card">
-    <h2 style="font-size:1.1rem; font-weight:700; margin-bottom:0.75rem">Registered Servers</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Server ID</th>
-          <th>Node ID</th>
-          <th>Customer ID</th>
-          <th>Pterodactyl UUID</th>
-        </tr>
-      </thead>
-      <tbody id="serversTableBody">
-        <tr><td colspan="4" style="text-align:center; color:var(--text-muted)">No servers registered.</td></tr>
-      </tbody>
-    </table>
-  </div>
-</div>
-
-<!-- Tab 5: Security & Bans -->
-<div id="tab-security" class="hidden">
-  <div class="card" style="margin-bottom: 1.5rem">
-    <h2 style="font-size:1.1rem; font-weight:700; margin-bottom:0.5rem">Add Source IP Ban</h2>
-    <p style="font-size:0.85rem; color:var(--text-muted)">Durable or timed kernel-level drop rule for malicious source IPs.</p>
-    <div class="form-grid">
-      <input id="b_ip" class="form-input" placeholder="Banned IP (e.g. 198.51.100.99)">
-      <input id="b_reason" class="form-input" placeholder="Reason (e.g. Bot Attack)">
-      <input id="b_mapping" class="form-input" placeholder="Optional Mapping ID">
-      <input id="b_exp" class="form-input" type="number" placeholder="Expiry in seconds (optional)">
-    </div>
-    <button class="btn btn-danger" style="margin-top:1rem" onclick="submitBan()">Apply IP Ban</button>
-  </div>
-
-  <div class="card">
-    <h2 style="font-size:1.1rem; font-weight:700; margin-bottom:0.75rem">Active IP Bans</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>ID</th>
-          <th>Banned Source IP</th>
-          <th>Reason</th>
-          <th>Mapping</th>
-          <th>Created</th>
-          <th>Actions</th>
-        </tr>
-      </thead>
-      <tbody id="bansTableBody">
-        <tr><td colspan="6" style="text-align:center; color:var(--text-muted)">No active bans.</td></tr>
-      </tbody>
-    </table>
-  </div>
-</div>
-
-<!-- Tab 6: Real-Time Logs -->
-<div id="tab-logs" class="hidden">
-  <div class="card">
-    <div class="card-header">
-      <div>
-        <h2 style="font-size:1.15rem; font-weight:700">📜 System, Daemon & Kernel Logs</h2>
-        <p style="font-size:0.85rem; color:var(--text-muted)">Real-time streaming log buffer with level filtering and export.</p>
-      </div>
-      <div style="display:flex; gap:0.5rem; align-items:center">
-        <select id="logLevelSelect" class="form-input" style="padding:0.3rem 0.6rem; font-size:0.8rem" onchange="fetchLogs()">
-          <option value="ALL">All Levels</option>
-          <option value="INFO">INFO</option>
-          <option value="WARN">WARN</option>
-          <option value="ERROR">ERROR</option>
-          <option value="SECURITY">SECURITY</option>
-        </select>
-        <button class="btn btn-secondary" style="font-size:0.75rem" onclick="fetchLogs()">⟳ Refresh</button>
-        <button class="btn btn-secondary" style="font-size:0.75rem" onclick="downloadLogs()">⬇ Export</button>
-      </div>
-    </div>
-    <div id="fullLogContainer" class="log-terminal" style="height:420px">
-      <div class="log-line"><span class="log-time">[SYSTEM]</span> <span class="log-msg">Loading daemon and kernel logs...</span></div>
-    </div>
-  </div>
-</div>
-
-<!-- Tab 7: Command Console -->
-<div id="tab-console" class="hidden">
-  <div class="card">
-    <div class="card-header">
-      <div>
-        <h2 style="font-size:1.15rem; font-weight:700">💻 Unified Command Console</h2>
-        <p style="font-size:0.85rem; color:var(--text-muted)">
-          Execute WireNet operational tasks, kernel inspection (conntrack/nftables), and Minecraft RCON console commands.
-        </p>
-      </div>
-      <span id="cmdExecTimer" style="font-family:var(--mono); font-size:0.8rem; color:var(--text-muted)">Ready</span>
-    </div>
-
-    <!-- Quick action buttons -->
-    <div class="quick-ops-bar">
-      <button class="btn btn-secondary" style="font-size:0.75rem" onclick="runQuickCmd('wirenet doctor')">🩺 wirenet doctor</button>
-      <button class="btn btn-secondary" style="font-size:0.75rem" onclick="runQuickCmd('wirenet status')">📊 wirenet status</button>
-      <button class="btn btn-secondary" style="font-size:0.75rem" onclick="runQuickCmd('wirenet apply')">🔄 wirenet apply</button>
-      <button class="btn btn-secondary" style="font-size:0.75rem" onclick="runQuickCmd('conntrack -L')">🛡️ conntrack -L</button>
-      <button class="btn btn-secondary" style="font-size:0.75rem" onclick="runQuickCmd('ip rule show; ip route show table 100')">🔀 Policy Routes</button>
-      <button class="btn btn-secondary" style="font-size:0.75rem" onclick="runQuickCmd('nft list ruleset')">📋 nftables Rules</button>
-      <button class="btn btn-secondary" style="font-size:0.75rem" onclick="runSniffCmd()">🌐 Sniff wg0 Packets</button>
-    </div>
-
-    <div id="consoleOutput" class="console-box">WireNet Interactive Terminal [Version 2.0.0]&#10;Type 'help' or click any quick command above to begin.&#10;For Minecraft server commands, prefix with 'mc:' (e.g. 'mc: list').&#10;&#10;wirenet@hub:~$ </div>
-
-    <div class="console-prompt-bar">
-      <input id="consoleInput" class="console-input" placeholder="Type command (e.g. wirenet doctor, conntrack -L, mc: list)..." onkeydown="handleConsoleKey(event)">
-      <button class="btn" onclick="executeConsoleInput()">Run</button>
-      <button class="btn btn-secondary" onclick="clearConsole()">Clear</button>
-    </div>
-  </div>
-</div>
-
-<script>
-let token = localStorage.getItem('wirenet_dashboard_token') || '';
-let isPaused = false;
-let cmdHistory = [];
-let cmdHistIdx = -1;
-
-if (token) {
-  document.getElementById('authToken').value = token;
-}
-
-function authHeaders() {
-  return {
-    'Authorization': 'Bearer ' + (document.getElementById('authToken').value.trim() || token),
-    'Content-Type': 'application/json'
-  };
-}
-
-function saveAndConnect() {
-  token = document.getElementById('authToken').value.trim();
-  localStorage.setItem('wirenet_dashboard_token', token);
-  showAlert('Token saved. Connecting to telemetry...', 'success');
-  poll();
-  fetchLogs();
-}
-
-function showAlert(msg, type='error') {
-  const box = document.getElementById('alertBox');
-  box.className = 'alert ' + (type === 'success' ? 'alert-success' : 'alert-error');
-  box.textContent = msg;
-  box.style.display = 'block';
-  setTimeout(() => { box.style.display = 'none'; }, 4000);
-}
-
-function switchTab(tab) {
-  ['monitor', 'minecraft', 'mappings', 'nodes', 'security', 'logs', 'console'].forEach(t => {
-    const el = document.getElementById('tab-' + t);
-    if (el) el.classList.add('hidden');
-  });
-  const target = document.getElementById('tab-' + tab);
-  if (target) target.classList.remove('hidden');
-
-  document.querySelectorAll('nav .tab-btn').forEach(btn => {
-    btn.classList.remove('active');
-  });
-  if (event && event.target) {
-    event.target.classList.add('active');
-  }
-
-  if (tab === 'minecraft') refreshMinecraftServers();
-  if (tab === 'logs') fetchLogs();
-}
-
-function togglePause() {
-  isPaused = !isPaused;
-  document.getElementById('pauseBtn').textContent = isPaused ? 'Resume Stream' : 'Pause Stream';
-}
-
-function clearLogs() {
-  document.getElementById('eventLogContainer').innerHTML = '';
-}
-
-function formatBytes(bytes) {
-  if (!bytes || bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-}
-
-function formatSeconds(secs) {
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = secs % 60;
-  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
-}
-
-async function poll() {
-  const curToken = document.getElementById('authToken').value.trim();
-  if (!curToken) {
-    document.getElementById('connStatusPill').className = 'status-pill offline';
-    document.getElementById('connStatusText').textContent = 'Token Required';
-    return;
-  }
-
-  try {
-    const tStart = performance.now();
-    const res = await fetch('/api/telemetry', { headers: authHeaders() });
-    const latency = Math.round(performance.now() - tStart);
-
-    if (res.status === 401) {
-      document.getElementById('connStatusPill').className = 'status-pill offline';
-      document.getElementById('connStatusText').textContent = 'Unauthorized';
-      return;
-    }
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-
-    const data = await res.json();
-    document.getElementById('connStatusPill').className = 'status-pill online';
-    document.getElementById('connStatusText').textContent = `Connected (${latency}ms)`;
-
-    renderTelemetry(data);
-    await loadState();
-  } catch (err) {
-    document.getElementById('connStatusPill').className = 'status-pill offline';
-    document.getElementById('connStatusText').textContent = 'Offline / Error';
-  }
-}
-
-function renderTelemetry(data) {
-  // 1. Link status
-  const linkPill = document.getElementById('linkPill');
-  linkPill.className = 'status-pill ' + (data.status === 'ONLINE' ? 'online' : 'offline');
-  linkPill.innerHTML = `<span class="dot"></span> ${data.status === 'ONLINE' ? 'LIVE KERNEL LINK' : data.status}`;
-  document.getElementById('metricInterface').textContent = data.interface.name + (data.interface.exists ? '' : ' (OFFLINE)');
-  document.getElementById('metricUptime').textContent = 'Uptime: ' + formatSeconds(data.uptime_seconds);
-
-  // 2. Traffic
-  document.getElementById('livePps').textContent = `${data.interface.current_pps} pkts/s`;
-  document.getElementById('metricTotalPackets').textContent = data.interface.total_packets.toLocaleString();
-  document.getElementById('metricBytes').textContent = `RX: ${formatBytes(data.interface.rx_bytes)} │ TX: ${formatBytes(data.interface.tx_bytes)}`;
-
-  // Sparkline
-  if (data.traffic_history && data.traffic_history.length > 0) {
-    const maxVal = Math.max(...data.traffic_history, 10);
-    const w = 300, h = 45;
-    const pts = data.traffic_history.map((val, idx) => {
-      const x = (idx / (data.traffic_history.length - 1)) * w;
-      const y = h - ((val / maxVal) * (h - 6));
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    }).join(' ');
-    document.getElementById('sparklinePoly').setAttribute('points', pts);
-  }
-
-  // 3. Tunnel Load
-  document.getElementById('loadPercentText').textContent = `${data.interface.load_percentage}%`;
-  document.getElementById('loadProgressBar').style.width = `${data.interface.load_percentage}%`;
-  document.getElementById('activePlayersCount').textContent = `${data.active_players.length} Players`;
-
-  if (data.peers && data.peers.length > 0) {
-    const p = data.peers[0];
-    document.getElementById('peerHandshake').textContent = `Peer: ${p.endpoint || 'Connected'} (${p.latest_handshake_ago})`;
-  } else {
-    document.getElementById('peerHandshake').textContent = 'No WireGuard peers connected';
-  }
-
-  // 4. Protection
-  document.getElementById('metricShield').textContent = data.protection.shield_mode.split(' ')[0];
-  document.getElementById('metricConntrack').textContent = `Conntrack: ${data.protection.conntrack_count.toLocaleString()} states`;
-
-  // 5. Active Players Table with DROP and BAN actions
-  const tbody = document.getElementById('playerTableBody');
-  if (!data.active_players || data.active_players.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color:var(--text-muted); padding:1.5rem">
-      ● Waiting for player connection packets on ${data.interface.name}... (0 active flows)
-    </td></tr>`;
-  } else {
-    tbody.innerHTML = data.active_players.map(p => `
-      <tr>
-        <td class="mono" style="color:var(--green); font-weight:700">${p.client_ip}</td>
-        <td class="mono">${p.client_port}</td>
-        <td class="mono" style="color:var(--cyan); font-weight:600">${p.game_port}</td>
-        <td><span class="tag-proto">${p.protocol}</span></td>
-        <td><span class="tag-state">${p.state}</span></td>
-        <td class="mono" style="color:var(--text-muted)">${formatBytes(p.bytes)}</td>
-        <td>
-          <div style="display:flex; gap:0.4rem">
-            <button class="btn btn-danger" style="font-size:0.75rem; padding:0.2rem 0.6rem"
-              onclick="dropFlow('${p.client_ip}', ${p.client_port}, '${p.protocol}')">
-              ⚡ Drop
-            </button>
-            <button class="btn btn-secondary" style="font-size:0.75rem; padding:0.2rem 0.6rem"
-              onclick="prefillBan('${p.client_ip}')">
-              🛡️ Ban
-            </button>
-          </div>
-        </td>
-      </tr>
-    `).join('');
-  }
-
-  // 6. Packet Event Logs
-  if (!isPaused && data.packet_events && data.packet_events.length > 0) {
-    const logBox = document.getElementById('eventLogContainer');
-    logBox.innerHTML = data.packet_events.map(ev => {
-      let tagClass = 'log-tag-traffic';
-      if (ev.event_type === 'CONNECTED') tagClass = 'log-tag-connected';
-      if (ev.event_type === 'DISCONNECTED') tagClass = 'log-tag-disconnected';
-      return `<div class="log-line">
-        <span class="log-time">[${ev.timestamp}]</span>
-        <span class="${tagClass}">[${ev.event_type}]</span>
-        <span class="log-msg">${ev.message}</span>
-      </div>`;
-    }).join('');
-    logBox.scrollTop = logBox.scrollHeight;
-  }
-}
-
-async function dropFlow(ip, port, proto) {
-  if (!confirm(`Are you sure you want to terminate kernel connection flow for ${ip}:${port} (${proto})?`)) return;
-  try {
-    const res = await fetch('/api/connections/drop', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({ client_ip: ip, client_port: port, protocol: proto })
-    });
-    if (res.ok) {
-      showAlert(`Terminated connection flow ${ip}:${port}`, 'success');
-      poll();
-    } else {
-      showAlert('Failed to drop connection: ' + (await res.text()));
-    }
-  } catch (e) {
-    showAlert('Error dropping connection: ' + e.message);
-  }
-}
-
-function prefillBan(ip) {
-  switchTab('security');
-  document.getElementById('b_ip').value = ip;
-  document.getElementById('b_reason').value = 'Terminated from live monitor';
-  document.getElementById('b_ip').focus();
-}
-
-async function loadState() {
-  try {
-    const res = await fetch('/api/state', { headers: authHeaders() });
-    if (!res.ok) return;
-    const state = await res.json();
-
-    // Render Mappings
-    const mapBody = document.getElementById('mappingsTableBody');
-    if (!state.mappings || state.mappings.length === 0) {
-      mapBody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:var(--text-muted)">No ingress mappings configured.</td></tr>';
-    } else {
-      mapBody.innerHTML = state.mappings.map(m => `
-        <tr>
-          <td class="mono">${m.id}</td>
-          <td class="mono">${m.server_id}</td>
-          <td class="mono" style="color:var(--cyan)">${m.public_ip}:${m.public_port}</td>
-          <td class="mono">${m.backend_port}</td>
-          <td><span class="tag-proto">${m.protocol.toUpperCase()}</span></td>
-          <td><span class="tag-state" style="${m.enabled ? '' : 'background:rgba(239,68,68,0.2); color:var(--rose)'}">
-            ${m.enabled ? 'ACTIVE' : 'DISABLED'}
-          </span></td>
-          <td>
-            <button class="btn btn-secondary" style="font-size:0.75rem; padding:0.2rem 0.6rem"
-              onclick="toggleMapping('${m.id}', ${!m.enabled})">
-              ${m.enabled ? 'Disable' : 'Enable'}
-            </button>
-          </td>
-        </tr>
-      `).join('');
-    }
-
-    // Render Nodes
-    const nodeBody = document.getElementById('nodesTableBody');
-    if (!state.nodes || state.nodes.length === 0) {
-      nodeBody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-muted)">No nodes enrolled.</td></tr>';
-    } else {
-      nodeBody.innerHTML = state.nodes.map(n => `
-        <tr>
-          <td class="mono">${n.id}</td>
-          <td>${n.name}</td>
-          <td class="mono" style="color:var(--cyan)">${n.tunnel_ip}</td>
-          <td class="mono" style="font-size:0.75rem">${n.public_key}</td>
-        </tr>
-      `).join('');
-    }
-
-    // Render Servers
-    const srvBody = document.getElementById('serversTableBody');
-    if (!state.servers || state.servers.length === 0) {
-      srvBody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-muted)">No servers registered.</td></tr>';
-    } else {
-      srvBody.innerHTML = state.servers.map(s => `
-        <tr>
-          <td class="mono">${s.id}</td>
-          <td class="mono">${s.node_id}</td>
-          <td class="mono">${s.customer_id}</td>
-          <td class="mono" style="font-size:0.75rem">${s.pterodactyl_id}</td>
-        </tr>
-      `).join('');
-    }
-
-    // Render Bans
-    const banBody = document.getElementById('bansTableBody');
-    if (!state.bans || state.bans.length === 0) {
-      banBody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted)">No active bans.</td></tr>';
-    } else {
-      banBody.innerHTML = state.bans.map(b => `
-        <tr>
-          <td class="mono">${b.id}</td>
-          <td class="mono" style="color:var(--rose)">${b.ip}</td>
-          <td>${b.reason}</td>
-          <td class="mono">${b.mapping_id || '-'}</td>
-          <td class="mono" style="font-size:0.75rem">${b.created_at}</td>
-          <td>
-            <button class="btn btn-danger" style="font-size:0.75rem; padding:0.2rem 0.6rem"
-              onclick="deleteBan(${b.id})">
-              Delete
-            </button>
-          </td>
-        </tr>
-      `).join('');
-    }
-  } catch (err) {}
-}
-
-async function submitMapping() {
-  const data = {
-    id: document.getElementById('m_id').value.trim(),
-    server_id: document.getElementById('m_server').value.trim(),
-    public_ip: document.getElementById('m_ip').value.trim(),
-    public_port: parseInt(document.getElementById('m_port').value.trim(), 10),
-    backend_port: parseInt(document.getElementById('m_bport').value.trim(), 10),
-    protocol: document.getElementById('m_proto').value
-  };
-  if (!data.id || !data.public_ip || isNaN(data.public_port)) {
-    showAlert('Please fill in all mapping fields');
-    return;
-  }
-  const r = await fetch('/api/mappings', { method: 'POST', headers: authHeaders(), body: JSON.stringify(data) });
-  if (r.ok) {
-    showAlert('Mapping reserved successfully', 'success');
-    poll();
-  } else {
-    showAlert(await r.text());
-  }
-}
-
-async function toggleMapping(id, enable) {
-  const url = `/api/mappings/${id}/${enable ? 'enable' : 'disable'}`;
-  const r = await fetch(url, { method: 'POST', headers: authHeaders() });
-  if (r.ok) poll();
-  else showAlert(await r.text());
-}
-
-async function submitNode() {
-  const data = {
-    id: document.getElementById('n_id').value.trim(),
-    name: document.getElementById('n_name').value.trim(),
-    tunnel_ip: document.getElementById('n_ip').value.trim(),
-    public_key: document.getElementById('n_key').value.trim()
-  };
-  const r = await fetch('/api/nodes', { method: 'POST', headers: authHeaders(), body: JSON.stringify(data) });
-  if (r.ok) {
-    showAlert('Node enrolled successfully', 'success');
-    poll();
-  } else showAlert(await r.text());
-}
-
-async function submitServer() {
-  const data = {
-    id: document.getElementById('s_id').value.trim(),
-    node_id: document.getElementById('s_node').value.trim(),
-    customer_id: document.getElementById('s_cust').value.trim(),
-    pterodactyl_id: document.getElementById('s_ptero').value.trim()
-  };
-  const r = await fetch('/api/servers', { method: 'POST', headers: authHeaders(), body: JSON.stringify(data) });
-  if (r.ok) {
-    showAlert('Server registered successfully', 'success');
-    poll();
-  } else showAlert(await r.text());
-}
-
-async function submitBan() {
-  const exp = document.getElementById('b_exp').value.trim();
-  const data = {
-    ip: document.getElementById('b_ip').value.trim(),
-    reason: document.getElementById('b_reason').value.trim(),
-    mapping_id: document.getElementById('b_mapping').value.trim() || null,
-    expires_in_secs: exp ? parseInt(exp, 10) : null
-  };
-  const r = await fetch('/api/bans', { method: 'POST', headers: authHeaders(), body: JSON.stringify(data) });
-  if (r.ok) {
-    showAlert('IP ban recorded', 'success');
-    poll();
-  } else showAlert(await r.text());
-}
-
-async function deleteBan(id) {
-  const r = await fetch(`/api/bans/${id}/delete`, { method: 'POST', headers: authHeaders() });
-  if (r.ok) poll();
-  else showAlert(await r.text());
-}
-
-/* Minecraft Servers & SLP Functions */
-async function refreshMinecraftServers() {
-  const grid = document.getElementById('mcCardsGrid');
-  try {
-    const res = await fetch('/api/state', { headers: authHeaders() });
-    if (!res.ok) return;
-    const state = await res.json();
-    if (!state.mappings || state.mappings.length === 0) {
-      grid.innerHTML = '<div style="color:var(--text-muted); padding:1rem">No configured server mappings. Add mappings in the Port Mappings tab.</div>';
-      return;
-    }
-
-    grid.innerHTML = '<div style="color:var(--text-muted); padding:1rem">Probing Minecraft servers with authentic SLP packets...</div>';
-    let html = '';
-
-    for (const m of state.mappings) {
-      if (!m.enabled) continue;
-      const statusRes = await fetch(`/api/minecraft/status?host=127.0.0.1&port=${m.backend_port}`, { headers: authHeaders() });
-      const st = statusRes.ok ? await statusRes.json() : { online: false, version_name: 'Unknown', motd: 'Offline' };
-
-      const onlineBadge = st.online 
-        ? `<span class="status-pill online"><span class="dot"></span> ONLINE</span>`
-        : `<span class="status-pill offline"><span class="dot"></span> OFFLINE</span>`;
-
-      html += `
-        <div class="mc-card">
-          <div class="mc-card-header">
-            <div>
-              <div class="mc-title">${m.server_id || m.id}</div>
-              <div style="font-size:0.8rem; color:var(--text-muted); font-family:var(--mono)">Port ${m.backend_port} (${m.protocol.toUpperCase()})</div>
-            </div>
-            ${onlineBadge}
-          </div>
-
-          <div class="mc-motd-box">
-            ${st.online ? renderColoredMotd(st.motd || 'A Minecraft Server') : '<span style="color:#64748b">Server not responding to SLP ping</span>'}
-          </div>
-
-          <div class="mc-stat-row">
-            <span>Edition: <strong style="color:#fff">${st.edition || (m.protocol === 'udp' ? 'Bedrock' : 'Java')}</strong></span>
-            <span>Version: <strong style="color:var(--cyan)">${st.version_name || '-'}</strong></span>
-          </div>
-
-          <div class="mc-stat-row">
-            <span>Players: <strong style="color:var(--green)">${st.online_players || 0} / ${st.max_players || 0}</strong></span>
-            <span>Ping: <strong style="color:var(--amber)">${st.latency_ms ? st.latency_ms + 'ms' : '-'}</strong></span>
-          </div>
-
-          <!-- RCON console for this server -->
-          <div style="margin-top:0.5rem; border-top:1px solid var(--card-border); padding-top:0.5rem">
-            <div style="font-size:0.75rem; color:var(--text-muted); margin-bottom:0.25rem">Quick RCON Console:</div>
-            <div class="mc-rcon-input-group">
-              <input id="rcon_cmd_${m.id}" class="form-input" style="flex:1" placeholder="RCON Command (e.g. list, tps, say Hi)...">
-              <input id="rcon_pass_${m.id}" class="form-input" type="password" style="width:110px" placeholder="Password">
-              <button class="btn" style="font-size:0.75rem" onclick="sendServerRcon('${m.id}', ${m.backend_port})">Send</button>
-            </div>
-            <div id="rcon_out_${m.id}" style="display:none; margin-top:0.4rem; font-size:0.75rem; font-family:var(--mono); background:#020408; padding:0.4rem; border-radius:4px; color:#38bdf8"></div>
-          </div>
-        </div>
-      `;
-    }
-
-    grid.innerHTML = html || '<div style="color:var(--text-muted); padding:1rem">No enabled mappings found.</div>';
-  } catch (e) {
-    grid.innerHTML = `<div style="color:var(--rose); padding:1rem">Failed probing servers: ${e.message}</div>`;
-  }
-}
-
-async function sendServerRcon(mapId, port) {
-  const cmd = document.getElementById(`rcon_cmd_${mapId}`).value.trim();
-  const pass = document.getElementById(`rcon_pass_${mapId}`).value.trim();
-  const outBox = document.getElementById(`rcon_out_${mapId}`);
-  if (!cmd) return;
-
-  outBox.style.display = 'block';
-  outBox.textContent = 'Executing...';
-
-  try {
-    const res = await fetch('/api/minecraft/rcon', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({ host: '127.0.0.1', port: port, password: pass, command: cmd })
-    });
-    const data = await res.json();
-    outBox.textContent = data.output || (data.success ? 'Success (no output)' : 'Failed');
-    outBox.style.color = data.success ? '#38bdf8' : '#ef4444';
-  } catch (e) {
-    outBox.textContent = 'Error: ' + e.message;
-    outBox.style.color = '#ef4444';
-  }
-}
-
-async function runManualProbe() {
-  const host = document.getElementById('probe_host').value.trim() || '127.0.0.1';
-  const port = parseInt(document.getElementById('probe_port').value.trim() || '25565', 10);
-  const box = document.getElementById('probeResultBox');
-  box.style.display = 'block';
-  box.innerHTML = 'Sending real SLP / RakNet ping...';
-
-  try {
-    const res = await fetch(`/api/minecraft/status?host=${encodeURIComponent(host)}&port=${port}`, { headers: authHeaders() });
-    const data = await res.json();
-    if (data.online) {
-      box.innerHTML = `
-        <div style="color:var(--green); font-weight:700">✓ Server Online (${data.edition}) — Latency: ${data.latency_ms}ms</div>
-        <div style="margin-top:0.3rem">Version: <strong>${data.version_name}</strong> (Protocol ${data.protocol_version})</div>
-        <div>Players: <strong>${data.online_players} / ${data.max_players}</strong></div>
-        <div style="margin-top:0.4rem; padding:0.5rem; background:#020408; border-radius:4px">${renderColoredMotd(data.motd || 'A Minecraft Server')}</div>
-      `;
-    } else {
-      box.innerHTML = `<span style="color:var(--rose)">✗ Server unreachable at ${host}:${port}</span>`;
-    }
-  } catch (e) {
-    box.innerHTML = `<span style="color:var(--rose)">Probe error: ${e.message}</span>`;
-  }
-}
-
-function renderColoredMotd(motd) {
-  if (!motd) return '';
-  const colors = {
-    '0': '#000000', '1': '#0000aa', '2': '#00aa00', '3': '#00aaaa',
-    '4': '#aa0000', '5': '#aa00aa', '6': '#ffaa00', '7': '#aaaaaa',
-    '8': '#555555', '9': '#5555ff', 'a': '#55ff55', 'b': '#55ffff',
-    'c': '#ff5555', 'd': '#ff55ff', 'e': '#ffff55', 'f': '#ffffff'
-  };
-  let curColor = '#f8fafc';
-  let isBold = false;
-  let res = '';
-  let i = 0;
-  while (i < motd.length) {
-    if ((motd[i] === '§' || motd[i] === '&') && i + 1 < motd.length) {
-      const code = motd[i+1].toLowerCase();
-      if (colors[code]) {
-        curColor = colors[code];
-        isBold = false;
-      } else if (code === 'l') {
-        isBold = true;
-      } else if (code === 'r') {
-        curColor = '#f8fafc';
-        isBold = false;
-      }
-      i += 2;
-    } else {
-      const char = motd[i] === '\n' ? '<br>' : (motd[i] === ' ' ? '&nbsp;' : motd[i]);
-      res += `<span style="color:${curColor}; font-weight:${isBold ? '700' : '400'}">${char}</span>`;
-      i++;
-    }
-  }
-  return res;
-}
-
-/* Real-Time Logs Viewer */
-async function fetchLogs() {
-  const container = document.getElementById('fullLogContainer');
-  const lvl = document.getElementById('logLevelSelect').value;
-  try {
-    const res = await fetch(`/api/logs?level=${lvl}&limit=150`, { headers: authHeaders() });
-    if (!res.ok) return;
-    const logs = await res.json();
-    if (!logs || logs.length === 0) {
-      container.innerHTML = '<div class="log-line"><span class="log-msg" style="color:var(--text-muted)">No logs recorded yet.</span></div>';
-      return;
-    }
-    container.innerHTML = logs.map(l => {
-      let lvlClass = 'log-lvl-info';
-      if (l.level === 'WARN') lvlClass = 'log-lvl-warn';
-      if (l.level === 'ERROR') lvlClass = 'log-lvl-error';
-      if (l.level === 'SECURITY') lvlClass = 'log-lvl-security';
-      if (l.level === 'PACKET') lvlClass = 'log-lvl-packet';
-      return `<div class="log-line">
-        <span class="log-time">[${l.timestamp}]</span>
-        <span class="log-source">[${l.source}]</span>
-        <span class="${lvlClass}">[${l.level}]</span>
-        <span class="log-msg">${l.message}</span>
-      </div>`;
-    }).join('');
-    container.scrollTop = container.scrollHeight;
-  } catch (e) {}
-}
-
-function downloadLogs() {
-  const text = document.getElementById('fullLogContainer').innerText;
-  const blob = new Blob([text], { type: 'text/plain' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `wirenet_logs_${Date.now()}.log`;
-  a.click();
-}
-
-/* Command Console */
-function appendConsole(text) {
-  const box = document.getElementById('consoleOutput');
-  box.textContent += text + '\n';
-  box.scrollTop = box.scrollHeight;
-}
-
-function clearConsole() {
-  document.getElementById('consoleOutput').textContent = 'wirenet@hub:~$ ';
-}
-
-function runQuickCmd(cmd) {
-  document.getElementById('consoleInput').value = cmd;
-  executeConsoleInput();
-}
-
-async function runSniffCmd() {
-  appendConsole(`wirenet@hub:~$ tcpdump -c 20 -nn -i wg0`);
-  try {
-    const t0 = performance.now();
-    const res = await fetch('/api/packets/sniff', { headers: authHeaders() });
-    const dt = Math.round(performance.now() - t0);
-    if (!res.ok) throw new Error(await res.text());
-    const packets = await res.json();
-    if (packets.length === 0) {
-      appendConsole('No packets captured on wg0 during sample window.\nwirenet@hub:~$ ');
-    } else {
-      appendConsole(packets.join('\n') + `\n[Sample captured in ${dt}ms]\nwirenet@hub:~$ `);
-    }
-  } catch (e) {
-    appendConsole(`Sniff error: ${e.message}\nwirenet@hub:~$ `);
-  }
-}
-
-async function executeConsoleInput() {
-  const input = document.getElementById('consoleInput');
-  const cmd = input.value.trim();
-  if (!cmd) return;
-
-  cmdHistory.push(cmd);
-  cmdHistIdx = cmdHistory.length;
-  input.value = '';
-
-  appendConsole(`wirenet@hub:~$ ${cmd}`);
-  document.getElementById('cmdExecTimer').textContent = 'Running...';
-
-  try {
-    const t0 = performance.now();
-    const res = await fetch('/api/commands/exec', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({ command: cmd })
-    });
-    const dt = Math.round(performance.now() - t0);
-    document.getElementById('cmdExecTimer').textContent = `Done in ${dt}ms`;
-
-    if (!res.ok) throw new Error(await res.text());
-    const data = await res.json();
-    appendConsole(data.output + `\n[Finished in ${data.duration_ms}ms]\nwirenet@hub:~$ `);
-  } catch (e) {
-    document.getElementById('cmdExecTimer').textContent = 'Error';
-    appendConsole(`Command failed: ${e.message}\nwirenet@hub:~$ `);
-  }
-}
-
-function handleConsoleKey(e) {
-  if (e.key === 'Enter') {
-    executeConsoleInput();
-  } else if (e.key === 'ArrowUp') {
-    if (cmdHistIdx > 0) {
-      cmdHistIdx--;
-      document.getElementById('consoleInput').value = cmdHistory[cmdHistIdx];
-    }
-  } else if (e.key === 'ArrowDown') {
-    if (cmdHistIdx < cmdHistory.length - 1) {
-      cmdHistIdx++;
-      document.getElementById('consoleInput').value = cmdHistory[cmdHistIdx];
-    } else {
-      cmdHistIdx = cmdHistory.length;
-      document.getElementById('consoleInput').value = '';
-    }
-  }
-}
-
-// Initial polls
-poll();
-setInterval(poll, 1000);
-</script>
-</body>
-</html>
-"#;
 
 #[cfg(test)]
 mod tests {
@@ -2078,9 +2836,459 @@ mod tests {
         let token_path = temp_dir.join("test.token");
         let token = create_token(&token_path).unwrap();
         assert_eq!(token.len(), 64);
-        assert!(create_token(&token_path).is_err()); // Refuses to overwrite
+        assert!(create_token(&token_path).is_err());
         let loaded = load_token(&token_path).unwrap();
         assert_eq!(token, loaded);
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_console_command_allowlist() {
+        assert_eq!(
+            resolve_console_command("help").unwrap(),
+            ConsoleAction::Help
+        );
+        assert_eq!(
+            resolve_console_command("mc: say hi").unwrap(),
+            ConsoleAction::Rcon("say hi".into())
+        );
+        assert_eq!(
+            resolve_console_command("wirenet shield strict").unwrap(),
+            ConsoleAction::Wirenet(vec!["shield".into(), "strict".into()])
+        );
+        assert!(resolve_console_command("rm -rf /").is_err());
+        assert!(resolve_console_command("wirenet status; id").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_dashboard_security_sessions_csrf_and_crud() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let token = "a".repeat(64);
+        let app = build_router(
+            store,
+            PathBuf::from(":memory:"),
+            PathBuf::from("/nonexistent/wg0.conf"),
+            token.clone(),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Unauthenticated /api/state must fail with 401 and include security headers
+        let resp = raw_http(addr, "GET", "/api/state", &[], None).await;
+        assert!(resp.starts_with("HTTP/1.1 401"));
+        assert!(resp.to_ascii_lowercase().contains("x-frame-options: deny"));
+
+        // 2. Bearer token still succeeds for CLI/automation callers
+        let bearer_hdr = format!("Authorization: Bearer {token}");
+        let resp_ok = raw_http(addr, "GET", "/api/state", &[&bearer_hdr], None).await;
+        assert!(resp_ok.starts_with("HTTP/1.1 200"));
+        assert!(resp_ok.contains("\"shield_mode\":\"standard\""));
+
+        // 3. Wrong logins trigger brute-force rate limit after 5 tries
+        for i in 0..5 {
+            let r = raw_http(
+                addr,
+                "POST",
+                "/api/auth/login",
+                &[],
+                Some(r#"{"token":"wrongtoken"}"#),
+            )
+            .await;
+            if i < 4 {
+                assert!(r.starts_with("HTTP/1.1 401"));
+            } else {
+                assert!(r.starts_with("HTTP/1.1 429"));
+            }
+        }
+
+        // Test CSRF & session login from a separate store without waiting 60s
+        server.abort();
+
+        let store2 = Store::open(Path::new(":memory:")).unwrap();
+        let app2 = build_router(
+            store2,
+            PathBuf::from(":memory:"),
+            PathBuf::from("/nonexistent/wg0.conf"),
+            token.clone(),
+        );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app2).await;
+        });
+
+        let login_body = format!(r#"{{"token":"{token}"}}"#);
+        let login_resp = raw_http(addr2, "POST", "/api/auth/login", &[], Some(&login_body)).await;
+        assert!(login_resp.starts_with("HTTP/1.1 200"));
+        let cookie_line = login_resp
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("set-cookie present");
+        assert!(cookie_line.to_ascii_lowercase().contains("httponly"));
+        let sid = cookie_line
+            .split("wirenet_session=")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let csrf_json: serde_json::Value =
+            serde_json::from_str(login_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let csrf = csrf_json["csrf_token"].as_str().unwrap().to_string();
+
+        // Cookie GET succeeds
+        let cookie_hdr = format!("Cookie: wirenet_session={sid}");
+        let st_resp = raw_http(addr2, "GET", "/api/snapshot", &[&cookie_hdr], None).await;
+        assert!(st_resp.starts_with("HTTP/1.1 200"));
+
+        // Cookie POST without CSRF must be blocked 403
+        let no_csrf = raw_http(
+            addr2,
+            "POST",
+            "/api/nodes",
+            &[&cookie_hdr],
+            Some(r#"{"id":"n1","name":"N1","tunnel_ip":"10.200.0.2","public_key":"aGVsbG93b3JsZHByaXZhdGVrZXkxMjM0NTY3ODkwMTI="}"#),
+        )
+        .await;
+        assert!(no_csrf.starts_with("HTTP/1.1 403"));
+
+        // Cookie POST with valid CSRF succeeds, plus update node succeeds
+        let csrf_hdr = format!("X-WireNet-CSRF: {csrf}");
+        let add_ok = raw_http(
+            addr2,
+            "POST",
+            "/api/nodes",
+            &[&cookie_hdr, &csrf_hdr],
+            Some(r#"{"id":"n1","name":"N1","tunnel_ip":"10.200.0.2","public_key":"aGVsbG93b3JsZHByaXZhdGVrZXkxMjM0NTY3ODkwMTI="}"#),
+        )
+        .await;
+        assert!(add_ok.starts_with("HTTP/1.1 201"));
+
+        let upd_ok = raw_http(
+            addr2,
+            "POST",
+            "/api/nodes/n1/update",
+            &[&cookie_hdr, &csrf_hdr],
+            Some(r#"{"name":"Updated Node 1","tunnel_ip":"10.200.0.5","public_key":"aGVsbG93b3JsZHByaXZhdGVrZXkxMjM0NTY3ODkwMTI=","status":"draining"}"#),
+        )
+        .await;
+        assert!(upd_ok.starts_with("HTTP/1.1 200"));
+
+        let del_ok = raw_http(
+            addr2,
+            "POST",
+            "/api/nodes/n1/delete",
+            &[&cookie_hdr, &csrf_hdr],
+            None,
+        )
+        .await;
+        assert!(del_ok.starts_with("HTTP/1.1 200"));
+
+        s2.abort();
+    }
+
+    #[tokio::test]
+    async fn test_auth_policy_toggles_and_port_assign_api() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let token = "b".repeat(64);
+        let app = build_router(
+            store,
+            PathBuf::from(":memory:"),
+            PathBuf::from("/nonexistent/wg0.conf"),
+            token.clone(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. First load has no password configured -> Token Only gate
+        let sess0 = raw_http(addr, "GET", "/api/auth/session", &[], None).await;
+        assert!(sess0.starts_with("HTTP/1.1 200"));
+        assert!(sess0.contains("\"has_password\":false"));
+        assert!(sess0.contains("\"password_login_enabled\":false"));
+        assert!(sess0.contains("\"allow_token_web_login\":true"));
+
+        // 2. Sign in with Dashboard Token
+        let login_tok = format!(r#"{{"token":"{token}"}}"#);
+        let lresp = raw_http(addr, "POST", "/api/auth/login", &[], Some(&login_tok)).await;
+        assert!(lresp.starts_with("HTTP/1.1 200"));
+        let sid = lresp
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap()
+            .split("wirenet_session=")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf =
+            serde_json::from_str::<serde_json::Value>(lresp.split("\r\n\r\n").nth(1).unwrap())
+                .unwrap()["csrf_token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        let ch = format!("Cookie: wirenet_session={sid}");
+        let xh = format!("X-WireNet-CSRF: {csrf}");
+
+        // 3. Configure Operator Username + Password
+        let set_pwd = raw_http(
+            addr,
+            "POST",
+            "/api/auth/password",
+            &[&ch, &xh],
+            Some(r#"{"username":"ops","password":"SuperStrongPassword123","enabled":true,"allow_token_web_login":true}"#),
+        )
+        .await;
+        assert!(set_pwd.starts_with("HTTP/1.1 200"));
+        assert!(set_pwd.contains("\"password_login_enabled\":true"));
+
+        // 4. Toggle Dashboard Token Web Sign-In OFF -> token web login fails 403, password login works 200, API Bearer stays 200
+        let tog_tok_off = raw_http(
+            addr,
+            "POST",
+            "/api/auth/password",
+            &[&ch, &xh],
+            Some(r#"{"allow_token_web_login":false}"#),
+        )
+        .await;
+        assert!(tog_tok_off.starts_with("HTTP/1.1 200"));
+        assert!(tog_tok_off.contains("\"allow_token_web_login\":false"));
+
+        let web_tok_blocked =
+            raw_http(addr, "POST", "/api/auth/login", &[], Some(&login_tok)).await;
+        assert!(web_tok_blocked.starts_with("HTTP/1.1 403"));
+
+        let web_pwd_ok = raw_http(
+            addr,
+            "POST",
+            "/api/auth/login",
+            &[],
+            Some(r#"{"username":"ops","password":"SuperStrongPassword123"}"#),
+        )
+        .await;
+        assert!(web_pwd_ok.starts_with("HTTP/1.1 200"));
+
+        let bh = format!("Authorization: Bearer {token}");
+        let cli_ok = raw_http(addr, "GET", "/api/state", &[&bh], None).await;
+        assert!(cli_ok.starts_with("HTTP/1.1 200"));
+
+        // 5. Toggle Password Login OFF -> auto re-enables Token Web Login & blocks password login 403
+        let tog_pwd_off = raw_http(
+            addr,
+            "POST",
+            "/api/auth/password",
+            &[&ch, &xh],
+            Some(r#"{"enabled":false}"#),
+        )
+        .await;
+        assert!(tog_pwd_off.starts_with("HTTP/1.1 200"));
+        assert!(tog_pwd_off.contains("\"password_login_enabled\":false"));
+        assert!(tog_pwd_off.contains("\"allow_token_web_login\":true"));
+
+        let web_pwd_blocked = raw_http(
+            addr,
+            "POST",
+            "/api/auth/login",
+            &[],
+            Some(r#"{"username":"ops","password":"SuperStrongPassword123"}"#),
+        )
+        .await;
+        assert!(web_pwd_blocked.starts_with("HTTP/1.1 403"));
+
+        // Toggling Password Login back ON preserves previously saved password hash
+        let tog_pwd_back = raw_http(
+            addr,
+            "POST",
+            "/api/auth/password",
+            &[&ch, &xh],
+            Some(r#"{"enabled":true}"#),
+        )
+        .await;
+        assert!(tog_pwd_back.starts_with("HTTP/1.1 200"));
+        assert!(tog_pwd_back.contains("\"password_login_enabled\":true"));
+        let web_pwd_restored = raw_http(
+            addr,
+            "POST",
+            "/api/auth/login",
+            &[],
+            Some(r#"{"username":"ops","password":"SuperStrongPassword123"}"#),
+        )
+        .await;
+        assert!(web_pwd_restored.starts_with("HTTP/1.1 200"));
+        let _ = raw_http(
+            addr,
+            "POST",
+            "/api/auth/password",
+            &[&ch, &xh],
+            Some(r#"{"enabled":false}"#),
+        )
+        .await;
+
+        // Cannot disable Token Web Login while Password Login is disabled
+        let invalid_lockout = raw_http(
+            addr,
+            "POST",
+            "/api/auth/password",
+            &[&ch, &xh],
+            Some(r#"{"allow_token_web_login":false}"#),
+        )
+        .await;
+        assert!(invalid_lockout.starts_with("HTTP/1.1 400"));
+
+        // 6. Test /api/ports/assign & /api/ports/suggest across Single-IP & Multi-IP
+        for (nid, tip, key) in [
+            ("node-1", "10.200.0.2", "c".repeat(43) + "="),
+            ("node-2", "10.200.0.3", "d".repeat(43) + "="),
+        ] {
+            let body = format!(
+                r#"{{"id":"{nid}","name":"{nid}","tunnel_ip":"{tip}","public_key":"{key}"}}"#
+            );
+            let nr = raw_http(addr, "POST", "/api/nodes", &[&ch, &xh], Some(&body)).await;
+            assert!(nr.starts_with("HTTP/1.1 201"));
+        }
+
+        let a1 = raw_http(
+            addr,
+            "POST",
+            "/api/ports/assign",
+            &[&ch, &xh],
+            Some(r#"{"node_id":"node-1","container_name":"mc-survival","backend_port":25565,"protocol":"tcp","public_ip":"172.31.0.10"}"#),
+        )
+        .await;
+        assert!(a1.starts_with("HTTP/1.1 201"));
+        assert!(a1.contains("\"public_port\":25565"));
+
+        let sug_single = raw_http(
+            addr,
+            "GET",
+            "/api/ports/suggest?public_ip=172.31.0.10&preferred=25565&protocol=tcp",
+            &[&bh],
+            None,
+        )
+        .await;
+        assert!(sug_single.contains("\"suggested_port\":25566"));
+
+        let sug_multi = raw_http(
+            addr,
+            "GET",
+            "/api/ports/suggest?public_ip=172.31.0.11&preferred=25565&protocol=tcp",
+            &[&bh],
+            None,
+        )
+        .await;
+        assert!(sug_multi.contains("\"suggested_port\":25565"));
+
+        // Auto-assign node-2 on main IP -> picks 25566; auto-assign node-2 on secondary IP -> picks 25565
+        let a2_single = raw_http(
+            addr,
+            "POST",
+            "/api/ports/assign",
+            &[&ch, &xh],
+            Some(r#"{"node_id":"node-2","container_name":"mc-lobby","backend_port":25565,"protocol":"tcp","public_ip":"172.31.0.10","public_port":0}"#),
+        )
+        .await;
+        assert!(a2_single.starts_with("HTTP/1.1 201"));
+        assert!(a2_single.contains("\"public_port\":25566"));
+
+        let a2_multi = raw_http(
+            addr,
+            "POST",
+            "/api/ports/assign",
+            &[&ch, &xh],
+            Some(r#"{"node_id":"node-2","container_name":"mc-lobby","backend_port":25565,"protocol":"tcp","public_ip":"172.31.0.11","public_port":0}"#),
+        )
+        .await;
+        assert!(a2_multi.starts_with("HTTP/1.1 201"));
+        assert!(a2_multi.contains("\"public_port\":25565"));
+
+        // Explicit duplicate endpoint conflict returns helpful suggestion
+        let dup = raw_http(
+            addr,
+            "POST",
+            "/api/mappings",
+            &[&ch, &xh],
+            Some(r#"{"id":"dup-map","server_id":"srv-node-2-mc-lobby","public_ip":"172.31.0.10","public_port":25565,"backend_port":25565,"protocol":"tcp"}"#),
+        )
+        .await;
+        assert!(!dup.starts_with("HTTP/1.1 2"));
+        assert!(dup.contains("already in use"));
+        assert!(dup.contains("25567"));
+
+        // 7. Test Custom Firewall Rules, Shield Logs & Hardening Config API
+        let fw_add = raw_http(
+            addr,
+            "POST",
+            "/api/firewall/rules",
+            &[&ch, &xh],
+            Some(r#"{"id":"block-bot-subnet","priority":10,"action":"drop","source_cidr":"203.0.113.0/24","protocol":"tcp","public_port":25565,"comment":"Flood source"}"#),
+        )
+        .await;
+        assert!(fw_add.starts_with("HTTP/1.1 201"));
+
+        let fw_list = raw_http(addr, "GET", "/api/firewall/rules", &[&bh], None).await;
+        assert!(fw_list.starts_with("HTTP/1.1 200"));
+        assert!(fw_list.contains("block-bot-subnet"));
+
+        let fw_tog = raw_http(
+            addr,
+            "POST",
+            "/api/firewall/rules/block-bot-subnet/toggle",
+            &[&ch, &xh],
+            Some(r#"{"enabled":false}"#),
+        )
+        .await;
+        assert!(fw_tog.starts_with("HTTP/1.1 200"));
+
+        let fw_logs = raw_http(addr, "GET", "/api/firewall/logs?limit=50", &[&bh], None).await;
+        assert!(fw_logs.starts_with("HTTP/1.1 200"));
+        assert!(fw_logs.contains("block-bot-subnet"));
+
+        let fw_del = raw_http(
+            addr,
+            "POST",
+            "/api/firewall/rules/block-bot-subnet/delete",
+            &[&ch, &xh],
+            None,
+        )
+        .await;
+        assert!(fw_del.starts_with("HTTP/1.1 200"));
+
+        srv.abort();
+    }
+
+    async fn raw_http(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[&str],
+        body: Option<&str>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        for h in extra_headers {
+            req.push_str(h);
+            req.push_str("\r\n");
+        }
+        if let Some(b) = body {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                b.len()
+            ));
+        } else {
+            req.push_str("\r\n");
+        }
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).to_string()
     }
 }

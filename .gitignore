@@ -11,9 +11,11 @@ daemon/target/
 .idea/
 .vscode/
 
-# Local databases and tokens
+# Local databases, runtime lab state, and tokens
 *.db
 *.db-wal
 *.db-shm
 *.token
 *.log
+.sandbox/
+.local-lab/

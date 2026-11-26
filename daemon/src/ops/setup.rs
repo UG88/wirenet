@@ -1,627 +1,442 @@
-use anyhow::{Context, Result};
+use crate::config::{
+    DEFAULT_CONTROL_TOKEN_PATH, DEFAULT_DATABASE_PATH, DEFAULT_GATEWAY_TUNNEL_CIDR,
+    DEFAULT_GATEWAY_TUNNEL_IP, DEFAULT_NODE_TUNNEL_IP, DEFAULT_WG_CONF_PATH, DEFAULT_WG_IFACE,
+};
+use crate::controller::{NodeInput, Store};
+use crate::gateway::GatewayReconciler;
+use crate::net::sys::{
+    default_wan_iface, detect_role, ensure_token, os_release_pretty, run_output, validate_iface,
+    validate_ipv4, validate_ipv4_cidr, validate_wg_key, write_secret_file, HostRole,
+};
+use crate::net::wireguard::load_or_generate_keypair;
+use crate::net::ShieldProfile;
+use crate::node::{DockerWatcher, NodeReconciler};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::fs;
-use std::process::Command;
+use std::path::Path;
+
+pub const NODE_CONFIG_PATH: &str = "/etc/wirenet/node.json";
+pub const ROLE_FILE_PATH: &str = "/etc/wirenet/role";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedNodeConfig {
+    pub node_id: String,
+    pub node_name: String,
+    pub gateway_endpoint: String,
+    pub gateway_key: String,
+    pub virtual_ip: String,
+    pub gateway_tunnel_ip: String,
+    pub control_port: u16,
+    pub wg_iface: String,
+}
 
 pub struct SetupManager;
 
 impl SetupManager {
-    /// Setup Gateway (Hub) VPS
-    pub fn setup_gateway(ports_start: u16, ports_end: u16) -> Result<()> {
+    pub fn setup_gateway(
+        wan_iface: Option<&str>,
+        wg_port: u16,
+        tunnel_cidr: &str,
+        shield_mode: &str,
+    ) -> Result<()> {
+        Self::setup_gateway_with_mtu(wan_iface, wg_port, tunnel_cidr, shield_mode, None)
+    }
+
+    pub fn setup_gateway_with_mtu(
+        wan_iface: Option<&str>,
+        wg_port: u16,
+        tunnel_cidr: &str,
+        shield_mode: &str,
+        wg_mtu: Option<u16>,
+    ) -> Result<()> {
+        let (gw_ip, _) = validate_ipv4_cidr(tunnel_cidr)?;
+        if let Some(wan) = wan_iface {
+            validate_iface(wan)?;
+        }
+        if let Some(m) = wg_mtu {
+            if !(1280..=1500).contains(&m) {
+                bail!("WireGuard MTU must be between 1280 and 1500 (got {m})");
+            }
+        }
+        let shield = ShieldProfile::parse(shield_mode)?;
+        let detected_wan = wan_iface.map(str::to_string).or_else(default_wan_iface);
+
         println!("==========================================================");
-        println!(" 🌐 WireNet Gateway VPS (Hub) 1-Click Setup");
+        println!(" WireNet Gateway Setup (Pure Kernel nftables + WireGuard)");
+        println!(" OS: {}", os_release_pretty());
         println!("==========================================================");
 
-        // 1. Enable IP Forwarding
-        println!("[1/5] Enabling Kernel IP Forwarding...");
-        let _ = Command::new("sysctl")
-            .args(["-w", "net.ipv4.ip_forward=1"])
-            .output();
-        let _ = Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.all.forwarding=1"])
-            .output();
-        let _ = Command::new("systemctl")
-            .args(["stop", "rinetd", "haproxy", "wirenet-gateway"])
-            .output();
-        let _ = Command::new("systemctl")
-            .args(["disable", "rinetd", "haproxy"])
-            .output();
+        fs::create_dir_all("/etc/wirenet").context("creating /etc/wirenet")?;
+        fs::create_dir_all("/etc/wireguard").context("creating /etc/wireguard")?;
+        fs::write(ROLE_FILE_PATH, "gateway\n").context("writing /etc/wirenet/role")?;
 
-        // 2. Ensure WireGuard is installed
-        println!("[2/5] Checking WireGuard installation...");
-        if !Command::new("which")
-            .arg("wg")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            println!("  [+] Installing WireGuard package...");
-            let _ = Command::new("apt-get").args(["update", "-qq"]).output();
-            let _ = Command::new("apt-get")
-                .args([
-                    "install",
-                    "-y",
-                    "-qq",
-                    "wireguard",
-                    "wireguard-tools",
-                    "iptables",
-                ])
-                .output();
+        let store = Store::open(Path::new(DEFAULT_DATABASE_PATH))?;
+        store.set_shield_mode(shield, "setup")?;
+        store.set_setting("gateway_tunnel_ip", &gw_ip.to_string(), "setup")?;
+        store.set_setting("wg_port", &wg_port.to_string(), "setup")?;
+        if let Some(m) = wg_mtu {
+            store.set_setting("wg_mtu", &m.to_string(), "setup")?;
+        }
+        if let Some(wan) = &detected_wan {
+            store.set_setting("wan_iface", wan, "setup")?;
         }
 
-        // 3. Generate Keys if missing
-        println!("[3/5] Generating Cryptographic WireGuard Keys...");
-        let _ = fs::create_dir_all("/etc/wireguard");
+        let control_token = ensure_token(Path::new(DEFAULT_CONTROL_TOKEN_PATH))?;
+        let (_priv_key, pub_key) = load_or_generate_keypair(
+            Path::new("/etc/wireguard/gateway_private.key"),
+            Path::new("/etc/wireguard/gateway_public.key"),
+        )?;
 
-        let priv_key = if let Ok(k) = fs::read_to_string("/etc/wireguard/gateway_private.key") {
-            k.trim().to_string()
-        } else {
-            let out = Command::new("wg")
-                .arg("genkey")
-                .output()
-                .context("Failed to run wg genkey")?;
-            let k = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let _ = fs::write("/etc/wireguard/gateway_private.key", &k);
-            k
-        };
+        let mapping_count = GatewayReconciler::apply_with_options(
+            &store,
+            Path::new(DEFAULT_WG_CONF_PATH),
+            DEFAULT_WG_IFACE,
+            wg_port,
+            tunnel_cidr,
+            detected_wan.as_deref(),
+            None,
+        )?;
 
-        let pub_key = match Self::derive_public_key(&priv_key) {
-            Ok(pk) => {
-                let _ = fs::write("/etc/wireguard/gateway_public.key", &pk);
-                pk
-            }
-            Err(e) => {
-                println!("  [!] Warning: Failed to derive public key: {:?}", e);
-                "UNKNOWN_KEY".to_string()
-            }
-        };
+        Self::install_gateway_systemd(&gw_ip.to_string(), detected_wan.as_deref())?;
 
-        // 4. Write /etc/wireguard/wg0.conf (Preserving any existing [Peer] blocks)
-        println!("[4/5] Writing /etc/wireguard/wg0.conf configuration...");
-        let default_iface = Self::get_default_iface();
-        let existing_peers = Self::extract_existing_peers();
-        let wg_conf = format!(
-            "[Interface]\n\
-            Address = 10.200.0.1/24\n\
-            ListenPort = 51820\n\
-            PrivateKey = {}\n\
-            SaveConfig = false\n\n\
-            PostUp = sysctl -w net.ipv4.ip_forward=1\n\
-            PostUp = sysctl -w net.ipv4.conf.all.forwarding=1\n\
-            PostUp = sysctl -w net.ipv4.conf.all.rp_filter=0\n\
-            PostUp = sysctl -w net.ipv4.conf.default.rp_filter=0\n\
-            PostUp = sysctl -w net.ipv4.conf.wg0.rp_filter=0\n\
-            PostUp = iptables -P FORWARD ACCEPT\n\
-            PostUp = iptables -I FORWARD 1 -j ACCEPT\n\
-            PostUp = iptables -I FORWARD 1 -i wg0 -j ACCEPT\n\
-            PostUp = iptables -I FORWARD 1 -o wg0 -j ACCEPT\n\
-            PostUp = iptables -I INPUT 1 -i wg0 -j ACCEPT\n\
-            PostUp = iptables -I INPUT 1 -p udp --dport 51820 -j ACCEPT\n\
-            PostUp = iptables -I INPUT 1 -p tcp -m multiport --dports {}:{} -j ACCEPT\n\
-            PostUp = iptables -I INPUT 1 -p udp -m multiport --dports {}:{} -j ACCEPT\n\
-            PostUp = iptables -t nat -I PREROUTING 1 -p tcp -m multiport --dports {}:{} -j DNAT --to-destination 10.200.0.2\n\
-            PostUp = iptables -t nat -I PREROUTING 1 -p udp -m multiport --dports {}:{} -j DNAT --to-destination 10.200.0.2\n\
-            PostUp = iptables -t nat -I POSTROUTING 1 -o {} -j MASQUERADE\n\n\
-            PostDown = iptables -D FORWARD -j ACCEPT\n\
-            PostDown = iptables -D INPUT -i wg0 -j ACCEPT\n\
-            PostDown = iptables -t nat -D PREROUTING -p tcp -m multiport --dports {}:{} -j DNAT --to-destination 10.200.0.2\n\
-            PostDown = iptables -t nat -D PREROUTING -p udp -m multiport --dports {}:{} -j DNAT --to-destination 10.200.0.2\n\
-            PostDown = iptables -t nat -D POSTROUTING -o {} -j MASQUERADE\n\n\
-            {}",
-            priv_key, ports_start, ports_end, ports_start, ports_end, ports_start, ports_end, ports_start, ports_end, default_iface, ports_start, ports_end, ports_start, ports_end, default_iface, existing_peers
+        println!(" [✓] Role             : Gateway");
+        println!(" [✓] Tunnel Interface : {DEFAULT_WG_IFACE} ({tunnel_cidr}, UDP/{wg_port})");
+        println!(
+            " [✓] WAN Interface    : {}",
+            detected_wan.as_deref().unwrap_or("auto (any)")
         );
-        fs::write("/etc/wireguard/wg0.conf", wg_conf)?;
-
-        // 5. Activate Interface & Systemd Service
-        println!("[5/5] Activating WireGuard wg0 interface...");
-        let _ = Command::new("ufw").args(["allow", "51820/udp"]).output();
-        let _ = Command::new("ufw")
-            .args(["allow", &format!("{}:{}/tcp", ports_start, ports_end)])
-            .output();
-        let _ = Command::new("ufw")
-            .args(["allow", &format!("{}:{}/udp", ports_start, ports_end)])
-            .output();
-        let _ = Command::new("ufw").args(["allow", "9000"]).output();
-        let _ = Command::new("iptables")
-            .args(["-P", "FORWARD", "ACCEPT"])
-            .output();
-        let _ = Command::new("systemctl")
-            .args(["stop", "wg-quick@wg0"])
-            .output();
-        let _ = Command::new("ip")
-            .args(["link", "del", "dev", "wg0"])
-            .output();
-        let up = Command::new("wg-quick").args(["up", "wg0"]).output();
-        if let Ok(ref u) = up {
-            if !u.status.success() {
-                println!(
-                    "  [!] Notice: {}",
-                    String::from_utf8_lossy(&u.stderr).trim()
-                );
-            }
-        }
-        let _ = Command::new("systemctl")
-            .args(["enable", "--now", "wg-quick@wg0"])
-            .output();
-
-        // Create wirenet-gateway.service
-        Self::install_gateway_systemd(ports_start, ports_end)?;
-
-        println!("\n==========================================================");
-        println!(" [✓] Gateway VPS Installation Succeeded!");
+        println!(" [✓] Shield Profile   : {}", shield.as_str());
+        println!(" [✓] Active Mappings  : {mapping_count}");
+        println!(" [✓] Gateway PubKey   : {pub_key}");
+        println!(" [✓] Control Token    : {DEFAULT_CONTROL_TOKEN_PATH}");
+        println!("----------------------------------------------------------");
+        println!(" On each backend Node, run:");
+        println!(
+            "   wirenet-node setup --gateway <GATEWAY_PUBLIC_IP>:{wg_port} --gateway-key \"{pub_key}\" --virtual-ip 10.200.0.2 --token \"{control_token}\""
+        );
         println!("==========================================================");
-        println!(" Gateway Virtual IP : 10.200.0.1");
-        println!(" Gateway Public Key : {}", pub_key);
-        println!(" Game Port Range    : {}-{}", ports_start, ports_end);
-        println!("==========================================================");
-        if existing_peers.is_empty() {
-            println!(" Next Step: On your Node VPS, run:");
-            println!(
-                "   wirenet setup node --gateway <YOUR_GATEWAY_PUBLIC_IP> --gateway-key \"{}\"",
-                pub_key
-            );
-        } else {
-            println!(" [✓] Existing authorized Node peers were preserved!");
-        }
-        println!("==========================================================");
-
         Ok(())
     }
 
-    /// Automatically applies Real IP Routing in place while keeping all existing keys and peers
+    #[allow(clippy::too_many_arguments)]
+    pub fn setup_node(
+        gateway: &str,
+        gateway_key: &str,
+        virtual_ip: &str,
+        gateway_tunnel_ip: &str,
+        node_id: &str,
+        node_name: &str,
+        control_token: Option<&str>,
+    ) -> Result<()> {
+        validate_ipv4(virtual_ip)?;
+        validate_ipv4(gateway_tunnel_ip)?;
+        let gw_key = validate_wg_key(gateway_key)?;
+        let endpoint = if gateway.contains(':') {
+            gateway.trim().to_string()
+        } else {
+            format!("{}:51820", gateway.trim())
+        };
+
+        println!("==========================================================");
+        println!(" WireNet Node Setup (Symmetric Policy Route + Private Backend)");
+        println!(" OS: {}", os_release_pretty());
+        println!("==========================================================");
+
+        fs::create_dir_all("/etc/wirenet").context("creating /etc/wirenet")?;
+        fs::create_dir_all("/etc/wireguard").context("creating /etc/wireguard")?;
+        fs::write(ROLE_FILE_PATH, "node\n").context("writing /etc/wirenet/role")?;
+
+        if let Some(tok) = control_token.filter(|t| !t.trim().is_empty()) {
+            write_secret_file(
+                Path::new(DEFAULT_CONTROL_TOKEN_PATH),
+                &format!("{}\n", tok.trim()),
+            )?;
+        }
+
+        let persisted = PersistedNodeConfig {
+            node_id: node_id.to_string(),
+            node_name: node_name.to_string(),
+            gateway_endpoint: endpoint.clone(),
+            gateway_key: gw_key.clone(),
+            virtual_ip: virtual_ip.to_string(),
+            gateway_tunnel_ip: gateway_tunnel_ip.to_string(),
+            control_port: 9000,
+            wg_iface: DEFAULT_WG_IFACE.to_string(),
+        };
+        write_secret_file(
+            Path::new(NODE_CONFIG_PATH),
+            &serde_json::to_string_pretty(&persisted)?,
+        )?;
+
+        let (priv_key, pub_key) = load_or_generate_keypair(
+            Path::new("/etc/wireguard/node_private.key"),
+            Path::new("/etc/wireguard/node_public.key"),
+        )?;
+
+        NodeReconciler::setup_network_tunnel_with_opts(
+            &endpoint,
+            &gw_key,
+            virtual_ip,
+            gateway_tunnel_ip,
+            DEFAULT_WG_IFACE,
+            &priv_key,
+            Path::new(DEFAULT_WG_CONF_PATH),
+        )?;
+
+        let rt = tokio::runtime::Handle::try_current();
+        let active_ports = match rt {
+            Ok(handle) => tokio::task::block_in_place(|| {
+                handle
+                    .block_on(DockerWatcher::new("/var/run/docker.sock".into()).scan_active_ports())
+            })
+            .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        NodeReconciler::reconcile_with_cache(
+            virtual_ip,
+            DEFAULT_WG_IFACE,
+            &active_ports,
+            &[],
+            None,
+        )?;
+
+        Self::install_node_systemd(&persisted)?;
+
+        println!(" [✓] Node ID          : {node_id}");
+        println!(" [✓] Node Virtual IP  : {virtual_ip}");
+        println!(" [✓] Node Public Key  : {pub_key}");
+        println!(" [✓] Gateway Endpoint : {endpoint}");
+        println!(" [✓] Container Routes : {}", active_ports.len());
+        println!("----------------------------------------------------------");
+        println!(" Register this Node on your Gateway:");
+        println!("   wirenet peer add \"{pub_key}\" {virtual_ip} --id \"{node_id}\"");
+        println!("==========================================================");
+        Ok(())
+    }
+
+    pub fn load_persisted_node_config() -> Option<PersistedNodeConfig> {
+        fs::read_to_string(NODE_CONFIG_PATH)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    /// Re-applies WireNet desired state in-place without destroying keys or unrelated host rules.
     pub fn apply_real_ip_routing() -> Result<()> {
-        println!("==========================================================");
-        println!(" ⚡ WireNet In-Place Real IP Routing Auto-Applier");
-        println!("==========================================================");
-
-        let is_gateway = fs::read_to_string("/etc/wireguard/wg0.conf")
-            .map(|c| c.contains("10.200.0.1/24"))
-            .unwrap_or(false)
-            || std::path::Path::new("/etc/wireguard/gateway_private.key").exists();
-
-        if is_gateway {
-            println!("[+] Detected Role: GATEWAY VPS (Hub)");
-            Self::setup_gateway(25565, 25700)?;
-        } else {
-            println!("[+] Detected Role: NODE VPS (Spoke)");
-            let mut gw_key = String::new();
-            let mut gw_endpoint = String::new();
-
-            if let Ok(c) = fs::read_to_string("/etc/wireguard/wg0.conf") {
-                for line in c.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("PublicKey") {
-                        if let Some((_, val)) = trimmed.split_once('=') {
-                            gw_key = val.trim().to_string();
-                        }
-                    } else if trimmed.starts_with("Endpoint") {
-                        if let Some((_, val)) = trimmed.split_once('=') {
-                            if let Some(ip) = val.trim().split(':').next() {
-                                gw_endpoint = ip.trim().to_string();
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Auto-repair base64 padding if trailing '=' was stripped
-            if gw_key.len() == 43 {
-                gw_key.push('=');
-            }
-
-            if gw_key.is_empty() || gw_endpoint.is_empty() {
-                println!(" [!] Existing Gateway peer not found in /etc/wireguard/wg0.conf.");
-                println!(" Please run: wirenet setup node --gateway <IP> --gateway-key <KEY>");
-                return Ok(());
-            }
-
-            Self::setup_node(&gw_endpoint, &gw_key)?;
-        }
-
-        println!("==========================================================");
-        println!(" [✓] Real IP Routing Active! Existing Keys & Peers Preserved.");
-        println!("==========================================================");
-        Ok(())
-    }
-
-    fn extract_existing_peers() -> String {
-        if let Ok(existing) = fs::read_to_string("/etc/wireguard/wg0.conf") {
-            let mut peers_text = String::new();
-            let mut in_peer = false;
-            for line in existing.lines() {
-                if line.trim().starts_with("[Peer]") {
-                    in_peer = true;
-                }
-                if in_peer {
-                    peers_text.push_str(line);
-                    peers_text.push('\n');
-                }
-            }
-            peers_text
-        } else {
-            String::new()
-        }
-    }
-
-    /// Setup Node (Spoke) VPS
-    pub fn setup_node(gateway_ip: &str, gateway_pub_key: &str) -> Result<()> {
-        println!("==========================================================");
-        println!(" 🚀 WireNet Pterodactyl Node VPS (Spoke) 1-Click Setup");
-        println!("==========================================================");
-
-        // 1. Enable IP Forwarding, Route Localnet & Loose RP Filter
-        println!("[1/5] Enabling Kernel IP Forwarding & Policy Routing...");
-        let _ = Command::new("sysctl")
-            .args(["-w", "net.ipv4.ip_forward=1"])
-            .output();
-        let _ = Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.all.route_localnet=1"])
-            .output();
-        let _ = Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.default.route_localnet=1"])
-            .output();
-        let _ = Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.all.rp_filter=2"])
-            .output();
-        let _ = Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.default.rp_filter=2"])
-            .output();
-        let _ = Command::new("systemctl")
-            .args(["stop", "rinetd", "haproxy"])
-            .output();
-        let _ = Command::new("systemctl")
-            .args(["disable", "rinetd", "haproxy"])
-            .output();
-
-        // 2. Ensure WireGuard is installed
-        println!("[2/5] Checking WireGuard installation...");
-        if !Command::new("which")
-            .arg("wg")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            println!("  [+] Installing WireGuard package...");
-            let _ = Command::new("apt-get").args(["update", "-qq"]).output();
-            let _ = Command::new("apt-get")
-                .args([
-                    "install",
-                    "-y",
-                    "-qq",
-                    "wireguard",
-                    "wireguard-tools",
-                    "iptables",
-                ])
-                .output();
-        }
-
-        // 3. Generate Keys
-        println!("[3/5] Generating Node Cryptographic Keys...");
-        let _ = fs::create_dir_all("/etc/wireguard");
-
-        let priv_key = if let Ok(k) = fs::read_to_string("/etc/wireguard/node_private.key") {
-            k.trim().to_string()
-        } else {
-            let out = Command::new("wg")
-                .arg("genkey")
-                .output()
-                .context("Failed to run wg genkey")?;
-            let k = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let _ = fs::write("/etc/wireguard/node_private.key", &k);
-            k
-        };
-
-        let pub_key = match Self::derive_public_key(&priv_key) {
-            Ok(pk) => {
-                let _ = fs::write("/etc/wireguard/node_public.key", &pk);
-                pk
-            }
-            Err(e) => {
-                println!("  [!] Warning: Failed to derive public key: {:?}", e);
-                "UNKNOWN_KEY".to_string()
-            }
-        };
-
-        // 4. Write /etc/wireguard/wg0.conf with Policy Routing (Table = off & AllowedIPs = 0.0.0.0/0)
-        println!("[4/5] Configuring WireGuard Node Interface & Symmetric Return Rules...");
-        let primary_ip = Self::get_primary_ip();
-
-        let mut custom_post_up = String::new();
-        let mut custom_post_down = String::new();
-
-        let out = Command::new("docker")
-            .args(["ps", "--format", "{{.ID}}\t{{.Ports}}"])
-            .output();
-        if let Ok(o) = out {
-            let s = String::from_utf8_lossy(&o.stdout);
-            for line in s.lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() < 2 {
-                    continue;
-                }
-                let cid = parts[0];
-                let ports_str = parts[1];
-                let ip_out = Command::new("docker")
-                    .args([
-                        "inspect",
-                        cid,
-                        "--format",
-                        "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
-                    ])
-                    .output();
-                if let Ok(io) = ip_out {
-                    let cip = String::from_utf8_lossy(&io.stdout).trim().to_string();
-                    if !cip.is_empty() {
-                        for port_part in ports_str.split(',') {
-                            if let Some(arrow) = port_part.find("->") {
-                                let host_p = port_part[..arrow]
-                                    .split(':')
-                                    .next_back()
-                                    .unwrap_or("0")
-                                    .trim();
-                                let cont_p = port_part[arrow + 2..]
-                                    .split('/')
-                                    .next()
-                                    .unwrap_or("0")
-                                    .trim();
-                                if let (Ok(hp), Ok(cp)) =
-                                    (host_p.parse::<u16>(), cont_p.parse::<u16>())
-                                {
-                                    if hp >= 1024 {
-                                        custom_post_up.push_str(&format!("PostUp = iptables -t nat -I PREROUTING 1 -i wg0 -p tcp --dport {} -j DNAT --to-destination {}:{}\n", hp, cip, cp));
-                                        custom_post_up.push_str(&format!("PostUp = iptables -t nat -I PREROUTING 1 -i wg0 -p udp --dport {} -j DNAT --to-destination {}:{}\n", hp, cip, cp));
-                                        custom_post_up.push_str(&format!("PostUp = iptables -t nat -I PREROUTING 1 -d 10.200.0.2 -p tcp --dport {} -j DNAT --to-destination {}:{}\n", hp, cip, cp));
-                                        custom_post_up.push_str(&format!("PostUp = iptables -t nat -I PREROUTING 1 -d 10.200.0.2 -p udp --dport {} -j DNAT --to-destination {}:{}\n", hp, cip, cp));
-
-                                        custom_post_down.push_str(&format!("PostDown = iptables -t nat -D PREROUTING -i wg0 -p tcp --dport {} -j DNAT --to-destination {}:{}\n", hp, cip, cp));
-                                        custom_post_down.push_str(&format!("PostDown = iptables -t nat -D PREROUTING -i wg0 -p udp --dport {} -j DNAT --to-destination {}:{}\n", hp, cip, cp));
-                                        custom_post_down.push_str(&format!("PostDown = iptables -t nat -D PREROUTING -d 10.200.0.2 -p tcp --dport {} -j DNAT --to-destination {}:{}\n", hp, cip, cp));
-                                        custom_post_down.push_str(&format!("PostDown = iptables -t nat -D PREROUTING -d 10.200.0.2 -p udp --dport {} -j DNAT --to-destination {}:{}\n", hp, cip, cp));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let wg_conf = format!(
-            "[Interface]\n\
-            Address = 10.200.0.2/24\n\
-            PrivateKey = {}\n\
-            Table = off\n\n\
-            PostUp = sysctl -w net.ipv4.ip_forward=1\n\
-            PostUp = sysctl -w net.ipv4.conf.all.forwarding=1\n\
-            PostUp = sysctl -w net.ipv4.conf.all.rp_filter=0\n\
-            PostUp = sysctl -w net.ipv4.conf.default.rp_filter=0\n\
-            PostUp = sysctl -w net.ipv4.conf.wg0.rp_filter=0\n\
-            PostUp = /bin/sh -c 'ip rule del fwmark 0x1 2>/dev/null || true; ip rule add fwmark 0x1 table 100 pref 100'\n\
-            PostUp = /bin/sh -c 'ip route flush table 100 2>/dev/null || true; ip route add 10.200.0.0/24 dev wg0 table 100; ip route add default dev wg0 table 100'\n\
-            PostUp = iptables -t mangle -A PREROUTING -i wg0 -m conntrack --ctstate NEW -j MARK --set-mark 0x1\n\
-            PostUp = iptables -t mangle -A PREROUTING -i wg0 -m conntrack --ctstate NEW -j CONNMARK --save-mark\n\
-            PostUp = iptables -t mangle -A PREROUTING -j CONNMARK --restore-mark\n\
-            PostUp = iptables -t mangle -A OUTPUT -j CONNMARK --restore-mark\n\
-            PostUp = iptables -I INPUT 1 -i wg0 -j ACCEPT\n\
-            PostUp = iptables -I INPUT 1 -i lo -j ACCEPT\n\
-            PostUp = iptables -I FORWARD 1 -i wg0 -j ACCEPT\n\
-            PostUp = iptables -I FORWARD 1 -o wg0 -j ACCEPT\n\
-            PostUp = iptables -I DOCKER-USER 1 -i wg0 -j ACCEPT\n\
-            PostUp = iptables -I DOCKER-USER 1 -o wg0 -j ACCEPT\n\
-            PostUp = iptables -I DOCKER-USER 1 -j ACCEPT\n\
-            PostUp = iptables -t nat -I PREROUTING 1 -i wg0 -p tcp -m multiport --dports 25565:25700,30000:40000 -j DNAT --to-destination {}\n\
-            PostUp = iptables -t nat -I PREROUTING 1 -i wg0 -p udp -m multiport --dports 25565:25700,30000:40000 -j DNAT --to-destination {}\n\
-            PostUp = iptables -t nat -I PREROUTING 1 -d 10.200.0.2 -p tcp -m multiport --dports 25565:25700,30000:40000 -j DNAT --to-destination {}\n\
-            PostUp = iptables -t nat -I PREROUTING 1 -d 10.200.0.2 -p udp -m multiport --dports 25565:25700,30000:40000 -j DNAT --to-destination {}\n\
-            {}\
-            PostDown = /bin/sh -c 'ip rule del fwmark 0x1 2>/dev/null || true; ip route flush table 100 2>/dev/null || true'\n\
-            PostDown = iptables -t mangle -D PREROUTING -i wg0 -m conntrack --ctstate NEW -j MARK --set-mark 0x1\n\
-            PostDown = iptables -t mangle -D PREROUTING -i wg0 -m conntrack --ctstate NEW -j CONNMARK --save-mark\n\
-            PostDown = iptables -t mangle -D PREROUTING -j CONNMARK --restore-mark\n\
-            PostDown = iptables -t mangle -D OUTPUT -j CONNMARK --restore-mark\n\
-            PostDown = iptables -t nat -D PREROUTING -i wg0 -p tcp -m multiport --dports 25565:25700,30000:40000 -j DNAT --to-destination {}\n\
-            PostDown = iptables -t nat -D PREROUTING -i wg0 -p udp -m multiport --dports 25565:25700,30000:40000 -j DNAT --to-destination {}\n\
-            PostDown = iptables -t nat -D PREROUTING -d 10.200.0.2 -p tcp -m multiport --dports 25565:25700,30000:40000 -j DNAT --to-destination {}\n\
-            PostDown = iptables -t nat -D PREROUTING -d 10.200.0.2 -p udp -m multiport --dports 25565:25700,30000:40000 -j DNAT --to-destination {}\n\
-            {}\n\
-            [Peer]\n\
-            PublicKey = {}\n\
-            Endpoint = {}:51820\n\
-            AllowedIPs = 0.0.0.0/0\n\
-            PersistentKeepalive = 15\n",
-            priv_key, primary_ip, primary_ip, primary_ip, primary_ip, custom_post_up, primary_ip, primary_ip, primary_ip, primary_ip, custom_post_down, gateway_pub_key, gateway_ip
+        let role = detect_role(
+            Path::new(ROLE_FILE_PATH),
+            Path::new(DEFAULT_DATABASE_PATH),
+            Path::new("/etc/wireguard/gateway_private.key"),
+            Path::new("/etc/wireguard/node_private.key"),
+            Path::new(DEFAULT_WG_CONF_PATH),
         );
-        fs::write("/etc/wireguard/wg0.conf", wg_conf)?;
 
-        // 5. Activate Interface & Systemd Service
-        println!("[5/5] Activating WireGuard wg0 interface...");
-        let _ = Command::new("systemctl")
-            .args(["stop", "wg-quick@wg0"])
-            .output();
-        let _ = Command::new("ip")
-            .args(["link", "del", "dev", "wg0"])
-            .output();
-        let _ = Command::new("ip")
-            .args(["rule", "del", "fwmark", "0x1"])
-            .output();
-        let _ = Command::new("ip")
-            .args(["route", "flush", "table", "100"])
-            .output();
-        let up = Command::new("wg-quick").args(["up", "wg0"]).output();
-        if let Ok(ref u) = up {
-            if !u.status.success() {
+        match role {
+            HostRole::Gateway => {
+                let store = Store::open(Path::new(DEFAULT_DATABASE_PATH))?;
+                let gw_ip = store
+                    .get_setting("gateway_tunnel_ip")?
+                    .unwrap_or_else(|| DEFAULT_GATEWAY_TUNNEL_IP.to_string());
+                let wg_port: u16 = store
+                    .get_setting("wg_port")?
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(51820);
+                let wan = store.get_setting("wan_iface")?;
+                let count = GatewayReconciler::apply_with_options(
+                    &store,
+                    Path::new(DEFAULT_WG_CONF_PATH),
+                    DEFAULT_WG_IFACE,
+                    wg_port,
+                    &format!("{gw_ip}/24"),
+                    wan.as_deref(),
+                    None,
+                )?;
+                println!(" [✓] Gateway state applied cleanly: {count} active mappings via kernel nftables.");
+                Ok(())
+            }
+            HostRole::Node => {
+                let cfg = Self::load_persisted_node_config()
+                    .or_else(Self::parse_node_from_wg_conf)
+                    .context("no persisted node config found in /etc/wirenet/node.json or wg0.conf; run `wirenet setup node` first")?;
+                let (priv_key, _) = load_or_generate_keypair(
+                    Path::new("/etc/wireguard/node_private.key"),
+                    Path::new("/etc/wireguard/node_public.key"),
+                )?;
+                NodeReconciler::setup_network_tunnel_with_opts(
+                    &cfg.gateway_endpoint,
+                    &cfg.gateway_key,
+                    &cfg.virtual_ip,
+                    &cfg.gateway_tunnel_ip,
+                    &cfg.wg_iface,
+                    &priv_key,
+                    Path::new(DEFAULT_WG_CONF_PATH),
+                )?;
+                let active_ports = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(
+                        DockerWatcher::new("/var/run/docker.sock".into()).scan_active_ports(),
+                    )
+                })
+                .unwrap_or_default();
+                NodeReconciler::reconcile_with_cache(
+                    &cfg.virtual_ip,
+                    &cfg.wg_iface,
+                    &active_ports,
+                    &[],
+                    None,
+                )?;
                 println!(
-                    "  [!] Notice: {}",
-                    String::from_utf8_lossy(&u.stderr).trim()
+                    " [✓] Node state applied cleanly: {} ({} container routes reconciled).",
+                    cfg.virtual_ip,
+                    active_ports.len()
                 );
+                Ok(())
+            }
+            HostRole::Unconfigured => {
+                bail!("WireNet is not initialized on this host yet; run `wirenet setup gateway` or `wirenet setup node`")
             }
         }
-        let _ = Command::new("systemctl")
-            .args(["enable", "--now", "wg-quick@wg0"])
-            .output();
-
-        // Create wirenet-node.service
-        Self::install_node_systemd(gateway_ip)?;
-
-        println!("\n==========================================================");
-        println!(" [✓] Node VPS Installation Succeeded!");
-        println!("==========================================================");
-        println!(" Node Virtual IP : 10.200.0.2");
-        println!(" Node Public Key : {}", pub_key);
-        println!("==========================================================");
-        println!(" Crucial Final Step: On your Gateway VPS, run:");
-        println!("   wirenet peer add \"{}\"", pub_key);
-        println!("==========================================================");
-
-        Ok(())
     }
 
-    /// Add and permanently persist a Node peer on the Gateway
-    pub fn add_node_peer(node_pub_key: &str, node_virtual_ip: &str) -> Result<()> {
-        let trimmed_key = node_pub_key.trim();
-        let allowed_ips = format!("{}/32, 172.16.0.0/12, 10.0.0.0/8", node_virtual_ip);
-        println!("==========================================================");
-        println!(" 🔑 WireNet Gateway Peer Authorizer");
-        println!("==========================================================");
-        println!("[+] Registering Peer Public Key: {}", trimmed_key);
-        println!("[+] Assigned Virtual IP        : {}", node_virtual_ip);
-        println!("[+] Allowed IP Ranges          : {}", allowed_ips);
+    fn parse_node_from_wg_conf() -> Option<PersistedNodeConfig> {
+        let content = fs::read_to_string(DEFAULT_WG_CONF_PATH).ok()?;
+        let mut gw_key = String::new();
+        let mut gw_ep = String::new();
+        let mut vip = DEFAULT_NODE_TUNNEL_IP.to_string();
 
-        // 1. Add to active runtime WireGuard interface
-        let _ = Command::new("wg")
-            .args([
-                "set",
-                "wg0",
-                "peer",
-                trimmed_key,
-                "allowed-ips",
-                &allowed_ips,
-            ])
-            .output();
-
-        // 2. Persist to /etc/wireguard/wg0.conf if not already present
-        let mut conf_content = fs::read_to_string("/etc/wireguard/wg0.conf").unwrap_or_default();
-        if !conf_content.contains(trimmed_key) {
-            conf_content.push_str(&format!(
-                "\n[Peer]\nPublicKey = {}\nAllowedIPs = {}\n",
-                trimmed_key, allowed_ips
-            ));
-            fs::write("/etc/wireguard/wg0.conf", conf_content)?;
-            println!("  [✓] Peer permanently appended to /etc/wireguard/wg0.conf");
-        } else {
-            println!("  [✓] Peer was already registered in /etc/wireguard/wg0.conf");
-        }
-
-        println!("==========================================================");
-        println!(" [✓] Node Peer Authorized & Persisted Successfully!");
-        println!("==========================================================");
-        Ok(())
-    }
-
-    fn get_default_iface() -> String {
-        let out = Command::new("ip")
-            .args(["route", "show", "default"])
-            .output();
-        if let Ok(o) = out {
-            let s = String::from_utf8_lossy(&o.stdout);
-            let parts: Vec<&str> = s.split_whitespace().collect();
-            if let Some(idx) = parts.iter().position(|&r| r == "dev") {
-                if let Some(iface) = parts.get(idx + 1) {
-                    return iface.to_string();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("Address") {
+                if let Some((_, v)) = val.split_once('=') {
+                    vip = v
+                        .trim()
+                        .split('/')
+                        .next()
+                        .unwrap_or(DEFAULT_NODE_TUNNEL_IP)
+                        .to_string();
+                }
+            } else if let Some(val) = trimmed.strip_prefix("PublicKey") {
+                if let Some((_, v)) = val.split_once('=') {
+                    gw_key = v.trim().to_string();
+                }
+            } else if let Some(val) = trimmed.strip_prefix("Endpoint") {
+                if let Some((_, v)) = val.split_once('=') {
+                    gw_ep = v.trim().to_string();
                 }
             }
         }
-        "eth0".to_string()
+        if gw_key.is_empty() || gw_ep.is_empty() {
+            return None;
+        }
+        Some(PersistedNodeConfig {
+            node_id: "node-1".to_string(),
+            node_name: "Pterodactyl Node 1".to_string(),
+            gateway_endpoint: gw_ep,
+            gateway_key: gw_key,
+            virtual_ip: vip,
+            gateway_tunnel_ip: DEFAULT_GATEWAY_TUNNEL_IP.to_string(),
+            control_port: 9000,
+            wg_iface: DEFAULT_WG_IFACE.to_string(),
+        })
     }
 
-    fn install_gateway_systemd(start_port: u16, end_port: u16) -> Result<()> {
-        let content = format!(
+    /// Registers/updates a node peer in SQLite desired state (strict `/32` AllowedIPs) and applies Gateway rules.
+    pub fn add_node_peer(
+        node_pub_key: &str,
+        node_virtual_ip: &str,
+        node_id: Option<&str>,
+        node_name: Option<&str>,
+    ) -> Result<()> {
+        let key = validate_wg_key(node_pub_key)?;
+        let vip = validate_ipv4(node_virtual_ip)?;
+        let store = Store::open(Path::new(DEFAULT_DATABASE_PATH))?;
+
+        let existing_id = store
+            .state()?
+            .nodes
+            .into_iter()
+            .find(|n| n.tunnel_ip == vip.to_string() || n.public_key == key)
+            .map(|n| n.id);
+
+        let id = node_id
+            .map(str::to_string)
+            .or(existing_id)
+            .unwrap_or_else(|| format!("node-{}", vip.octets()[3]));
+        let name = node_name.unwrap_or(&id).to_string();
+
+        store.upsert_node(
+            NodeInput {
+                id: id.clone(),
+                name,
+                tunnel_ip: vip.to_string(),
+                public_key: key,
+            },
+            "cli.peer",
+        )?;
+
+        let count =
+            GatewayReconciler::apply_desired_state(&store, Path::new(DEFAULT_WG_CONF_PATH), None)?;
+        println!(" [✓] Peer [{id}] ({vip}/32) persisted and applied ({count} active mappings).");
+        Ok(())
+    }
+
+    fn install_gateway_systemd(bind_ip: &str, wan_iface: Option<&str>) -> Result<()> {
+        let wan_flag = wan_iface
+            .map(|w| format!(" --wan-iface {w}"))
+            .unwrap_or_default();
+        let unit = format!(
             "[Unit]\n\
-            Description=WireNet Rust Gateway Ingress & Anti-DDoS Daemon\n\
-            After=network.target wg-quick@wg0.service\n\
-            Wants=wg-quick@wg0.service\n\n\
-            [Service]\n\
-            Type=simple\n\
-            ExecStart=/usr/local/bin/wirenet gateway run --start-port {} --end-port {}\n\
-            Restart=always\n\
-            RestartSec=3\n\
-            LimitNOFILE=65535\n\n\
-            [Install]\n\
-            WantedBy=multi-user.target\n",
-            start_port, end_port
+             Description=WireNet Gateway Kernel Reconciler & Control Plane\n\
+             After=network-online.target\n\
+             Wants=network-online.target\n\n\
+             [Service]\n\
+             Type=simple\n\
+             ExecStart=/usr/local/bin/wirenet gateway run --bind {bind_ip}{wan_flag}\n\
+             Restart=always\n\
+             RestartSec=3\n\
+             LimitNOFILE=65535\n\n\
+             [Install]\n\
+             WantedBy=multi-user.target\n"
         );
-        let _ = fs::write("/etc/systemd/system/wirenet-gateway.service", content);
-        let _ = Command::new("systemctl").args(["daemon-reload"]).output();
-        let _ = Command::new("systemctl")
-            .args(["enable", "--now", "wirenet-gateway.service"])
-            .output();
-        let _ = Command::new("systemctl")
-            .args(["restart", "wirenet-gateway.service"])
-            .output();
+        if Path::new("/etc/systemd/system").is_dir() {
+            fs::write("/etc/systemd/system/wirenet-gateway.service", unit)
+                .context("writing wirenet-gateway.service")?;
+            let _ = run_output("systemctl", &["daemon-reload"]);
+            let _ = run_output("systemctl", &["enable", "--now", "wirenet-gateway.service"]);
+        }
         Ok(())
     }
 
-    fn install_node_systemd(_gateway_ip: &str) -> Result<()> {
-        let content = "[Unit]\n\
-            Description=WireNet Rust Node Agent & Docker Bridge Daemon\n\
-            After=network.target wg-quick@wg0.service docker.service\n\
-            Wants=wg-quick@wg0.service docker.service\n\n\
-            [Service]\n\
-            Type=simple\n\
-            ExecStart=/usr/local/bin/wirenet node run --gateway 10.200.0.1:9000\n\
-            Restart=always\n\
-            RestartSec=3\n\
-            LimitNOFILE=65535\n\n\
-            [Install]\n\
-            WantedBy=multi-user.target\n"
-            .to_string();
-        let _ = fs::write("/etc/systemd/system/wirenet-node.service", content);
-        let _ = Command::new("systemctl").args(["daemon-reload"]).output();
-        let _ = Command::new("systemctl")
-            .args(["enable", "--now", "wirenet-node.service"])
-            .output();
-        let _ = Command::new("systemctl")
-            .args(["restart", "wirenet-node.service"])
-            .output();
+    fn install_node_systemd(cfg: &PersistedNodeConfig) -> Result<()> {
+        let bin = if Path::new("/usr/local/bin/wirenet-node").exists() {
+            "/usr/local/bin/wirenet-node"
+        } else {
+            "/usr/local/bin/wirenet node"
+        };
+        let unit = format!(
+            "[Unit]\n\
+             Description=WireNet Pterodactyl Node Agent & Kernel Reconciler\n\
+             After=network-online.target docker.service\n\
+             Wants=network-online.target\n\n\
+             [Service]\n\
+             Type=simple\n\
+             ExecStart={bin} run --node-id {} --virtual-ip {} --gateway {}:{}\n\
+             Restart=always\n\
+             RestartSec=3\n\
+             LimitNOFILE=65535\n\n\
+             [Install]\n\
+             WantedBy=multi-user.target\n",
+            cfg.node_id, cfg.virtual_ip, cfg.gateway_tunnel_ip, cfg.control_port
+        );
+        if Path::new("/etc/systemd/system").is_dir() {
+            fs::write("/etc/systemd/system/wirenet-node.service", unit)
+                .context("writing wirenet-node.service")?;
+            let _ = run_output("systemctl", &["daemon-reload"]);
+            let _ = run_output("systemctl", &["enable", "--now", "wirenet-node.service"]);
+        }
         Ok(())
     }
 
-    fn derive_public_key(priv_key: &str) -> Result<String> {
-        use std::io::Write;
-        let mut child = Command::new("wg")
-            .arg("pubkey")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .context("Failed to spawn wg pubkey")?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = writeln!(stdin, "{}", priv_key.trim());
-            drop(stdin); // Explicitly close stdin to send EOF
-        }
-
-        let out = child
-            .wait_with_output()
-            .context("Failed to wait for wg pubkey output")?;
-        let pub_key = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if pub_key.is_empty() {
-            return Err(anyhow::anyhow!("wg pubkey returned an empty string"));
-        }
-        Ok(pub_key)
-    }
-
-    fn get_primary_ip() -> String {
-        let out = Command::new("ip")
-            .args(["route", "get", "1.1.1.1"])
-            .output();
-        if let Ok(o) = out {
-            let s = String::from_utf8_lossy(&o.stdout);
-            let parts: Vec<&str> = s.split_whitespace().collect();
-            if let Some(idx) = parts.iter().position(|&r| r == "src") {
-                if let Some(ip) = parts.get(idx + 1) {
-                    return ip.to_string();
-                }
-            }
-        }
-        "127.0.0.1".to_string()
+    pub fn default_gateway_cidr() -> &'static str {
+        DEFAULT_GATEWAY_TUNNEL_CIDR
     }
 }

@@ -1,8 +1,9 @@
+use crate::net::sys::{resolve_bin, validate_ipv4};
 use crate::protocol::{PortMapping, ProtocolType};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::path::PathBuf;
+use std::process::Command;
 
-#[allow(dead_code)]
 pub struct DockerWatcher {
     socket_path: PathBuf,
 }
@@ -12,15 +13,13 @@ impl DockerWatcher {
         Self { socket_path }
     }
 
-    /// Scans currently running Docker containers for Minecraft/Game port allocations
+    /// Scans running Docker containers (CLI -> Unix socket -> host game listeners).
     pub async fn scan_active_ports(&self) -> Result<Vec<PortMapping>> {
-        // 1. First priority: Direct Docker CLI inspect
         let cli_ports = self.scan_via_docker_cli();
         if !cli_ports.is_empty() {
             return Ok(cli_ports);
         }
 
-        // 2. Second priority: Docker Unix domain socket inspect
         #[cfg(unix)]
         {
             if self.socket_path.exists() {
@@ -32,86 +31,72 @@ impl DockerWatcher {
             }
         }
 
-        // 3. Fallback: Check local listening ports via default range
-        Ok(self.scan_listening_ports().await)
+        Ok(self.scan_listening_ports())
     }
 
     fn scan_via_docker_cli(&self) -> Vec<PortMapping> {
-        let mut mappings = Vec::new();
-        let out = std::process::Command::new("docker")
+        let docker_bin = resolve_bin("docker");
+        let Ok(out) = Command::new(docker_bin)
             .args(["ps", "--format", "{{.ID}}\t{{.Ports}}\t{{.Names}}"])
-            .output();
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
 
-        if let Ok(o) = out {
-            let s = String::from_utf8_lossy(&o.stdout);
-            for line in s.lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() < 2 {
+        let mut mappings = Vec::new();
+        let s = String::from_utf8_lossy(&out.stdout);
+        for line in s.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let container_id = parts[0];
+            let ports_str = parts[1];
+            let name = parts.get(2).map(|&n| n.to_string());
+            let container_ip = inspect_container_ipv4(container_id);
+
+            for port_part in ports_str.split(',') {
+                let trimmed = port_part.trim();
+                let Some(arrow_idx) = trimmed.find("->") else {
                     continue;
-                }
-                let container_id = parts[0];
-                let ports_str = parts[1];
-                let name = parts.get(2).map(|&n| n.to_string());
+                };
+                let host_side = &trimmed[..arrow_idx];
+                let container_side = &trimmed[arrow_idx + 2..];
 
-                // Extract container internal IP address
-                let ip_out = std::process::Command::new("docker")
-                    .args([
-                        "inspect",
-                        container_id,
-                        "--format",
-                        "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
-                    ])
-                    .output();
-                let container_ip = match ip_out {
-                    Ok(io) => {
-                        let ip_str = String::from_utf8_lossy(&io.stdout).trim().to_string();
-                        if !ip_str.is_empty() {
-                            Some(ip_str)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
+                let host_port = host_side
+                    .split(':')
+                    .next_back()
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(0);
+                let priv_port = container_side
+                    .split('/')
+                    .next()
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(host_port);
+
+                let proto = if container_side.contains("/udp") {
+                    ProtocolType::Udp
+                } else if container_side.contains("/tcp") {
+                    ProtocolType::Tcp
+                } else {
+                    ProtocolType::Both
                 };
 
-                for port_part in ports_str.split(',') {
-                    let trimmed = port_part.trim();
-                    if let Some(arrow_idx) = trimmed.find("->") {
-                        let host_side = &trimmed[..arrow_idx];
-                        let container_side = &trimmed[arrow_idx + 2..];
-
-                        let port_num = host_side
-                            .split(':')
-                            .next_back()
-                            .and_then(|p| p.parse::<u16>().ok())
-                            .unwrap_or(0);
-
-                        let priv_port = container_side
-                            .split('/')
-                            .next()
-                            .and_then(|p| p.parse::<u16>().ok())
-                            .unwrap_or(port_num);
-
-                        let proto = if container_side.contains("/udp") {
-                            ProtocolType::Udp
-                        } else if container_side.contains("/tcp") {
-                            ProtocolType::Tcp
-                        } else {
-                            ProtocolType::Both
-                        };
-
-                        if port_num >= 1024
-                            && !mappings.iter().any(|m: &PortMapping| m.port == port_num)
-                        {
-                            mappings.push(PortMapping {
-                                port: port_num,
-                                protocol: proto,
-                                container_ip: container_ip.clone(),
-                                container_port: priv_port,
-                                server_name: name.clone(),
-                            });
-                        }
-                    }
+                if host_port >= 1024
+                    && !mappings
+                        .iter()
+                        .any(|m: &PortMapping| m.port == host_port && m.protocol == proto)
+                {
+                    mappings.push(PortMapping {
+                        port: host_port,
+                        protocol: proto,
+                        container_ip: container_ip.clone(),
+                        container_port: priv_port,
+                        server_name: name.clone(),
+                    });
                 }
             }
         }
@@ -122,65 +107,77 @@ impl DockerWatcher {
     async fn scan_via_unix_socket(&self) -> Result<Vec<PortMapping>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixStream;
+        use tokio::time::{timeout, Duration};
 
-        let mut stream = UnixStream::connect(&self.socket_path).await?;
-        let request = "GET /containers/json HTTP/1.1\r\nHost: docker\r\n\r\n";
+        let mut stream = timeout(
+            Duration::from_secs(2),
+            UnixStream::connect(&self.socket_path),
+        )
+        .await??;
+        let request = "GET /containers/json HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n";
         stream.write_all(request.as_bytes()).await?;
 
         let mut response = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = stream.read(&mut buf).await?;
-            if n == 0 {
-                break;
+        let mut buf = [0u8; 8192];
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let n = stream.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                response.extend_from_slice(&buf[..n]);
+                if response.len() > 2 * 1024 * 1024 {
+                    break;
+                }
             }
-            response.extend_from_slice(&buf[..n]);
-            if response.windows(4).any(|w| w == b"\r\n\r\n") && response.len() > 500 {
-                break;
-            }
-        }
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
 
-        // Parse JSON container payload
-        let response_str = String::from_utf8_lossy(&response);
+        let body_bytes = decode_http_response_body(&response)?;
+        let containers: serde_json::Value = serde_json::from_slice(&body_bytes)?;
         let mut mappings = Vec::new();
 
-        if let Some(json_start) = response_str.find('[') {
-            let json_body = &response_str[json_start..];
-            if let Ok(containers) = serde_json::from_str::<serde_json::Value>(json_body) {
-                if let Some(array) = containers.as_array() {
-                    for c in array {
-                        let name = c["Names"]
-                            .as_array()
-                            .and_then(|n| n.first())
-                            .and_then(|n| n.as_str())
-                            .map(|s| s.trim_start_matches('/').to_string());
+        if let Some(array) = containers.as_array() {
+            for c in array {
+                let name = c["Names"]
+                    .as_array()
+                    .and_then(|n| n.first())
+                    .and_then(|n| n.as_str())
+                    .map(|s| s.trim_start_matches('/').to_string());
 
-                        let container_ip = c["NetworkSettings"]["Networks"]
-                            .as_object()
-                            .and_then(|nets| nets.values().next())
-                            .and_then(|net| net["IPAddress"].as_str())
-                            .filter(|ip| !ip.is_empty())
-                            .map(|s| s.to_string());
+                let container_ip = c["NetworkSettings"]["Networks"]
+                    .as_object()
+                    .and_then(|nets| {
+                        nets.values().find_map(|net| {
+                            net["IPAddress"]
+                                .as_str()
+                                .filter(|ip| validate_ipv4(ip).is_ok())
+                                .map(|s| s.to_string())
+                        })
+                    });
 
-                        if let Some(ports) = c["Ports"].as_array() {
-                            for p in ports {
-                                let public_port = p["PublicPort"].as_u64().unwrap_or(0) as u16;
-                                let private_port = p["PrivatePort"].as_u64().unwrap_or(0) as u16;
-                                let proto = match p["Type"].as_str().unwrap_or("tcp") {
-                                    "udp" => ProtocolType::Udp,
-                                    _ => ProtocolType::Tcp,
-                                };
+                if let Some(ports) = c["Ports"].as_array() {
+                    for p in ports {
+                        let public_port = p["PublicPort"].as_u64().unwrap_or(0) as u16;
+                        let private_port = p["PrivatePort"].as_u64().unwrap_or(0) as u16;
+                        let proto = match p["Type"].as_str().unwrap_or("tcp") {
+                            "udp" => ProtocolType::Udp,
+                            _ => ProtocolType::Tcp,
+                        };
 
-                                if public_port >= 1024 {
-                                    mappings.push(PortMapping {
-                                        port: public_port,
-                                        protocol: proto,
-                                        container_ip: container_ip.clone(),
-                                        container_port: private_port,
-                                        server_name: name.clone(),
-                                    });
-                                }
-                            }
+                        if public_port >= 1024
+                            && !mappings
+                                .iter()
+                                .any(|m: &PortMapping| m.port == public_port && m.protocol == proto)
+                        {
+                            mappings.push(PortMapping {
+                                port: public_port,
+                                protocol: proto,
+                                container_ip: container_ip.clone(),
+                                container_port: private_port,
+                                server_name: name.clone(),
+                            });
                         }
                     }
                 }
@@ -190,62 +187,64 @@ impl DockerWatcher {
         Ok(mappings)
     }
 
-    /// ponytail: inspects authentic kernel listening sockets (/proc/net/tcp, /proc/net/udp) without fake/synthetic fallbacks
-    async fn scan_listening_ports(&self) -> Vec<PortMapping> {
-        #[allow(unused_mut)]
+    fn scan_listening_ports(&self) -> Vec<PortMapping> {
         let mut mappings = Vec::new();
         #[cfg(unix)]
         {
-            // Inspect /proc/net/tcp for TCP_LISTEN (state 0A)
             if let Ok(content) = std::fs::read_to_string("/proc/net/tcp") {
                 for line in content.lines().skip(1) {
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 4 {
-                        let local_addr = parts[1];
-                        let state = parts[3];
-                        if state == "0A" {
-                            if let Some((_ip, port)) =
-                                crate::net::telemetry::parse_hex_socket_addr(local_addr)
+                    if parts.len() >= 4 && parts[3] == "0A" {
+                        if let Some((ip, port)) =
+                            crate::net::telemetry::parse_hex_socket_addr(parts[1])
+                        {
+                            if is_game_port(port)
+                                && !mappings.iter().any(|m: &PortMapping| {
+                                    m.port == port && m.protocol == ProtocolType::Tcp
+                                })
                             {
-                                if is_game_port(port)
-                                    && !mappings.iter().any(|m: &PortMapping| m.port == port)
-                                {
-                                    mappings.push(PortMapping {
-                                        port,
-                                        protocol: ProtocolType::Tcp,
-                                        container_ip: Some("127.0.0.1".to_string()),
-                                        container_port: port,
-                                        server_name: Some(format!("Host Game Service (:{})", port)),
-                                    });
-                                }
+                                let target_ip = if ip == "0.0.0.0" {
+                                    "127.0.0.1".to_string()
+                                } else {
+                                    ip
+                                };
+                                mappings.push(PortMapping {
+                                    port,
+                                    protocol: ProtocolType::Tcp,
+                                    container_ip: Some(target_ip),
+                                    container_port: port,
+                                    server_name: Some(format!("Host Game Service (:{port})")),
+                                });
                             }
                         }
                     }
                 }
             }
 
-            // Inspect /proc/net/udp for listening UDP sockets
             if let Ok(content) = std::fs::read_to_string("/proc/net/udp") {
                 for line in content.lines().skip(1) {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     if parts.len() >= 2 {
-                        let local_addr = parts[1];
-                        if let Some((_ip, port)) =
-                            crate::net::telemetry::parse_hex_socket_addr(local_addr)
+                        if let Some((ip, port)) =
+                            crate::net::telemetry::parse_hex_socket_addr(parts[1])
                         {
-                            if is_game_port(port) {
-                                if let Some(existing) = mappings.iter_mut().find(|m| m.port == port)
-                                {
-                                    existing.protocol = ProtocolType::Both;
-                                } else if !mappings.iter().any(|m: &PortMapping| m.port == port) {
-                                    mappings.push(PortMapping {
-                                        port,
-                                        protocol: ProtocolType::Udp,
-                                        container_ip: Some("127.0.0.1".to_string()),
-                                        container_port: port,
-                                        server_name: Some(format!("Host Game Service (:{})", port)),
-                                    });
-                                }
+                            if is_game_port(port)
+                                && !mappings.iter().any(|m: &PortMapping| {
+                                    m.port == port && m.protocol == ProtocolType::Udp
+                                })
+                            {
+                                let target_ip = if ip == "0.0.0.0" {
+                                    "127.0.0.1".to_string()
+                                } else {
+                                    ip
+                                };
+                                mappings.push(PortMapping {
+                                    port,
+                                    protocol: ProtocolType::Udp,
+                                    container_ip: Some(target_ip),
+                                    container_port: port,
+                                    server_name: Some(format!("Host Game Service (:{port})")),
+                                });
                             }
                         }
                     }
@@ -256,16 +255,72 @@ impl DockerWatcher {
     }
 }
 
-#[allow(dead_code)]
-fn is_game_port(port: u16) -> bool {
-    if port == 22
-        || port == 53
-        || port == 80
-        || port == 443
-        || port == 8080
-        || port == 9000
-        || port == 51820
-    {
+fn inspect_container_ipv4(container_id: &str) -> Option<String> {
+    let docker_bin = resolve_bin("docker");
+    let out = Command::new(docker_bin)
+        .args([
+            "inspect",
+            container_id,
+            "--format",
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}}\n{{end}}",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| validate_ipv4(line).is_ok())
+        .map(str::to_string)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn decode_http_response_body(raw: &[u8]) -> Result<Vec<u8>> {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+        .ok_or_else(|| anyhow::anyhow!("malformed HTTP response from Docker socket"))?;
+
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+    let body = &raw[header_end..];
+
+    if headers.contains("transfer-encoding: chunked") {
+        let mut decoded = Vec::new();
+        let mut cursor = body;
+        while !cursor.is_empty() {
+            let Some(line_end) = cursor.windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let size_hex = std::str::from_utf8(&cursor[..line_end])
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let Ok(chunk_size) = usize::from_str_radix(size_hex, 16) else {
+                bail!("invalid chunked HTTP size from Docker socket");
+            };
+            cursor = &cursor[line_end + 2..];
+            if chunk_size == 0 {
+                break;
+            }
+            if cursor.len() < chunk_size {
+                bail!("truncated chunked body from Docker socket");
+            }
+            decoded.extend_from_slice(&cursor[..chunk_size]);
+            cursor = cursor.get(chunk_size + 2..).unwrap_or(&[]);
+        }
+        return Ok(decoded);
+    }
+
+    Ok(body.to_vec())
+}
+
+pub fn is_game_port(port: u16) -> bool {
+    if matches!(port, 22 | 53 | 80 | 443 | 8080 | 9000 | 51820) {
         return false;
     }
     (25565..=25700).contains(&port)
@@ -281,13 +336,20 @@ mod tests {
 
     #[test]
     fn test_is_game_port() {
-        assert!(is_game_port(25565)); // Minecraft Java standard
-        assert!(is_game_port(19132)); // Bedrock standard
-        assert!(is_game_port(24454)); // Simple Voice Chat
-        assert!(is_game_port(27015)); // Source engine
-        assert!(!is_game_port(22)); // SSH
-        assert!(!is_game_port(80)); // HTTP
-        assert!(!is_game_port(51820)); // WireGuard
-        assert!(!is_game_port(9000)); // Control plane
+        assert!(is_game_port(25565));
+        assert!(is_game_port(19132));
+        assert!(is_game_port(24454));
+        assert!(is_game_port(27015));
+        assert!(!is_game_port(22));
+        assert!(!is_game_port(80));
+        assert!(!is_game_port(51820));
+        assert!(!is_game_port(9000));
+    }
+
+    #[test]
+    fn test_decode_chunked_http_body() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n0\r\n\r\n";
+        let body = decode_http_response_body(raw).unwrap();
+        assert_eq!(body, b"[]");
     }
 }

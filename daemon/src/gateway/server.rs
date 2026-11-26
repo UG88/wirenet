@@ -1,54 +1,90 @@
-use super::router::GatewayRouter;
-use super::shield::AntiDDoSShield;
 use crate::config::GatewayConfig;
 use crate::controller::Store;
-use crate::net::firewall::{FirewallEngine, GatewayMappingRule};
+use crate::net::firewall::{FirewallEngine, GatewayMappingRule, ShieldCustomConfig};
 use crate::net::routing::PolicyRoutingManager;
-use crate::net::wireguard::{WireGuardInterface, WireGuardPeer};
-use crate::protocol::{Message, WireNetCodec};
+use crate::net::sys::{default_wan_iface, ensure_token, iface_mtu, validate_ipv4_cidr};
+use crate::net::wireguard::{load_or_generate_keypair, WireGuardInterface, WireGuardPeer};
+use crate::protocol::{AssignedMapping, Message, WireNetCodec};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use std::fs;
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::codec::Framed;
 use tracing::{error, info, warn};
 
 pub struct GatewayReconciler;
 
+#[derive(Default)]
+pub struct ApplyDigestCache {
+    last_wg_conf: Option<String>,
+    last_nft_conf: Option<String>,
+}
+
 impl GatewayReconciler {
-    /// Reads desired state from the local store and applies WireGuard and kernel DNAT in-place
+    /// Applies WireGuard peers, kernel forwarding, DDoS shield, bans, and DNAT mappings from desired state.
     pub fn apply_desired_state(
         store: &Store,
         wg_conf_path: &Path,
         wan_iface: Option<&str>,
     ) -> Result<usize> {
+        Self::apply_with_options(
+            store,
+            wg_conf_path,
+            "wg0",
+            51820,
+            "10.200.0.1/24",
+            wan_iface,
+            None,
+        )
+    }
+
+    pub fn apply_with_options(
+        store: &Store,
+        wg_conf_path: &Path,
+        wg_iface_name: &str,
+        wg_port: u16,
+        tunnel_cidr: &str,
+        wan_iface: Option<&str>,
+        cache: Option<&Mutex<ApplyDigestCache>>,
+    ) -> Result<usize> {
+        validate_ipv4_cidr(tunnel_cidr)?;
+        let _ = store.prune_expired_bans();
         let state = store.state().context("querying controller state")?;
+        let active_bans = store.active_ban_rules().context("querying active bans")?;
+        let shield = store.get_shield_mode();
 
-        // 1. Enable IPv4 kernel forwarding
+        let effective_wan = wan_iface
+            .map(|s| s.to_string())
+            .or_else(|| store.get_setting("wan_iface").ok().flatten())
+            .or_else(default_wan_iface);
+
         PolicyRoutingManager::enable_ip_forwarding().context("enabling kernel IPv4 forwarding")?;
+        PolicyRoutingManager::enable_conntrack_accounting();
 
-        // 2. Ensure gateway private key exists
-        let priv_key_path = Path::new("/etc/wireguard/gateway_private.key");
-        let private_key = if priv_key_path.exists() {
-            fs::read_to_string(priv_key_path)?.trim().to_string()
-        } else {
-            let key = "a".repeat(44); // Fallback if wg not present in unit test environment
-            if let Ok((priv_k, pub_k)) = crate::net::wireguard::generate_keypair() {
-                let _ = fs::write(priv_key_path, &priv_k);
-                let _ = fs::write("/etc/wireguard/gateway_public.key", &pub_k);
-                priv_k
-            } else {
-                key
-            }
+        let (priv_key, _pub_key) = load_or_generate_keypair(
+            Path::new("/etc/wireguard/gateway_private.key"),
+            Path::new("/etc/wireguard/gateway_public.key"),
+        )?;
+
+        let wg_mtu = store.get_wg_mtu();
+        let wan_mtu = effective_wan.as_deref().and_then(iface_mtu);
+        let eff_mtu = match (wg_mtu, wan_mtu) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b.min(1420),
+            (None, None) => 1420,
         };
-
-        // 3. Configure WireGuard Interface (10.200.0.1/24)
-        let mut wg_iface = WireGuardInterface::new("wg0", &private_key, 51820, "10.200.0.1/24");
-
+        let mss_clamp = Some(eff_mtu.saturating_sub(60).clamp(1160, 1440));
+        let mut wg_iface = WireGuardInterface::new(wg_iface_name, &priv_key, wg_port, tunnel_cidr)
+            .with_mtu(wg_mtu);
         for node in &state.nodes {
+            if node.status.eq_ignore_ascii_case("disabled") {
+                continue;
+            }
             wg_iface.add_peer(WireGuardPeer {
                 public_key: node.public_key.clone(),
                 endpoint: None,
@@ -57,17 +93,25 @@ impl GatewayReconciler {
             });
         }
 
-        let _ = wg_iface.apply(wg_conf_path);
-
-        // 4. Generate & Apply Kernel DNAT and Forwarding Rules
         let mut rules = Vec::new();
         for mapping in &state.mappings {
             if !mapping.enabled {
                 continue;
             }
-
-            // Lookup target node tunnel IP
-            if let Some(node) = state.nodes.iter().find(|n| n.id == mapping.node_id) {
+            let srv_suspended = state
+                .servers
+                .iter()
+                .find(|s| s.id == mapping.server_id)
+                .map(|s| s.state.eq_ignore_ascii_case("suspended"))
+                .unwrap_or(false);
+            if srv_suspended {
+                continue;
+            }
+            if let Some(node) = state
+                .nodes
+                .iter()
+                .find(|n| n.id == mapping.node_id && !n.status.eq_ignore_ascii_case("disabled"))
+            {
                 rules.push(GatewayMappingRule {
                     public_ip: mapping.public_ip.clone(),
                     public_port: mapping.public_port,
@@ -78,26 +122,51 @@ impl GatewayReconciler {
             }
         }
 
-        // Apply via nftables if supported
-        let nft = FirewallEngine::render_gateway_nftables(&rules, wan_iface, "wg0");
-        if let Err(err) = FirewallEngine::apply_nftables(&nft) {
-            warn!(
-                "nftables apply failed ({:?}); falling back to iptables commands",
-                err
-            );
-            let ipt_cmds = FirewallEngine::render_gateway_iptables(&rules, "wg0");
-            for cmd in ipt_cmds {
-                if cmd.len() > 1 {
-                    let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).output();
+        let whitelist_ips = store.get_whitelist_ips();
+        let shield_custom = store.get_setting_json::<ShieldCustomConfig>("shield_custom");
+        let firewall_rules = store.get_firewall_rules();
+        let wg_rendered = wg_iface.render_config();
+        let nft_rendered = FirewallEngine::render_gateway_nftables_full(
+            &rules,
+            &active_bans,
+            &whitelist_ips,
+            &firewall_rules,
+            effective_wan.as_deref(),
+            wg_iface_name,
+            shield,
+            shield_custom.as_ref(),
+            mss_clamp,
+        )?;
+
+        let mut should_apply_wg = true;
+        let mut should_apply_nft = true;
+        if let Some(c) = cache {
+            if let Ok(guard) = c.lock() {
+                if guard.last_wg_conf.as_deref() == Some(wg_rendered.as_str()) {
+                    should_apply_wg = false;
+                }
+                if guard.last_nft_conf.as_deref() == Some(nft_rendered.as_str()) {
+                    should_apply_nft = false;
                 }
             }
         }
 
-        info!(
-            "[Gateway Reconciler] Applied {} active mappings across {} nodes (Zero-Proxy Kernel Routing)",
-            rules.len(),
-            state.nodes.len()
-        );
+        if should_apply_wg {
+            wg_iface
+                .apply(wg_conf_path)
+                .context("applying gateway WireGuard interface")?;
+        }
+        if should_apply_nft {
+            FirewallEngine::apply_nftables(&nft_rendered)
+                .context("applying gateway nftables ruleset")?;
+        }
+
+        if let Some(c) = cache {
+            if let Ok(mut guard) = c.lock() {
+                guard.last_wg_conf = Some(wg_rendered);
+                guard.last_nft_conf = Some(nft_rendered);
+            }
+        }
 
         Ok(rules.len())
     }
@@ -105,154 +174,240 @@ impl GatewayReconciler {
 
 pub struct GatewayServer {
     config: GatewayConfig,
-    shield: AntiDDoSShield,
-    router: GatewayRouter,
+    apply_cache: Mutex<ApplyDigestCache>,
 }
 
 impl GatewayServer {
     pub fn new(config: GatewayConfig) -> Self {
-        let shield = AntiDDoSShield::new(&config.shield_mode, config.syn_rate_limit);
-        let router = GatewayRouter::new();
-
         Self {
             config,
-            shield,
-            router,
+            apply_cache: Mutex::new(ApplyDigestCache::default()),
         }
     }
 
-    pub async fn run(self: Arc<Self>, store: Option<Store>) -> Result<()> {
+    pub async fn run(self: Arc<Self>, store: Store) -> Result<()> {
+        let auth_token = match &self.config.auth_token {
+            Some(tok) if !tok.trim().is_empty() => tok.trim().to_string(),
+            _ => ensure_token(&self.config.token_file)?,
+        };
+
         info!("==========================================================");
-        info!(" 🛡️  WireNet Gateway Engine Active (Pure Kernel Routing)");
-        info!(" Listening on Control Port: {}", self.config.control_port);
-        info!(" Forwarding via Linux Kernel DNAT (Zero Userspace Proxy)");
+        info!(" WireNet Gateway Engine Active (Pure Kernel Routing)");
+        info!(
+            " Control Endpoint: {}:{}",
+            self.config.bind_ip, self.config.control_port
+        );
+        info!(" Shield Profile  : {}", store.get_shield_mode().as_str());
         info!("==========================================================");
 
-        // 1. Initial State Reconciliation
-        if let Some(s) = &store {
-            let conf_path = Path::new("/etc/wireguard/wg0.conf");
-            if let Err(e) = GatewayReconciler::apply_desired_state(s, conf_path, None) {
-                warn!("Initial gateway state reconciliation error: {:?}", e);
-            }
+        match GatewayReconciler::apply_with_options(
+            &store,
+            &self.config.wg_conf_path,
+            &self.config.wg_iface,
+            self.config.wg_port,
+            &self.config.tunnel_cidr,
+            self.config.wan_iface.as_deref(),
+            Some(&self.apply_cache),
+        ) {
+            Ok(count) => info!("[Gateway Reconciler] Applied {count} active mappings"),
+            Err(e) => warn!("Initial gateway reconciliation warning: {e:#}"),
         }
 
-        // 2. Spawn Control Plane Listener for Node Agents
         let control_server = Arc::clone(&self);
+        let control_store = store.clone();
+        let control_token = auth_token.clone();
         tokio::spawn(async move {
-            if let Err(e) = control_server.run_control_listener().await {
-                error!("Control plane error: {:?}", e);
+            if let Err(e) = control_server
+                .run_control_listener(control_store, control_token)
+                .await
+            {
+                error!("Control plane listener failed: {e:#}");
             }
         });
 
-        // 3. Periodic Shield & IP Cleanup Loop
-        let cleanup_shield = self.shield.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                cleanup_shield.cleanup_stale_ips().await;
-            }
-        });
-
-        // 4. Periodic Desired-State Reconciliation Loop
-        if let Some(s) = store {
-            let conf_path = Path::new("/etc/wireguard/wg0.conf").to_path_buf();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    let _ = GatewayReconciler::apply_desired_state(&s, &conf_path, None);
-                }
-            });
-        }
-
-        // Keep main server task alive
+        // Periodic reconciliation ensures timed bans expire cleanly and desired state stays synced.
         loop {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            if let Err(e) = GatewayReconciler::apply_with_options(
+                &store,
+                &self.config.wg_conf_path,
+                &self.config.wg_iface,
+                self.config.wg_port,
+                &self.config.tunnel_cidr,
+                self.config.wan_iface.as_deref(),
+                Some(&self.apply_cache),
+            ) {
+                warn!("Periodic gateway reconciliation failed: {e:#}");
+            }
         }
     }
 
-    async fn run_control_listener(&self) -> Result<()> {
+    async fn run_control_listener(&self, store: Store, expected_token: String) -> Result<()> {
         let addr = format!("{}:{}", self.config.bind_ip, self.config.control_port);
         let listener = TcpListener::bind(&addr)
             .await
-            .with_context(|| format!("Failed to bind control plane listener on {}", addr))?;
+            .with_context(|| format!("binding control plane listener on {addr}"))?;
 
-        info!(
-            "[Control Plane] Listening for Node Agent connections on {}",
-            addr
-        );
+        info!("[Control Plane] Listening for Node Agents on {addr}");
 
         loop {
             let (socket, peer_addr) = listener.accept().await?;
-            let router = self.router.clone();
-            let auth_token = self.config.auth_token.clone();
+            let store = store.clone();
+            let expected_token = expected_token.clone();
 
             tokio::spawn(async move {
                 let mut framed = Framed::new(socket, WireNetCodec::new());
-                info!(
-                    "[Control Plane] Incoming connection from Node Agent: {}",
-                    peer_addr
-                );
+                let mut registered_node: Option<(String, String)> = None;
+                let mut last_ports_by_node: HashMap<String, String> = HashMap::new();
+                let mut cmd_tick = tokio::time::interval(Duration::from_millis(250));
 
-                while let Some(msg_res) = framed.next().await {
-                    match msg_res {
-                        Ok(msg) => match msg {
-                            Message::NodeRegister {
-                                node_id,
-                                node_name,
-                                virtual_ip,
-                                auth_token: token,
-                            } => {
-                                if token != auth_token {
-                                    warn!(
-                                        "[Control Plane] Unauthorized registration attempt from {}: {}",
-                                        node_id, peer_addr
-                                    );
+                loop {
+                    tokio::select! {
+                        _ = cmd_tick.tick() => {
+                            if let Some((ref auth_id, _)) = registered_node {
+                                if let Ok(cmds) = store.claim_pending_node_commands(auth_id) {
+                                    for (request_id, action) in cmds {
+                                        if framed.send(Message::NodeCommand { request_id: request_id.clone(), action }).await.is_err() {
+                                            let _ = store.complete_node_command(&request_id, false, "node stream disconnected during send");
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        msg_opt = framed.next() => {
+                            let Some(msg_res) = msg_opt else { break; };
+                            match msg_res {
+                                Ok(Message::NodeRegister {
+                                    node_id,
+                                    node_name,
+                                    virtual_ip,
+                                    auth_token,
+                                }) => {
+                                    let valid: bool = auth_token
+                                        .as_bytes()
+                                        .ct_eq(expected_token.as_bytes())
+                                        .into();
+                                    if !valid {
+                                        warn!("[Control Plane] Rejected unauthorized node {node_id} ({peer_addr})");
+                                        let _ = framed
+                                            .send(Message::RegisterAck {
+                                                success: false,
+                                                gateway_version: env!("CARGO_PKG_VERSION").to_string(),
+                                                assigned_mappings: Vec::new(),
+                                                error: Some("invalid control token".to_string()),
+                                                wg_mtu: None,
+                                            })
+                                            .await;
+                                        break;
+                                    }
+
+                                    info!("[Control Plane] Node authenticated: {node_id} ({node_name}) @ {virtual_ip}");
+                                    let _ = store.record_node_heartbeat(&node_id, &virtual_ip, &[]);
+                                    registered_node = Some((node_id.clone(), virtual_ip));
+                                    let assigned = assigned_mappings_for_node(&store, &node_id);
+
                                     let _ = framed
                                         .send(Message::RegisterAck {
-                                            success: false,
-                                            gateway_version: "2.0.0".to_string(),
-                                            assigned_ports: Vec::new(),
-                                            error: Some("Invalid auth token".to_string()),
+                                            success: true,
+                                            gateway_version: env!("CARGO_PKG_VERSION").to_string(),
+                                            assigned_mappings: assigned,
+                                            error: None,
+                                            wg_mtu: store.get_wg_mtu(),
                                         })
                                         .await;
+                                }
+                                Ok(Message::PortSync {
+                                    node_id,
+                                    virtual_ip,
+                                    ports,
+                                }) => {
+                                    if registered_node.as_ref().map(|(id, _)| id) != Some(&node_id) {
+                                        warn!("[Control Plane] Unauthenticated PortSync from {peer_addr}");
+                                        break;
+                                    }
+                                    let _ = store.record_node_heartbeat(&node_id, &virtual_ip, &ports);
+                                    let summary = format!("{} ports", ports.len());
+                                    if last_ports_by_node.get(&node_id) != Some(&summary) {
+                                        info!("[Control Plane] Node {node_id} reported {summary}");
+                                        last_ports_by_node.insert(node_id, summary);
+                                    }
+                                }
+                                Ok(Message::Heartbeat {
+                                    node_id,
+                                    timestamp_ms,
+                                    metrics,
+                                    ..
+                                }) => {
+                                    let Some((auth_id, vip)) = &registered_node else {
+                                        break;
+                                    };
+                                    if auth_id != &node_id {
+                                        break;
+                                    }
+                                    let prev_ports = store
+                                        .state()
+                                        .ok()
+                                        .and_then(|s| {
+                                            s.node_heartbeats
+                                                .into_iter()
+                                                .find(|h| h.node_id == node_id)
+                                                .map(|h| h.reported_ports)
+                                        })
+                                        .unwrap_or_default();
+                                    let _ = store.record_node_heartbeat_with_metrics(
+                                        &node_id,
+                                        vip,
+                                        &prev_ports,
+                                        metrics.as_ref(),
+                                    );
+                                    let assigned = assigned_mappings_for_node(&store, &node_id);
+                                    let _ = framed
+                                        .send(Message::HeartbeatAck {
+                                            timestamp_ms,
+                                            assigned_mappings: assigned,
+                                            wg_mtu: store.get_wg_mtu(),
+                                        })
+                                        .await;
+                                }
+                                Ok(Message::NodeCommandResult {
+                                    request_id,
+                                    node_id,
+                                    success,
+                                    output,
+                                }) => {
+                                    if registered_node.as_ref().map(|(id, _)| id) != Some(&node_id) {
+                                        continue;
+                                    }
+                                    let _ = store.complete_node_command(&request_id, success, &output);
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    warn!("[Control Plane] Stream error from {peer_addr}: {e:#}");
                                     break;
                                 }
-
-                                info!(
-                                    "[Control Plane] Node Registered: {} ({}) -> Virtual IP: {}",
-                                    node_id, node_name, virtual_ip
-                                );
-                                router.register_node(node_id, node_name, virtual_ip.clone());
-
-                                let _ = framed
-                                    .send(Message::RegisterAck {
-                                        success: true,
-                                        gateway_version: "2.0.0".to_string(),
-                                        assigned_ports: Vec::new(),
-                                        error: None,
-                                    })
-                                    .await;
                             }
-                            Message::PortSync { node_id, ports } => {
-                                router.sync_node_ports(&node_id, ports);
-                            }
-                            Message::Heartbeat {
-                                node_id,
-                                timestamp_ms,
-                                ..
-                            } => {
-                                router.update_heartbeat(&node_id);
-                                let _ = framed.send(Message::HeartbeatAck { timestamp_ms }).await;
-                            }
-                            _ => {}
-                        },
-                        Err(e) => {
-                            warn!("[Control Plane] Node stream error: {:?}", e);
-                            break;
                         }
                     }
                 }
             });
         }
     }
+}
+
+fn assigned_mappings_for_node(store: &Store, node_id: &str) -> Vec<AssignedMapping> {
+    store
+        .state()
+        .map(|st| {
+            st.mappings
+                .into_iter()
+                .filter(|m| m.enabled && m.node_id == node_id)
+                .map(|m| AssignedMapping {
+                    public_port: m.public_port,
+                    backend_port: m.backend_port,
+                    protocol: m.protocol,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# WireNet Unified Rust Engine Installer (by UG88)
-# Installs Rust toolchain, compiles native 'wirenet' CLI, and registers globally
+# WireNet Multi-OS Installer (Ubuntu 20.04/22.04/24.04/26.04 & Debian 11/12/13)
+# Installs prerequisites, builds/installs 'wirenet' & 'wirenet-node' binaries
 # ==============================================================================
-
 set -euo pipefail
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -12,67 +13,111 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
+LOCAL_DIR=""
+USE_MUSL="0"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --local-dir)
+      LOCAL_DIR="$2"
+      shift 2
+      ;;
+    --musl)
+      USE_MUSL="1"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
 if [[ $EUID -ne 0 ]]; then
-   echo -e "${RED}[-] Error: WireNet installer must be run as root (or with sudo).${NC}" >&2
-   exit 1
+  echo -e "${RED}[-] Error: WireNet installer must run as root (or via sudo).${NC}" >&2
+  exit 1
+fi
+
+OS_ID="unknown"
+OS_VER="unknown"
+OS_PRETTY="$(uname -s)"
+if [[ -r /etc/os-release ]]; then
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  OS_ID="${ID:-unknown}"
+  OS_VER="${VERSION_ID:-unknown}"
+  OS_PRETTY="${PRETTY_NAME:-$OS_ID $OS_VER}"
 fi
 
 echo -e "${CYAN}${BOLD}"
 echo "=========================================================="
-echo "      🦀  WireNet Pure Rust Engine Global Installer       "
+echo " WireNet Installer — ${OS_PRETTY}"
 echo "=========================================================="
 echo -e "${NC}"
 
-# 1. Install system prerequisites
-echo "[1/4] Installing system build prerequisites..."
-if command -v apt-get >/dev/null 2>&1; then
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq || true
-    apt-get install -y -qq build-essential curl git pkg-config libssl-dev wireguard wireguard-tools iptables || true
+if ! command -v apt-get >/dev/null 2>&1; then
+  echo -e "${RED}[-] Error: apt-get not found. Supported OSes: Ubuntu and Debian.${NC}" >&2
+  exit 1
 fi
 
-# 2. Check/Install Rust toolchain
-echo "[2/4] Configuring Rust & Cargo toolchain..."
-source "$HOME/.cargo/env" 2>/dev/null || true
+echo "[1/4] Installing OS prerequisites ($OS_ID $OS_VER)..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
+  ca-certificates curl git build-essential pkg-config libssl-dev \
+  nftables wireguard-tools iproute2 conntrack tcpdump
+
+# Only pull wireguard/dkms metapackage if kernel lacks wireguard support.
+if ! modinfo wireguard >/dev/null 2>&1 && [[ ! -d /sys/module/wireguard ]]; then
+  apt-get install -y -qq wireguard || true
+fi
+
+if [[ "$USE_MUSL" == "1" ]]; then
+  apt-get install -y -qq musl-tools
+fi
+
+echo "[2/4] Configuring Rust toolchain..."
+if [[ -f "$HOME/.cargo/env" ]]; then
+  # shellcheck disable=SC1091
+  . "$HOME/.cargo/env"
+fi
 export PATH="$HOME/.cargo/bin:$PATH"
 
-if ! command -v rustup >/dev/null 2>&1; then
-    echo "  [+] Installing Rust toolchain..."
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-    source "$HOME/.cargo/env" 2>/dev/null || true
-    export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+  # shellcheck disable=SC1091
+  . "$HOME/.cargo/env"
 fi
 
-# 3. Download Source & Compile Release Binary
-echo "[3/4] Downloading latest WireNet source & compiling..."
-BUILD_DIR="/tmp/wirenet_build"
-rm -rf "${BUILD_DIR}"
-mkdir -p "${BUILD_DIR}"
-
-git clone --depth 1 https://github.com/UG88/wirenet.git "${BUILD_DIR}" 2>/dev/null || {
-    curl -fsSL https://github.com/UG88/wirenet/archive/refs/heads/main.tar.gz | tar -xz -C /tmp/
-    mv /tmp/wirenet-main "${BUILD_DIR}"
-}
-
-cd "${BUILD_DIR}/daemon"
-"$HOME/.cargo/bin/cargo" build --release
-
-# 4. Install Global Binary
-echo "[4/4] Installing binary to /usr/local/bin/wirenet..."
-if [ -f "${BUILD_DIR}/daemon/target/release/wirenet" ]; then
-    cp -f "${BUILD_DIR}/daemon/target/release/wirenet" /usr/local/bin/wirenet
+echo "[3/4] Building WireNet binaries..."
+BUILD_TMP=""
+if [[ -n "$LOCAL_DIR" ]]; then
+  SRC_DIR="$LOCAL_DIR"
 else
-    cp -f "${BUILD_DIR}/daemon/target/release/wirenet-daemon" /usr/local/bin/wirenet
+  BUILD_TMP="$(mktemp -d /tmp/wirenet_build.XXXXXX)"
+  git clone --depth 1 https://github.com/UG88/wirenet.git "$BUILD_TMP"
+  SRC_DIR="$BUILD_TMP"
 fi
-chmod +x /usr/local/bin/wirenet
-rm -rf "${BUILD_DIR}"
+
+cd "$SRC_DIR/daemon"
+if [[ "$USE_MUSL" == "1" ]]; then
+  rustup target add x86_64-unknown-linux-musl
+  cargo build --release --target x86_64-unknown-linux-musl
+  REL_DIR="$SRC_DIR/daemon/target/x86_64-unknown-linux-musl/release"
+else
+  cargo build --release
+  REL_DIR="$SRC_DIR/daemon/target/release"
+fi
+
+echo "[4/4] Installing binaries to /usr/local/bin..."
+install -m 0755 "$REL_DIR/wirenet" /usr/local/bin/wirenet
+install -m 0755 "$REL_DIR/wirenet-node" /usr/local/bin/wirenet-node
+if [[ -n "$BUILD_TMP" ]]; then
+  rm -rf "$BUILD_TMP"
+fi
 
 echo -e "${GREEN}${BOLD}"
 echo "=========================================================="
-echo " [✓] WireNet Unified Rust Engine Installed Successfully!"
-echo " You can now run 'wirenet' from any terminal!"
+echo " [✓] WireNet Installed on ${OS_PRETTY}!"
 echo "=========================================================="
 echo -e "${NC}"
-
-# Display Help / Usage
-/usr/local/bin/wirenet --help
+/usr/local/bin/wirenet --version

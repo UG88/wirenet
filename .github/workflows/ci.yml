@@ -7,8 +7,8 @@ on:
     branches: [ main, master ]
 
 jobs:
-  test:
-    name: Build & Test
+  rust-quality:
+    name: Format, Clippy & Unit Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -28,6 +28,65 @@ jobs:
         working-directory: daemon
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run unit & integration tests
+      - name: Run unit & HTTP API tests
         working-directory: daemon
         run: cargo test --workspace --verbose
+
+      - name: Build static musl release binaries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cd daemon
+          cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Upload release binaries for multi-OS matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: wirenet-musl-binaries
+          path: |
+            daemon/target/x86_64-unknown-linux-musl/release/wirenet
+            daemon/target/x86_64-unknown-linux-musl/release/wirenet-node
+
+  kernel-e2e:
+    name: Linux Kernel WireGuard + nftables E2E
+    needs: rust-quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wirenet-musl-binaries
+          path: /tmp/wirenet-bin
+      - name: Install kernel test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables wireguard-tools iproute2 conntrack tcpdump python3 curl
+          chmod +x /tmp/wirenet-bin/wirenet /tmp/wirenet-bin/wirenet-node
+      - name: Run end-to-end kernel namespace & packet-capture suite
+        run: sudo WIRENET_BIN=/tmp/wirenet-bin/wirenet WIRENET_NODE_BIN=/tmp/wirenet-bin/wirenet-node bash scripts/test-sandbox.sh --e2e-only
+
+  os-compat-matrix:
+    name: OS Compat (${{ matrix.image }})
+    needs: rust-quality
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:20.04
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:11
+          - debian:12
+          - debian:13
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wirenet-musl-binaries
+          path: /tmp/wirenet-bin
+      - name: Verify package tools & nftables syntax in ${{ matrix.image }}
+        run: |
+          chmod +x /tmp/wirenet-bin/wirenet /tmp/wirenet-bin/wirenet-node
+          docker run --rm --cap-add=NET_ADMIN -v "${{ github.workspace }}:/repo:ro" -v "/tmp/wirenet-bin:/opt/bin:ro" "${{ matrix.image }}" bash /repo/scripts/verify-distro.sh

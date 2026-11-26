@@ -1,14 +1,22 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 use std::sync::Arc;
-use wirenet_daemon::config::{GatewayConfig, NodeConfig};
+use wirenet_daemon::config::{
+    GatewayConfig, NodeConfig, DEFAULT_CONTROL_TOKEN_PATH, DEFAULT_DASHBOARD_TOKEN_PATH,
+    DEFAULT_DATABASE_PATH, DEFAULT_GATEWAY_TUNNEL_CIDR, DEFAULT_GATEWAY_TUNNEL_IP,
+    DEFAULT_NODE_TUNNEL_IP, DEFAULT_WG_CONF_PATH, DEFAULT_WG_IFACE,
+};
 use wirenet_daemon::controller;
 use wirenet_daemon::dashboard_server;
 use wirenet_daemon::gateway::{GatewayReconciler, GatewayServer};
-use wirenet_daemon::net;
-use wirenet_daemon::node::{self, NodeAgent, NodeReconciler};
+use wirenet_daemon::net::sys::{detect_role, HostRole};
+use wirenet_daemon::net::wireguard::load_or_generate_keypair;
+use wirenet_daemon::net::ShieldProfile;
+use wirenet_daemon::node::{DockerWatcher, NodeAgent, NodeReconciler};
+use wirenet_daemon::ops::setup::{SetupManager, ROLE_FILE_PATH};
 use wirenet_daemon::ops::{
-    DoctorManager, SetupManager, ShieldManager, StatusManager, UninstallManager, UpdateManager,
+    DoctorManager, ShieldManager, StatusManager, UninstallManager, UpdateManager,
 };
 use wirenet_daemon::tui::TuiDashboard;
 
@@ -16,7 +24,7 @@ use wirenet_daemon::tui::TuiDashboard;
 #[command(name = "wirenet")]
 #[command(author = "UG88 <untilgamer888@gmail.com>")]
 #[command(version = "2.0.0")]
-#[command(about = "High-Performance WireNet Tunnel & Anti-DDoS Daemon for Game Servers")]
+#[command(about = "WireNet Kernel-Level Minecraft Ingress, WireGuard Tunnel & Anti-DDoS Engine")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -26,62 +34,78 @@ struct Cli {
 enum Commands {
     /// Start WireNet Daemon (Auto-detects Gateway or Node role)
     Run,
-    /// Setup WireNet WireGuard Tunnel & Services
+    /// Configure Gateway or Node host (nftables + WireGuard + policy routing)
     Setup {
         #[command(subcommand)]
         sub: SetupCommands,
     },
-    /// Gateway VPS Commands (Public Ingress & Anti-DDoS Scrubbing)
+    /// Gateway Commands (Control Plane & Kernel nftables Reconciler)
     Gateway {
         #[command(subcommand)]
         sub: GatewayCommands,
     },
-    /// Pterodactyl Node Agent Commands (Docker Auto-Discovery & Ingress)
+    /// Pterodactyl Node Agent Commands (Docker Auto-Discovery & Return Routing)
     Node {
         #[command(subcommand)]
         sub: NodeCommands,
     },
     /// Launch Interactive Real-Time Terminal Dashboard
     Tui,
-    /// Run 6-Point System Diagnostic Doctor & Self-Healing Scan
-    Doctor,
-    /// Display Current Shield, Tunnel & Connection Status
-    Status,
-    /// Configure Anti-DDoS Shielding Mode (standard, strict, off)
+    /// Run Read-Only 7-Point System Diagnostics (use --repair to apply fixes)
+    Doctor {
+        #[arg(long, default_value_t = false)]
+        repair: bool,
+
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Display Current Shield, Tunnel, Firewall Counters & Player Status
+    Status {
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
+
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Configure Kernel Anti-DDoS Shielding Mode (standard, strict, off)
     Shield {
         #[arg(default_value = "standard")]
         mode: String,
+
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
     },
     /// Check for updates from GitHub
     CheckUpdate,
-    /// 1-Click Self Update to Latest GitHub Version
+    /// Safe Self Update from GitHub (runs unit tests before replacing binaries)
     Update,
-    /// Apply In-Place Real IP Routing Update (Preserves Existing Keys & Peers)
+    /// Apply In-Place Desired State (Preserves Existing Keys & Peers)
     Apply,
-    /// Authorize and Persist a Node Peer (Gateway Hub)
+    /// Authorize and Persist a Node Peer in Gateway Desired State
     Peer {
         #[command(subcommand)]
         sub: PeerCommands,
     },
-    /// 100% Deep Cleaner & Complete Uninstaller
-    Uninstall,
-    /// Optional Axum Control-Plane Web UI
+    /// Clean Removal of WireNet-Owned Services, Rules, and Configs
+    Uninstall {
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+    },
+    /// Control-Plane Web Dashboard
     Dashboard {
         #[command(subcommand)]
         sub: DashboardCommands,
     },
-    /// Local SQLite Desired-State Controller Store
+    /// SQLite Desired-State Controller Store
     Controller {
         #[command(subcommand)]
         sub: ControllerCommands,
     },
     /// Probe Minecraft server status via genuine SLP (Java) or RakNet (Bedrock)
     Ping {
-        /// Target host or IP
         #[arg(default_value = "127.0.0.1")]
         host: String,
 
-        /// Target game port
         #[arg(default_value_t = 25565)]
         port: u16,
     },
@@ -91,35 +115,30 @@ enum Commands {
 enum DashboardCommands {
     /// Run the authenticated Axum dashboard HTTP server
     Serve {
-        /// SQLite desired-state database file path
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
 
-        /// Path to bearer token file
-        #[arg(long, default_value = "/etc/wirenet/dashboard.token")]
-        token_file: std::path::PathBuf,
+        #[arg(long, default_value = DEFAULT_DASHBOARD_TOKEN_PATH)]
+        token_file: PathBuf,
 
-        /// Listening address (loopback only unless --allow-remote)
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: std::net::SocketAddr,
 
-        /// Permit binding to non-loopback address
         #[arg(long, default_value_t = false)]
         allow_remote: bool,
     },
     /// Generate a cryptographically secure 256-bit dashboard token
     Token {
-        /// Path to save token file (0600 on unix)
-        #[arg(long, default_value = "/etc/wirenet/dashboard.token")]
-        token_file: std::path::PathBuf,
+        #[arg(long, default_value = DEFAULT_DASHBOARD_TOKEN_PATH)]
+        token_file: PathBuf,
     },
     /// Install optional systemd service unit (wirenet-dashboard.service)
     Install {
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
 
-        #[arg(long, default_value = "/etc/wirenet/dashboard.token")]
-        token_file: std::path::PathBuf,
+        #[arg(long, default_value = DEFAULT_DASHBOARD_TOKEN_PATH)]
+        token_file: PathBuf,
 
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: std::net::SocketAddr,
@@ -127,128 +146,123 @@ enum DashboardCommands {
         #[arg(long, default_value_t = false)]
         allow_remote: bool,
     },
-    /// Enable and start wirenet-dashboard.service
     Enable,
-    /// Disable and stop wirenet-dashboard.service
     Disable,
-    /// Check wirenet-dashboard.service status
     ServiceStatus,
 }
 
 #[derive(Subcommand)]
 enum ControllerCommands {
-    /// Show current desired state (nodes, servers, mappings, bans)
     Show {
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
 
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Add an active node to desired state
     AddNode {
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
-
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
         #[arg(long)]
         id: String,
-
         #[arg(long)]
         name: String,
-
         #[arg(long)]
         tunnel_ip: String,
-
         #[arg(long)]
         public_key: String,
     },
-    /// Add a server to desired state
-    AddServer {
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
-
+    RemoveNode {
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
         #[arg(long)]
         id: String,
-
+    },
+    AddServer {
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
+        #[arg(long)]
+        id: String,
         #[arg(long)]
         node_id: String,
-
         #[arg(long)]
         customer_id: String,
-
         #[arg(long)]
         pterodactyl_id: String,
     },
-    /// Reserve an ingress mapping in desired state (IP:port:protocol)
     AddMapping {
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
-
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
         #[arg(long)]
         id: String,
-
         #[arg(long)]
         server_id: String,
-
         #[arg(long)]
         public_ip: String,
-
         #[arg(long)]
         public_port: u16,
-
         #[arg(long)]
         backend_port: u16,
-
         #[arg(long)]
         protocol: String,
     },
-    /// Toggle mapping enabled state
     ToggleMapping {
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
-
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
         #[arg(long)]
         id: String,
-
         #[arg(long)]
         enabled: bool,
     },
-    /// Add an IP ban to desired state
+    RemoveMapping {
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
     AddBan {
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
-
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
         #[arg(long)]
         ip: String,
-
         #[arg(long)]
         reason: String,
-
         #[arg(long)]
         mapping_id: Option<String>,
-
         #[arg(long)]
         expires_in_secs: Option<u64>,
     },
-    /// Remove an IP ban by ID from desired state
     RemoveBan {
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
-
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
         #[arg(long)]
         id: i64,
+    },
+    SetShield {
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
+        #[arg(long)]
+        mode: String,
+    },
+    Audit {
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
     },
 }
 
 #[derive(Subcommand)]
 enum PeerCommands {
-    /// Add and permanently persist a Node peer public key on the Gateway
+    /// Add/update a Node peer in desired state (/32 AllowedIPs) and apply Gateway rules
     Add {
-        /// Node Public Key
         key: String,
-        /// Node Virtual IP
-        #[arg(default_value = "10.200.0.2")]
+        #[arg(default_value = DEFAULT_NODE_TUNNEL_IP)]
         ip: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
     },
 }
 
@@ -256,19 +270,33 @@ enum PeerCommands {
 enum SetupCommands {
     /// Install & Configure Gateway VPS (Hub)
     Gateway {
-        #[arg(long, default_value_t = 25565)]
-        start_port: u16,
-
-        #[arg(long, default_value_t = 25700)]
-        end_port: u16,
+        #[arg(long)]
+        wan_iface: Option<String>,
+        #[arg(long, default_value_t = 51820)]
+        wg_port: u16,
+        #[arg(long, default_value = DEFAULT_GATEWAY_TUNNEL_CIDR)]
+        tunnel_cidr: String,
+        #[arg(long, default_value = "standard")]
+        shield: String,
+        #[arg(long)]
+        mtu: Option<u16>,
     },
     /// Install & Configure Pterodactyl Node VPS (Spoke)
     Node {
         #[arg(short, long)]
         gateway: String,
-
         #[arg(short = 'k', long)]
         gateway_key: String,
+        #[arg(long, default_value = DEFAULT_NODE_TUNNEL_IP)]
+        virtual_ip: String,
+        #[arg(long, default_value = DEFAULT_GATEWAY_TUNNEL_IP)]
+        gateway_tunnel_ip: String,
+        #[arg(long, default_value = "node-1")]
+        node_id: String,
+        #[arg(long, default_value = "Pterodactyl Node 1")]
+        node_name: String,
+        #[arg(long)]
+        token: Option<String>,
     },
 }
 
@@ -276,35 +304,31 @@ enum SetupCommands {
 enum GatewayCommands {
     /// Start the Gateway Control Plane & Routing Reconciler
     Run {
-        #[arg(short, long, default_value = "0.0.0.0")]
+        #[arg(short, long, default_value = DEFAULT_GATEWAY_TUNNEL_IP)]
         bind: String,
-
         #[arg(short, long, default_value_t = 9000)]
         control_port: u16,
-
-        #[arg(long, default_value = "wirenet_secret_token_default")]
-        token: String,
-
-        #[arg(long, default_value = "standard")]
-        shield: String,
-
-        #[arg(long, default_value_t = 25565)]
-        start_port: u16,
-
-        #[arg(long, default_value_t = 25700)]
-        end_port: u16,
-
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long, default_value = DEFAULT_CONTROL_TOKEN_PATH)]
+        token_file: PathBuf,
+        #[arg(long)]
+        wan_iface: Option<String>,
+        #[arg(long, default_value_t = 51820)]
+        wg_port: u16,
+        #[arg(long, default_value = DEFAULT_GATEWAY_TUNNEL_CIDR)]
+        tunnel_cidr: String,
+        #[arg(long, default_value = DEFAULT_WG_CONF_PATH)]
+        wg_conf: PathBuf,
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
     },
-    /// Apply in-place Gateway WireGuard peers and transparent kernel DNAT rules from desired state
+    /// Apply Gateway WireGuard peers, nftables DDoS shield, bans, and DNAT from desired state
     Apply {
-        #[arg(long, default_value = "/etc/wirenet/desired_state.db")]
-        database: std::path::PathBuf,
-
-        #[arg(long, default_value = "/etc/wireguard/wg0.conf")]
-        wg_conf: std::path::PathBuf,
-
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
+        #[arg(long, default_value = DEFAULT_WG_CONF_PATH)]
+        wg_conf: PathBuf,
         #[arg(long)]
         wan_iface: Option<String>,
     },
@@ -316,35 +340,38 @@ enum NodeCommands {
     Run {
         #[arg(short, long, default_value = "10.200.0.1:9000")]
         gateway: String,
-
         #[arg(long, default_value = "node-1")]
         node_id: String,
-
         #[arg(long, default_value = "Pterodactyl Node 1")]
         name: String,
-
-        #[arg(long, default_value = "wirenet_secret_token_default")]
-        token: String,
+        #[arg(long, default_value = DEFAULT_NODE_TUNNEL_IP)]
+        virtual_ip: String,
+        #[arg(long, default_value = DEFAULT_GATEWAY_TUNNEL_IP)]
+        gateway_tunnel_ip: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long, default_value = DEFAULT_CONTROL_TOKEN_PATH)]
+        token_file: PathBuf,
+        #[arg(long, default_value_t = false)]
+        standalone: bool,
     },
-    /// Apply in-place Node WireGuard tunnel, policy routing table 100, and container DNAT
+    /// Apply Node WireGuard tunnel, policy routing table 100, and container DNAT
     Apply {
         #[arg(short, long)]
         gateway: String,
-
         #[arg(short = 'k', long)]
         gateway_key: String,
-
-        #[arg(long, default_value = "10.200.0.2")]
+        #[arg(long, default_value = DEFAULT_NODE_TUNNEL_IP)]
         virtual_ip: String,
-
-        #[arg(long, default_value = "/etc/wireguard/wg0.conf")]
-        wg_conf: std::path::PathBuf,
+        #[arg(long, default_value = DEFAULT_GATEWAY_TUNNEL_IP)]
+        gateway_tunnel_ip: String,
+        #[arg(long, default_value = DEFAULT_WG_CONF_PATH)]
+        wg_conf: PathBuf,
     },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize tracing
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -355,64 +382,95 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        None => {
-            // Default when running 'wirenet' with no args -> Launch Dashboard
-            TuiDashboard::run()?;
-        }
+        None | Some(Commands::Tui) => TuiDashboard::run()?,
         Some(Commands::Run) => {
-            let is_gateway = std::fs::read_to_string("/etc/wireguard/wg0.conf")
-                .map(|c| c.contains("10.200.0.1/24"))
-                .unwrap_or(false)
-                || std::path::Path::new("/etc/wireguard/gateway_private.key").exists();
-
-            if is_gateway {
-                let config = GatewayConfig::default();
-                let store =
-                    controller::Store::open(std::path::Path::new("/etc/wirenet/desired_state.db"))
-                        .ok();
-                let gateway = Arc::new(GatewayServer::new(config));
-                gateway.run(store).await?;
-            } else {
-                let config = NodeConfig::default();
-                let agent = Arc::new(NodeAgent::new(config));
-                agent.run().await?;
+            let role = detect_role(
+                std::path::Path::new(ROLE_FILE_PATH),
+                std::path::Path::new(DEFAULT_DATABASE_PATH),
+                std::path::Path::new("/etc/wireguard/gateway_private.key"),
+                std::path::Path::new("/etc/wireguard/node_private.key"),
+                std::path::Path::new(DEFAULT_WG_CONF_PATH),
+            );
+            match role {
+                HostRole::Gateway | HostRole::Unconfigured => {
+                    let cfg = GatewayConfig::default();
+                    let store = controller::Store::open(&cfg.database_path)?;
+                    let gateway = Arc::new(GatewayServer::new(cfg));
+                    gateway.run(store).await?;
+                }
+                HostRole::Node => {
+                    let mut cfg = NodeConfig::default();
+                    if let Some(persisted) = SetupManager::load_persisted_node_config() {
+                        cfg.node_id = persisted.node_id;
+                        cfg.node_name = persisted.node_name;
+                        cfg.virtual_ip = persisted.virtual_ip;
+                        cfg.gateway_tunnel_ip = persisted.gateway_tunnel_ip.clone();
+                        cfg.gateway_control_addr =
+                            format!("{}:{}", persisted.gateway_tunnel_ip, persisted.control_port);
+                        cfg.wg_iface = persisted.wg_iface;
+                    }
+                    let agent = Arc::new(NodeAgent::new(cfg));
+                    agent.run().await?;
+                }
             }
         }
         Some(Commands::Setup { sub }) => match sub {
             SetupCommands::Gateway {
-                start_port,
-                end_port,
-            } => {
-                SetupManager::setup_gateway(start_port, end_port)?;
-            }
+                wan_iface,
+                wg_port,
+                tunnel_cidr,
+                shield,
+                mtu,
+            } => SetupManager::setup_gateway_with_mtu(
+                wan_iface.as_deref(),
+                wg_port,
+                &tunnel_cidr,
+                &shield,
+                mtu,
+            )?,
             SetupCommands::Node {
                 gateway,
                 gateway_key,
-            } => {
-                SetupManager::setup_node(&gateway, &gateway_key)?;
-            }
+                virtual_ip,
+                gateway_tunnel_ip,
+                node_id,
+                node_name,
+                token,
+            } => SetupManager::setup_node(
+                &gateway,
+                &gateway_key,
+                &virtual_ip,
+                &gateway_tunnel_ip,
+                &node_id,
+                &node_name,
+                token.as_deref(),
+            )?,
         },
         Some(Commands::Gateway { sub }) => match sub {
             GatewayCommands::Run {
                 bind,
                 control_port,
                 token,
-                shield,
-                start_port,
-                end_port,
+                token_file,
+                wan_iface,
+                wg_port,
+                tunnel_cidr,
+                wg_conf,
                 database,
             } => {
                 let config = GatewayConfig {
                     bind_ip: bind,
                     control_port,
                     auth_token: token,
-                    shield_mode: shield,
-                    public_ports_start: start_port,
-                    public_ports_end: end_port,
-                    ..Default::default()
+                    token_file,
+                    wg_iface: DEFAULT_WG_IFACE.to_string(),
+                    wg_port,
+                    tunnel_cidr,
+                    wan_iface,
+                    wg_conf_path: wg_conf,
+                    database_path: database.clone(),
                 };
-
-                let store = controller::Store::open(&database).ok();
+                let store = controller::Store::open(&database)?;
                 let gateway = Arc::new(GatewayServer::new(config));
                 gateway.run(store).await?;
             }
@@ -424,10 +482,7 @@ async fn main() -> Result<()> {
                 let store = controller::Store::open(&database)?;
                 let count =
                     GatewayReconciler::apply_desired_state(&store, &wg_conf, wan_iface.as_deref())?;
-                println!(
-                    "Gateway state applied: {} active mappings configured via kernel Layer-3 DNAT (wg0)",
-                    count
-                );
+                println!("Gateway state applied: {count} active mappings configured via kernel nftables.");
             }
         },
         Some(Commands::Node { sub }) => match sub {
@@ -435,85 +490,76 @@ async fn main() -> Result<()> {
                 gateway,
                 node_id,
                 name,
+                virtual_ip,
+                gateway_tunnel_ip,
                 token,
+                token_file,
+                standalone,
             } => {
                 let config = NodeConfig {
                     node_id,
                     node_name: name,
-                    gateway_endpoint: gateway,
+                    virtual_ip,
+                    gateway_tunnel_ip,
+                    gateway_control_addr: gateway,
                     auth_token: token,
+                    token_file,
                     ..Default::default()
                 };
-
                 let agent = Arc::new(NodeAgent::new(config));
-                agent.run().await?;
+                if standalone {
+                    agent.run_standalone().await?;
+                } else {
+                    agent.run().await?;
+                }
             }
             NodeCommands::Apply {
                 gateway,
                 gateway_key,
                 virtual_ip,
+                gateway_tunnel_ip,
                 wg_conf,
             } => {
-                let priv_key_path = std::path::Path::new("/etc/wireguard/node_private.key");
-                let priv_key = if priv_key_path.exists() {
-                    std::fs::read_to_string(priv_key_path)?.trim().to_string()
-                } else {
-                    let key = "b".repeat(44);
-                    if let Ok((k, _)) = net::wireguard::generate_keypair() {
-                        let _ = std::fs::write(priv_key_path, &k);
-                        k
-                    } else {
-                        key
-                    }
-                };
-
-                NodeReconciler::setup_network_tunnel(
+                let (priv_key, _) = load_or_generate_keypair(
+                    std::path::Path::new("/etc/wireguard/node_private.key"),
+                    std::path::Path::new("/etc/wireguard/node_public.key"),
+                )?;
+                NodeReconciler::setup_network_tunnel_with_opts(
                     &gateway,
                     &gateway_key,
                     &virtual_ip,
+                    &gateway_tunnel_ip,
+                    DEFAULT_WG_IFACE,
                     &priv_key,
                     &wg_conf,
                 )?;
-
-                let watcher = node::DockerWatcher::new("/var/run/docker.sock".into());
+                let watcher = DockerWatcher::new("/var/run/docker.sock".into());
                 let active_ports = watcher.scan_active_ports().await.unwrap_or_default();
-                let _ = NodeReconciler::reconcile_container_routes(&virtual_ip, &active_ports);
-
+                NodeReconciler::reconcile_container_routes(&virtual_ip, &active_ports)?;
                 println!(
-                    "Node state applied: tunnel dev wg0 active, table 100 fwmark 0x1 configured, {} container routes reconciled",
+                    "Node state applied: wg0 active ({virtual_ip}), table 100 fwmark 0x1 configured, {} container routes reconciled.",
                     active_ports.len()
                 );
             }
         },
-        Some(Commands::Tui) => {
-            TuiDashboard::run()?;
+        Some(Commands::Doctor { repair, json }) => {
+            DoctorManager::run_diagnostics(repair, json)?;
         }
-        Some(Commands::Doctor) => {
-            DoctorManager::run_diagnostics()?;
+        Some(Commands::Status { database, json }) => {
+            StatusManager::show_status(Some(&database), json)?;
         }
-        Some(Commands::Status) => {
-            StatusManager::show_status()?;
+        Some(Commands::Shield { mode, database }) => {
+            ShieldManager::set_mode(&mode, Some(&database))?;
         }
-        Some(Commands::Shield { mode }) => {
-            ShieldManager::set_mode(&mode)?;
-        }
-        Some(Commands::CheckUpdate) => {
-            UpdateManager::check_update()?;
-        }
-        Some(Commands::Update) => {
-            UpdateManager::self_update()?;
-        }
-        Some(Commands::Apply) => {
-            SetupManager::apply_real_ip_routing()?;
-        }
+        Some(Commands::CheckUpdate) => UpdateManager::check_update()?,
+        Some(Commands::Update) => UpdateManager::self_update()?,
+        Some(Commands::Apply) => SetupManager::apply_real_ip_routing()?,
         Some(Commands::Peer { sub }) => match sub {
-            PeerCommands::Add { key, ip } => {
-                SetupManager::add_node_peer(&key, &ip)?;
+            PeerCommands::Add { key, ip, id, name } => {
+                SetupManager::add_node_peer(&key, &ip, id.as_deref(), name.as_deref())?;
             }
         },
-        Some(Commands::Uninstall) => {
-            UninstallManager::deep_uninstall()?;
-        }
+        Some(Commands::Uninstall { yes }) => UninstallManager::deep_uninstall(yes)?,
         Some(Commands::Dashboard { sub }) => match sub {
             DashboardCommands::Serve {
                 database,
@@ -527,7 +573,7 @@ async fn main() -> Result<()> {
                 } else {
                     let t = dashboard_server::create_token(&token_file)?;
                     println!(
-                        "Notice: Generated new secure dashboard token at: {}",
+                        "Notice: Generated dashboard token at: {}",
                         token_file.display()
                     );
                     t
@@ -535,13 +581,15 @@ async fn main() -> Result<()> {
                 let store = controller::Store::open(&database)?;
                 println!("Starting WireNet dashboard on http://{listen}");
                 println!("Backend database: {}", database.display());
-                println!("Dashboard token: {token}");
-                if listen.ip().is_loopback() {
-                    println!("\n[TIP] Dashboard is currently bound to loopback ({listen}).");
-                    println!("To access it directly over the VPS public IP, restart with:");
-                    println!("  wirenet dashboard serve --listen 0.0.0.0:8080 --allow-remote\n");
-                }
-                dashboard_server::serve(store, listen, token).await?;
+                println!("Dashboard token : {token}");
+                dashboard_server::serve_with_token_file(
+                    store,
+                    database,
+                    listen,
+                    token,
+                    Some(token_file),
+                )
+                .await?;
             }
             DashboardCommands::Token { token_file } => {
                 let token = dashboard_server::create_token(&token_file)?;
@@ -567,7 +615,7 @@ async fn main() -> Result<()> {
             }
             DashboardCommands::ServiceStatus => {
                 let status = dashboard_server::service_status()?;
-                println!("wirenet-dashboard.service is: {status}");
+                println!("wirenet-dashboard.service: {status}");
             }
         },
         Some(Commands::Controller { sub }) => match sub {
@@ -578,16 +626,13 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&state)?);
                 } else {
                     println!("=== WireNet Desired State ({}) ===", database.display());
+                    println!("Shield Mode: {}", state.shield_mode);
                     println!("Nodes ({}):", state.nodes.len());
                     for n in &state.nodes {
-                        let key_snippet = if n.public_key.len() > 12 {
-                            &n.public_key[..12]
-                        } else {
-                            &n.public_key
-                        };
+                        let key_snippet = &n.public_key[..n.public_key.len().min(12)];
                         println!(
-                            "  - [{}] {} (tunnel: {}, pubkey: {}...)",
-                            n.id, n.name, n.tunnel_ip, key_snippet
+                            "  - [{}] {} (tunnel: {}, pubkey: {key_snippet}...)",
+                            n.id, n.name, n.tunnel_ip
                         );
                     }
                     println!("Servers ({}):", state.servers.len());
@@ -601,14 +646,8 @@ async fn main() -> Result<()> {
                     for m in &state.mappings {
                         let status = if m.enabled { "enabled" } else { "disabled" };
                         println!(
-                            "  - [{}] {}:{}/{} -> node {} port {} ({})",
-                            m.id,
-                            m.public_ip,
-                            m.public_port,
-                            m.protocol,
-                            m.node_id,
-                            m.backend_port,
-                            status
+                            "  - [{}] {}:{}/{} -> node {} port {} ({status})",
+                            m.id, m.public_ip, m.public_port, m.protocol, m.node_id, m.backend_port
                         );
                     }
                     println!("Bans ({}):", state.bans.len());
@@ -638,6 +677,11 @@ async fn main() -> Result<()> {
                     "cli",
                 )?;
                 println!("Node added to desired state.");
+            }
+            ControllerCommands::RemoveNode { database, id } => {
+                let store = controller::Store::open(&database)?;
+                store.remove_node(&id, "cli")?;
+                println!("Node {id} removed.");
             }
             ControllerCommands::AddServer {
                 database,
@@ -680,7 +724,7 @@ async fn main() -> Result<()> {
                     "cli",
                 )?;
                 println!(
-                    "Mapping reserved in desired state. (Apply remains explicit via network reconciler)"
+                    "Mapping reserved in desired state. Run `wirenet apply` to push to kernel."
                 );
             }
             ControllerCommands::ToggleMapping {
@@ -690,7 +734,12 @@ async fn main() -> Result<()> {
             } => {
                 let store = controller::Store::open(&database)?;
                 store.toggle_mapping(&id, enabled, "cli")?;
-                println!("Mapping {id} enabled state set to: {enabled}");
+                println!("Mapping {id} enabled={enabled}. Run `wirenet apply` to sync.");
+            }
+            ControllerCommands::RemoveMapping { database, id } => {
+                let store = controller::Store::open(&database)?;
+                store.remove_mapping(&id, "cli")?;
+                println!("Mapping {id} removed.");
             }
             ControllerCommands::AddBan {
                 database,
@@ -710,8 +759,8 @@ async fn main() -> Result<()> {
                 store.add_ban(
                     controller::BanInput {
                         ip,
-                        reason,
                         mapping_id,
+                        reason,
                         expires_at,
                     },
                     "cli",
@@ -723,25 +772,40 @@ async fn main() -> Result<()> {
                 store.remove_ban(id, "cli")?;
                 println!("Ban {id} removed.");
             }
+            ControllerCommands::SetShield { database, mode } => {
+                let store = controller::Store::open(&database)?;
+                let profile = ShieldProfile::parse(&mode)?;
+                store.set_shield_mode(profile, "cli")?;
+                println!("Shield mode set to {} in desired state.", profile.as_str());
+            }
+            ControllerCommands::Audit { database, limit } => {
+                let store = controller::Store::open(&database)?;
+                for ev in store.query_audit_events(limit)? {
+                    println!(
+                        "[{}] {} | {} -> {} | {}",
+                        ev.id, ev.actor, ev.action, ev.target, ev.detail
+                    );
+                }
+            }
         },
         Some(Commands::Ping { host, port }) => {
-            println!("🔍 Probing Minecraft server at {host}:{port}...");
+            println!("Probing Minecraft server at {host}:{port}...");
             let status = wirenet_daemon::protocol::query_minecraft_status(&host, port).await;
             if status.online {
                 println!("==========================================================");
                 println!(" ✓ Minecraft Server ONLINE ({})", status.edition);
                 println!(
-                    " Version: {} (Protocol {})",
+                    " Version : {} (Protocol {})",
                     status.version_name, status.protocol_version
                 );
                 println!(
-                    " Players: {} / {}",
+                    " Players : {} / {}",
                     status.online_players, status.max_players
                 );
-                println!(" Latency: {} ms", status.latency_ms);
-                println!(" MOTD:    {}", status.motd_clean);
+                println!(" Latency : {} ms", status.latency_ms);
+                println!(" MOTD    : {}", status.motd_clean);
                 if !status.player_sample.is_empty() {
-                    println!(" Sample:  {}", status.player_sample.join(", "));
+                    println!(" Sample  : {}", status.player_sample.join(", "));
                 }
                 println!("==========================================================");
             } else {

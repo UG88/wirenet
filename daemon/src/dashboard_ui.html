@@ -1,0 +1,3292 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WireNet Control Plane</title>
+<style>
+:root {
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, Menlo, monospace;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+}
+
+html[data-theme="light"] {
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --surface-2: #f8fafc;
+  --surface-hover: #f1f5f9;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --text: #0f172a;
+  --text-2: #334155;
+  --text-muted: #64748b;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-ink: #ffffff;
+  --accent-soft: #eff6ff;
+  --ok: #15803d;
+  --ok-bg: #f0fdf4;
+  --ok-border: #bbf7d0;
+  --warn: #b45309;
+  --warn-bg: #fffbeb;
+  --warn-border: #fde68a;
+  --err: #b91c1c;
+  --err-bg: #fef2f2;
+  --err-border: #fecaca;
+  --term-bg: #0f172a;
+  --term-text: #e2e8f0;
+  --term-muted: #94a3b8;
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+html[data-theme="dark"] {
+  --bg: #0c0f14;
+  --surface: #131720;
+  --surface-2: #181d28;
+  --surface-hover: #1e2533;
+  --border: #252c3b;
+  --border-strong: #333c4f;
+  --text: #eef2f6;
+  --text-2: #cbd5e1;
+  --text-muted: #8a95a8;
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --ok: #22c55e;
+  --ok-bg: rgba(34, 197, 94, 0.12);
+  --ok-border: rgba(34, 197, 94, 0.28);
+  --warn: #f59e0b;
+  --warn-bg: rgba(245, 158, 11, 0.12);
+  --warn-border: rgba(245, 158, 11, 0.28);
+  --err: #ef4444;
+  --err-bg: rgba(239, 68, 68, 0.12);
+  --err-border: rgba(239, 68, 68, 0.28);
+  --term-bg: #080a0e;
+  --term-text: #dce3ed;
+  --term-muted: #6c778b;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.num { font-variant-numeric: tabular-nums; }
+.hidden { display: none !important; }
+.muted { color: var(--text-muted); }
+.ico { width: 15px; height: 15px; stroke: currentColor; stroke-width: 1.75; fill: none; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+
+/* Login Gate */
+.auth-screen {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.auth-card {
+  width: 100%;
+  max-width: 410px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 28px;
+  box-shadow: var(--shadow);
+}
+.auth-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+.brand-mark { display: flex; align-items: center; gap: 10px; }
+.brand-box {
+  width: 30px; height: 30px;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--accent-ink);
+  display: grid; place-items: center;
+  font-weight: 700; font-size: 13px; letter-spacing: -0.02em;
+}
+.brand-name { font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
+.brand-sub { font-size: 12px; color: var(--text-muted); }
+
+/* App Shell */
+.app-shell { display: flex; min-height: 100vh; }
+.sidebar {
+  width: 232px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+.sidebar-brand {
+  padding: 16px 16px 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between;
+}
+.sidebar-nav { padding: 10px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.nav-section {
+  font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--text-muted); padding: 12px 10px 4px;
+}
+.nav-btn {
+  display: flex; align-items: center; gap: 9px;
+  width: 100%; text-align: left;
+  background: transparent; color: var(--text-2);
+  border: 1px solid transparent; border-radius: var(--radius-sm);
+  padding: 8px 10px; font-size: 13px; font-weight: 500;
+  cursor: pointer; transition: background 0.12s, color 0.12s;
+}
+.nav-btn:hover { background: var(--surface-hover); color: var(--text); }
+.nav-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.sidebar-foot {
+  padding: 12px 14px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+  display: flex; flex-direction: column; gap: 4px;
+}
+
+.main-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.topbar {
+  height: 54px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 0 20px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  position: sticky; top: 0; z-index: 20;
+}
+.topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.page-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+.topbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.content { padding: 20px; max-width: 1480px; width: 100%; margin: 0 auto; flex: 1; }
+
+/* Badges / Pills */
+.pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11.5px; font-weight: 600;
+  padding: 3px 8px; border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text-2);
+  white-space: nowrap;
+}
+.pill-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill.ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
+.pill.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
+.pill.err { background: var(--err-bg); color: var(--err); border-color: var(--err-border); }
+.pill.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+/* Buttons */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-sans); font-size: 12.5px; font-weight: 600;
+  padding: 7px 12px; cursor: pointer;
+  border: 1px solid var(--accent);
+  background: var(--accent); color: var(--accent-ink);
+  transition: background 0.12s, border-color 0.12s;
+  white-space: nowrap;
+}
+.btn:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn-secondary {
+  background: var(--surface-2); color: var(--text); border-color: var(--border-strong);
+}
+.btn-secondary:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+.btn-danger {
+  background: var(--err-bg); color: var(--err); border-color: var(--err-border);
+}
+.btn-danger:hover { background: var(--err); color: #fff; border-color: var(--err); }
+.btn-sm { padding: 4px 9px; font-size: 12px; }
+
+/* Theme segmented switch */
+.seg {
+  display: inline-flex;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+}
+.seg button {
+  background: transparent; color: var(--text-muted); border: none;
+  font-size: 11.5px; font-weight: 600; padding: 4px 8px; border-radius: 4px; cursor: pointer;
+}
+.seg button.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+
+/* Inputs */
+.field { display: flex; flex-direction: column; gap: 5px; }
+.field label { font-size: 12px; font-weight: 600; color: var(--text-2); }
+.input, select.input, textarea.input {
+  width: 100%;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+.input.mono { font-family: var(--font-mono); font-size: 12.5px; }
+.input:focus { outline: none; border-color: var(--accent); }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 12px; }
+
+/* Cards & Grids */
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(225px, 1fr)); gap: 14px; margin-bottom: 16px; }
+.split-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
+.split-grid > * { min-width: 0; }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  box-shadow: var(--shadow);
+  margin-bottom: 16px;
+}
+.kpi-card { margin-bottom: 0; }
+.card-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  margin-bottom: 12px;
+}
+.card-label { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+.card-title { font-size: 14px; font-weight: 600; }
+.card-desc { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; }
+.kpi-val { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; font-family: var(--font-mono); margin-top: 4px; }
+.kpi-sub { font-size: 12px; color: var(--text-muted); font-family: var(--font-mono); margin-top: 4px; }
+.meter-track { height: 6px; border-radius: 3px; background: var(--surface-2); border: 1px solid var(--border); overflow: hidden; margin-top: 10px; }
+.meter-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.25s ease; }
+
+/* Tables */
+.table-wrap { width: 100%; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th {
+  text-align: left; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--text-muted); background: var(--surface-2);
+  padding: 9px 12px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+td { padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: middle; }
+tr:last-child td { border-bottom: none; }
+tr:hover td { background: var(--surface-hover); }
+.row-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+
+/* Inspector & Logs & Terminal */
+.inspector-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.stat-cell { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; }
+.stat-cell .k { font-size: 11px; color: var(--text-muted); text-transform: uppercase; font-weight: 600; }
+.stat-cell .v { font-size: 14px; font-weight: 600; font-family: var(--font-mono); margin-top: 2px; }
+
+.terminal-box {
+  background: var(--term-bg);
+  color: var(--term-text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.log-row { display: flex; gap: 8px; margin-bottom: 2px; }
+.log-ts { color: var(--term-muted); flex-shrink: 0; }
+.log-src { color: #93c5fd; font-weight: 600; min-width: 84px; flex-shrink: 0; }
+.log-lvl-INFO { color: #60a5fa; font-weight: 600; }
+.log-lvl-WARN { color: #fbbf24; font-weight: 600; }
+.log-lvl-ERROR { color: #f87171; font-weight: 700; }
+.log-lvl-SECURITY { color: #f59e0b; font-weight: 700; }
+
+/* Alert banner & Modal */
+.toast {
+  padding: 10px 14px; border-radius: var(--radius-sm); border: 1px solid;
+  margin-bottom: 14px; font-size: 13px; display: none;
+  justify-content: space-between; align-items: center; gap: 12px;
+}
+.toast.ok { display: flex; background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
+.toast.err { display: flex; background: var(--err-bg); color: var(--err); border-color: var(--err-border); }
+#globalToast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 70;
+  max-width: 480px; margin: 0; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 50;
+  background: rgba(0, 0, 0, 0.55);
+  display: grid; place-items: center; padding: 16px;
+}
+.modal {
+  width: 100%; max-width: 560px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); padding: 20px; box-shadow: var(--shadow);
+  max-height: 90vh; overflow-y: auto;
+}
+.modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
+
+.mc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+.mc-motd { background: var(--term-bg); color: var(--term-text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; font-family: var(--font-mono); font-size: 12.5px; min-height: 46px; }
+.code-copy {
+  background: var(--term-bg); color: var(--term-text); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 10px 12px; font-family: var(--font-mono); font-size: 12px;
+  overflow-x: auto; white-space: pre;
+}
+
+.mobile-menu-btn { display: none; }
+@media (max-width: 1220px) {
+  .split-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 960px) {
+  .sidebar { position: fixed; left: -240px; z-index: 40; transition: left 0.2s; }
+  .sidebar.open { left: 0; }
+  .mobile-menu-btn { display: inline-flex; }
+}
+</style>
+</head>
+<body>
+
+<!-- AUTHENTICATION GATE -->
+<section id="authView" class="auth-screen">
+  <div class="auth-card">
+    <div class="auth-head">
+      <div class="brand-mark">
+        <div class="brand-box">WN</div>
+        <div>
+          <div class="brand-name">WireNet Control Plane</div>
+          <div class="brand-sub">Kernel Ingress &amp; Node Fleet Manager</div>
+        </div>
+      </div>
+      <div class="seg" id="authThemeSeg">
+        <button onclick="setTheme('light')" data-th="light">Light</button>
+        <button onclick="setTheme('dark')" data-th="dark">Dark</button>
+      </div>
+    </div>
+
+    <div id="authNotice" class="toast"></div>
+
+    <div class="seg hidden" style="width:100%; margin-bottom:14px" id="loginModeSeg">
+      <button class="active" style="flex:1" data-mode="token" onclick="setLoginMode('token')">Dashboard Token</button>
+      <button style="flex:1" data-mode="password" onclick="setLoginMode('password')">Operator Password</button>
+    </div>
+
+    <form id="loginForm" onsubmit="submitLogin(event)">
+      <div id="tokenLoginGroup" class="field" style="margin-bottom:14px">
+        <label for="loginToken">256-Bit Dashboard Token</label>
+        <input id="loginToken" class="input mono" type="password" autocomplete="current-password" placeholder="Paste token from /etc/wirenet/dashboard.token">
+        <div id="tokenOnlyHint" class="card-desc" style="margin-top:6px">
+          First sign-in uses the Dashboard Token. Operator ID &amp; password sign-in can be configured and toggled under Security &amp; Access.
+        </div>
+      </div>
+
+      <div id="passwordLoginGroup" class="hidden">
+        <div class="field" style="margin-bottom:10px">
+          <label for="loginUser">Operator Username</label>
+          <input id="loginUser" class="input" type="text" autocomplete="username" placeholder="admin">
+        </div>
+        <div class="field" style="margin-bottom:14px">
+          <label for="loginPass">Operator Password</label>
+          <input id="loginPass" class="input" type="password" autocomplete="current-password" placeholder="Enter password">
+        </div>
+      </div>
+
+      <button type="submit" id="loginSubmitBtn" class="btn" style="width:100%; padding:9px 14px">
+        Sign In to Control Plane
+      </button>
+    </form>
+
+    <div style="margin-top:16px; padding-top:12px; border-top:1px solid var(--border); font-size:11.5px; color:var(--text-muted)">
+      HttpOnly SameSite=Strict session cookie with CSRF protection and IP brute-force rate limiting.
+    </div>
+  </div>
+</section>
+
+<!-- MAIN WORKSPACE -->
+<div id="appShell" class="app-shell hidden">
+  <aside id="sidebar" class="sidebar">
+    <div class="sidebar-brand">
+      <div class="brand-mark">
+        <div class="brand-box">WN</div>
+        <div>
+          <div class="brand-name">WireNet</div>
+          <div class="brand-sub" id="sidebarOs">Linux Kernel</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="sidebar-nav" id="sidebarNav">
+      <div class="nav-section">Operations</div>
+      <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview')"><span data-ico="activity"></span> Overview</button>
+      <button class="nav-btn" data-tab="nodes" onclick="switchTab('nodes')"><span data-ico="server"></span> Connected Nodes</button>
+      <button class="nav-btn" data-tab="ingress" onclick="switchTab('ingress')"><span data-ico="shuffle"></span> Servers &amp; Mappings</button>
+      <button class="nav-btn" data-tab="minecraft" onclick="switchTab('minecraft')"><span data-ico="layers"></span> Minecraft &amp; RCON</button>
+
+      <div class="nav-section">Protection &amp; Tuning</div>
+      <button class="nav-btn" data-tab="firewall" onclick="switchTab('firewall')"><span data-ico="shield"></span> Shield &amp; Firewall</button>
+      <button class="nav-btn" data-tab="optimizer" onclick="switchTab('optimizer')"><span data-ico="sliders"></span> Kernel Optimizer</button>
+
+      <div class="nav-section">Observability</div>
+      <button class="nav-btn" data-tab="logs" onclick="switchTab('logs')"><span data-ico="filetext"></span> Logs &amp; Audit</button>
+      <button class="nav-btn" data-tab="console" onclick="switchTab('console')"><span data-ico="terminal"></span> Diagnostics &amp; CLI</button>
+      <button class="nav-btn" data-tab="access" onclick="switchTab('access')"><span data-ico="lock"></span> Security &amp; Access</button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div>Stream: <span id="streamStateLabel" class="mono">Connecting</span></div>
+      <div>Signed in: <span id="sessionUserLabel" class="mono">-</span></div>
+      <div>Gateway uptime: <span id="sidebarUptime" class="mono">00:00:00</span></div>
+    </div>
+  </aside>
+
+  <div class="main-col">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="btn btn-secondary btn-sm mobile-menu-btn" onclick="document.getElementById('sidebar').classList.toggle('open')">Menu</button>
+        <div class="page-title" id="pageTitle">Overview</div>
+        <span id="connPill" class="pill warn"><span class="pill-dot"></span> <span id="connText">Connecting</span></span>
+      </div>
+      <div class="topbar-right">
+        <div class="seg" id="themeSeg">
+          <button onclick="setTheme('light')" data-th="light">Light</button>
+          <button onclick="setTheme('dark')" data-th="dark">Dark</button>
+          <button onclick="setTheme('system')" data-th="system">Auto</button>
+        </div>
+        <button class="btn btn-secondary btn-sm" onclick="applyKernelState()"><span data-ico="refresh"></span> Apply Kernel</button>
+        <button class="btn btn-secondary btn-sm" onclick="logout()">Sign Out</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <div id="globalToast" class="toast"></div>
+
+      <!-- TAB: OVERVIEW -->
+      <section id="tab-overview">
+        <div class="kpi-grid">
+          <div class="card kpi-card">
+            <div class="card-head">
+              <div>
+                <div class="card-label">Gateway Tunnel</div>
+                <div id="ovIface" class="kpi-val">wg0</div>
+              </div>
+              <span id="ovStatusPill" class="pill ok"><span class="pill-dot"></span> ONLINE</span>
+            </div>
+            <div id="ovGatewayRes" class="kpi-sub">CPU: 0.0% | RAM: 0 / 0 MB</div>
+          </div>
+
+          <div class="card kpi-card">
+            <div class="card-head">
+              <div>
+                <div class="card-label">Packet Throughput</div>
+                <div id="ovPps" class="kpi-val">0 pkts/s</div>
+              </div>
+              <span class="pill accent mono" id="ovTotalPkts">0 pkts</span>
+            </div>
+            <div id="ovBytes" class="kpi-sub">RX: 0 B | TX: 0 B</div>
+            <div style="margin-top:8px; height:36px">
+              <svg width="100%" height="36" viewBox="0 0 300 36" preserveAspectRatio="none">
+                <polyline id="ovSpark" fill="none" stroke="var(--accent)" stroke-width="1.8" points="0,34 300,34"/>
+              </svg>
+            </div>
+          </div>
+
+          <div class="card kpi-card">
+            <div class="card-head">
+              <div>
+                <div class="card-label">Connected Fleet &amp; Flows</div>
+                <div id="ovPlayers" class="kpi-val">0 Players</div>
+              </div>
+              <span id="ovNodesBadge" class="pill mono">0 / 0 Nodes</span>
+            </div>
+            <div id="ovPeerSub" class="kpi-sub">Handshake: -</div>
+            <div class="meter-track"><div id="ovLoadBar" class="meter-fill"></div></div>
+          </div>
+
+          <div class="card kpi-card">
+            <div class="card-head">
+              <div>
+                <div class="card-label">Kernel Shield</div>
+                <div id="ovDrops" class="kpi-val">0 Drops</div>
+              </div>
+              <span id="ovShieldBadge" class="pill ok mono">STANDARD</span>
+            </div>
+            <div id="ovFwSub" class="kpi-sub">Accept: 0 | Rate: 0 | Inv: 0 | Ban: 0</div>
+          </div>
+        </div>
+
+        <div class="split-grid">
+          <div class="card" style="margin-bottom:0">
+            <div class="card-head" style="flex-wrap:wrap">
+              <div>
+                <div class="card-title">Live Connected Player Endpoints <span id="ovPlayersCountBadge" class="pill mono" style="margin-left:6px">0</span></div>
+                <div class="card-desc">Authentic source IPv4 sessions from kernel conntrack &amp; TCP state matched to Gateway servers</div>
+              </div>
+              <div class="row-actions">
+                <input id="ovPlayerSearch" class="input mono" style="width:165px;padding:4px 8px;font-size:12px" placeholder="Search IP / port / srv..." oninput="renderPlayersTable()">
+                <select id="ovPlayerProto" class="input" style="width:85px;padding:4px 8px;font-size:12px" onchange="renderPlayersTable()">
+                  <option value="ALL">Proto</option>
+                  <option value="TCP">TCP</option>
+                  <option value="UDP">UDP</option>
+                </select>
+                <select id="ovPlayerState" class="input" style="width:120px;padding:4px 8px;font-size:12px" onchange="renderPlayersTable()">
+                  <option value="ALL">All States</option>
+                  <option value="ESTABLISHED">ESTABLISHED</option>
+                  <option value="SYN_RECV">SYN_RECV</option>
+                  <option value="ACTIVE">ACTIVE</option>
+                  <option value="TIME_WAIT">TIME_WAIT</option>
+                </select>
+                <button class="btn btn-secondary btn-sm" onclick="refreshSnapshot()">Refresh</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Source IP</th><th>Src Port</th><th>Gateway Endpoint</th><th>Server / Node</th><th>Proto</th><th>State</th><th>Bytes</th><th>Actions</th></tr>
+                </thead>
+                <tbody id="ovPlayersBody">
+                  <tr><td colspan="8" class="muted">No active player sessions.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:0">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Connected Node Health</div>
+                <div class="card-desc">Live 5s metrics over WireGuard control plane</div>
+              </div>
+              <button class="btn btn-secondary btn-sm" onclick="switchTab('nodes')">Manage Fleet</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Node</th><th>State</th><th>CPU / RAM</th><th>Handshake</th></tr>
+                </thead>
+                <tbody id="ovFleetBody">
+                  <tr><td colspan="4" class="muted">No nodes enrolled.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="card-head">
+            <div>
+              <div class="card-title">Live Event Stream</div>
+              <div class="card-desc">Real-time connection arrivals, drops, and controller audit feed</div>
+            </div>
+            <div class="row-actions">
+              <button id="ovPauseBtn" class="btn btn-secondary btn-sm" onclick="toggleStreamPause()">Pause Auto-Scroll</button>
+              <button class="btn btn-secondary btn-sm" onclick="switchTab('logs')">Full Logs</button>
+            </div>
+          </div>
+          <div id="ovEventLog" class="terminal-box" style="height:190px"></div>
+        </div>
+      </section>
+
+      <!-- TAB: CONNECTED NODES -->
+      <section id="tab-nodes" class="hidden">
+        <div class="kpi-grid" id="fleetSummaryGrid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
+          <div class="card kpi-card"><div class="card-label">Fleet Health</div><div class="kpi-val" id="flOnlineCount">0 / 0</div><div class="kpi-sub" id="flServerCount">0 servers | 0 mappings</div></div>
+          <div class="card kpi-card"><div class="card-label">Fleet Compute Load</div><div class="kpi-val" id="flCpuAvg">-</div><div class="kpi-sub" id="flRamTotal">RAM: -</div></div>
+          <div class="card kpi-card"><div class="card-label">WireGuard Tunnel Traffic</div><div class="kpi-val" id="flWgTraffic">-</div><div class="kpi-sub" id="flDockerPorts">0 Docker ports scanned</div></div>
+          <div class="card kpi-card"><div class="card-label">Node Kernel Defense</div><div class="kpi-val" id="flNodeDnat">-</div><div class="kpi-sub" id="flNodeBypass">0 direct bypass blocked</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div>
+              <div class="card-title">Managed Node Fleet</div>
+              <div class="card-desc">Full host telemetry, WireGuard endpoints, attached Pterodactyl servers, kernel DNAT counters, and peer lifecycle</div>
+            </div>
+            <div class="row-actions">
+              <input id="fleetSearch" class="input mono" style="width:180px;padding:4px 8px;font-size:12px" placeholder="Filter node / IP / OS..." oninput="renderStateTables(latestSnap.state)">
+              <select id="fleetStatusFilter" class="input" style="width:115px;padding:4px 8px;font-size:12px" onchange="renderStateTables(latestSnap.state)">
+                <option value="ALL">All States</option>
+                <option value="ONLINE">ONLINE</option>
+                <option value="DRAINING">DRAINING</option>
+                <option value="STALE">STALE</option>
+                <option value="DISABLED">DISABLED</option>
+              </select>
+              <button class="btn btn-secondary btn-sm" onclick="reconcileAllNodes()">Reconcile Online Nodes</button>
+              <button class="btn btn-sm" onclick="openNodeModal()">Enroll Node</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Node &amp; OS</th><th>Status</th><th>Tunnel / Peer Endpoint</th><th>CPU / Load</th><th>Memory / Disk</th><th>WG RX / TX</th><th>Handshake</th><th>Servers / Ports</th><th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="nodesFleetBody">
+                <tr><td colspan="9" class="muted">No nodes enrolled.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="nodeInspectorCard" class="card hidden">
+          <div class="card-head">
+            <div>
+              <div class="card-title">Node Inspector: <span id="inspNodeTitle" class="mono">-</span></div>
+              <div class="card-desc" id="inspNodeSub">-</div>
+            </div>
+            <div class="row-actions">
+              <button class="btn btn-secondary btn-sm" onclick="runNodeCommand('reconcile')">Reconcile Rules</button>
+              <button class="btn btn-secondary btn-sm" onclick="runNodeCommand('self_check')">Node Diagnostics</button>
+              <button class="btn btn-secondary btn-sm" onclick="pushDesiredTuningToNode()">Sync Kernel Tuning</button>
+              <button class="btn btn-secondary btn-sm" onclick="openNodeModal(selectedNodeId)">Edit Peer</button>
+            </div>
+          </div>
+
+          <div class="inspector-grid" id="inspStatsGrid"></div>
+
+          <div class="split-grid" style="margin-bottom:14px">
+            <div style="border:1px solid var(--border); border-radius:var(--radius-md); padding:12px; background:var(--surface-2)">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px">
+                <div class="card-title" style="font-size:13px">Attached Servers &amp; Ingress Mappings</div>
+                <button class="btn btn-secondary btn-sm" onclick="switchTab('ingress')">Manage Mappings</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Server</th><th>UUID / Customer</th><th>Gateway Endpoints</th><th>State</th></tr></thead>
+                  <tbody id="inspServersBody"><tr><td colspan="4" class="muted">No servers assigned to this node.</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div style="border:1px solid var(--border); border-radius:var(--radius-md); padding:12px; background:var(--surface-2)">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px">
+                <div class="card-title" style="font-size:13px">Live Docker / Wings Container Ports</div>
+                <button class="btn btn-secondary btn-sm" onclick="syncDiscoveredPorts()">Sync Ports</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Container</th><th>Internal Socket</th><th>Host Port</th><th>Status</th></tr></thead>
+                  <tbody id="inspContainersBody"><tr><td colspan="4" class="muted">No active container ports scanned.</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="card-head" style="margin-top:8px">
+            <div>
+              <div class="card-title">Remote Node Telemetry &amp; Logs</div>
+              <div class="card-desc">Fetched live from the connected WireNet Node Agent over WireGuard</div>
+            </div>
+            <div class="row-actions">
+              <select id="inspLogSource" class="input" style="width:180px">
+                <option value="agent">wirenet-node Agent</option>
+                <option value="wings">Pterodactyl Wings</option>
+                <option value="firewall">wg0 + nftables</option>
+                <option value="containers">Docker Containers</option>
+              </select>
+              <button class="btn btn-sm" onclick="fetchInspNodeLogs()">Fetch Remote Data</button>
+            </div>
+          </div>
+          <div id="inspOutputBox" class="terminal-box" style="height:240px">Select a command or click Fetch Remote Data above.</div>
+
+          <div style="margin-top:14px">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px">
+              <div class="card-label">Onboarding / Re-Install Command</div>
+              <button class="btn btn-secondary btn-sm" onclick="copyText('inspOnboardCmd')">Copy Command</button>
+            </div>
+            <div class="code-copy" id="inspOnboardCmd">Loading onboarding command...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: SERVERS & MAPPINGS -->
+      <section id="tab-ingress" class="hidden">
+        <div class="card">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div>
+              <div class="card-title">Ingress Port Mappings</div>
+              <div class="card-desc">Public IP:Port to private WireGuard Node DNAT rules &mdash; supports Single-IP multi-port and Multi-IP same-port</div>
+            </div>
+            <div class="row-actions">
+              <input id="mapSearch" class="input mono" style="width:170px;padding:4px 8px;font-size:12px" placeholder="Search map / IP / port..." oninput="renderStateTables(latestSnap.state)">
+              <select id="mapProtoFilter" class="input" style="width:85px;padding:4px 8px;font-size:12px" onchange="renderStateTables(latestSnap.state)">
+                <option value="ALL">Proto</option>
+                <option value="tcp">TCP</option>
+                <option value="udp">UDP</option>
+              </select>
+              <select id="mapStateFilter" class="input" style="width:105px;padding:4px 8px;font-size:12px" onchange="renderStateTables(latestSnap.state)">
+                <option value="ALL">All States</option>
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="DISABLED">DISABLED</option>
+              </select>
+              <button class="btn btn-sm" onclick="openMappingModal()">New Mapping</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>ID</th><th>Server</th><th>Public Endpoint</th><th>Node Target</th><th>Protocol</th><th>State</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="mappingsBody">
+                <tr><td colspan="7" class="muted">No mappings configured.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div>
+              <div class="card-title">Discovered Docker &amp; Wings Ports</div>
+              <div class="card-desc">Live containers scanned by connected Node Agents &mdash; auto-calculate free Gateway ports, assign, toggle, or sync</div>
+            </div>
+            <div class="row-actions">
+              <input id="discSearch" class="input mono" style="width:170px;padding:4px 8px;font-size:12px" placeholder="Search node / UUID / port..." oninput="renderDiscoveredPorts()">
+              <select id="discStateFilter" class="input" style="width:115px;padding:4px 8px;font-size:12px" onchange="renderDiscoveredPorts()">
+                <option value="ALL">All Ports</option>
+                <option value="FORWARDED">Forwarded</option>
+                <option value="UNMAPPED">Unmapped</option>
+              </select>
+              <select id="discPublicIp" class="input mono" style="width:auto; min-width:140px; padding:4px 8px; font-size:12px" onchange="renderDiscoveredPorts()" title="Target Gateway Public IP for Auto-Forward"></select>
+              <button class="btn btn-secondary btn-sm" onclick="syncDiscoveredPorts()">Sync Nodes Now</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Node</th><th>Container / Wings Server</th><th>Docker Port &amp; Container IP</th><th>Assigned Gateway Endpoints</th><th>Next Free Port</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="discoveredPortsBody">
+                <tr><td colspan="6" class="muted">Waiting for node Docker/Wings scan telemetry...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div>
+              <div class="card-title">Registered Servers</div>
+              <div class="card-desc">Minecraft / Pterodactyl instances bound to enrolled nodes</div>
+            </div>
+            <div class="row-actions">
+              <input id="srvSearch" class="input mono" style="width:185px;padding:4px 8px;font-size:12px" placeholder="Search server / node / UUID..." oninput="renderStateTables(latestSnap.state)">
+              <button class="btn btn-sm" onclick="openServerModal()">Register Server</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Server ID</th><th>Node</th><th>Customer</th><th>Pterodactyl UUID</th><th>State</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="serversBody">
+                <tr><td colspan="6" class="muted">No servers registered.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: MINECRAFT & RCON -->
+      <section id="tab-minecraft" class="hidden">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">Live Minecraft Server Status (SLP / RakNet)</div>
+              <div class="card-desc">Direct probes across WireGuard node tunnel IPs plus isolated RCON execution</div>
+            </div>
+            <button class="btn btn-secondary btn-sm" onclick="refreshMinecraftCards()">Refresh Probes</button>
+          </div>
+          <div id="mcGrid" class="mc-grid">
+            <div class="muted">Click Refresh Probes or switch here to probe mapped servers.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">Manual Probe</div>
+              <div class="card-desc">Test any host IPv4 and game port from the Gateway host</div>
+            </div>
+          </div>
+          <div class="form-grid" style="align-items:end">
+            <div class="field"><label>Host / IP</label><input id="probeHost" class="input mono" value="127.0.0.1"></div>
+            <div class="field"><label>Port</label><input id="probePort" class="input mono" type="number" value="25565"></div>
+            <div><button class="btn" onclick="runManualProbe()">Send SLP / RakNet Ping</button></div>
+          </div>
+          <div id="probeOut" class="mc-motd hidden" style="margin-top:12px"></div>
+        </div>
+      </section>
+
+      <!-- TAB: SHIELD & FIREWALL -->
+      <section id="tab-firewall" class="hidden">
+        <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(175px,1fr))">
+          <div class="card kpi-card"><div class="card-label">Accepted Ingress</div><div class="kpi-val" id="fwAcceptVal">0</div><div class="kpi-sub" id="fwAcceptBytes">0 B</div></div>
+          <div class="card kpi-card"><div class="card-label">Rate-Limited</div><div class="kpi-val" id="fwRlDrops">0</div><div class="kpi-sub">SYN / Conn / UDP Flood</div></div>
+          <div class="card kpi-card"><div class="card-label">Malformed &amp; Frags</div><div class="kpi-val" id="fwInvDrops">0</div><div class="kpi-sub">XMAS / NULL / IP Frags</div></div>
+          <div class="card kpi-card"><div class="card-label">Custom Rule Drops</div><div class="kpi-val" id="fwCustDrops">0</div><div class="kpi-sub">CIDR &amp; Port Filters</div></div>
+          <div class="card kpi-card"><div class="card-label">Banned IP Drops</div><div class="kpi-val" id="fwBanDrops">0</div><div class="kpi-sub">Blocked Sources</div></div>
+          <div class="card kpi-card"><div class="card-label">Unmapped / Bypass</div><div class="kpi-val" id="fwUnmapDrops">0</div><div class="kpi-sub" id="fwNodeBypassSub">0 direct node drops</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">Anti-DDoS Shield, Protocol Hardening &amp; Auto-Mitigation</div>
+              <div class="card-desc">Kernel nftables pre-routing filters applied atomically before DNAT</div>
+            </div>
+            <span id="fwCountersBadge" class="pill mono">-</span>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label>Preset Profile</label>
+              <select id="fwProfile" class="input" onchange="applyShieldPresetDefaults()">
+                <option value="standard">Standard (15 SYN/s, 25 conns/IP, 150 UDP/s)</option>
+                <option value="strict">Strict (5 SYN/s, 10 conns/IP, 60 UDP/s + Auto-Ban)</option>
+                <option value="off">Off (Custom Rules &amp; IP Bans Only)</option>
+              </select>
+            </div>
+            <div class="field"><label>TCP SYN Rate / sec</label><input id="fwSynRate" class="input mono" type="number" min="0" max="10000"></div>
+            <div class="field"><label>TCP SYN Burst</label><input id="fwSynBurst" class="input mono" type="number" min="0" max="50000"></div>
+            <div class="field"><label>Max Conns / IP</label><input id="fwMaxConns" class="input mono" type="number" min="0" max="10000"></div>
+            <div class="field"><label>UDP Rate / sec</label><input id="fwUdpRate" class="input mono" type="number" min="0" max="100000"></div>
+            <div class="field"><label>UDP Burst</label><input id="fwUdpBurst" class="input mono" type="number" min="0" max="200000"></div>
+            <div class="field">
+              <label>Malformed TCP Scrub</label>
+              <select id="fwBlockInvalid" class="input">
+                <option value="true">Enabled (XMAS / NULL / SYN+FIN / SYN+RST)</option>
+                <option value="false">Disabled</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Drop IPv4 Fragments</label>
+              <select id="fwDropFrags" class="input">
+                <option value="true">Enabled (Block Frags)</option>
+                <option value="false">Disabled</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Block WAN ICMP Ping</label>
+              <select id="fwBlockIcmp" class="input">
+                <option value="false">Allow Ping (Rate-Limited if &gt; 0)</option>
+                <option value="true">Block All WAN ICMP Ping</option>
+              </select>
+            </div>
+            <div class="field"><label>ICMP Rate Limit / sec (0 = off)</label><input id="fwIcmpRate" class="input mono" type="number" min="0" max="10000"></div>
+            <div class="field">
+              <label>Auto-Ban Flooder</label>
+              <select id="fwAutoBan" class="input">
+                <option value="false">Disabled (Manual Bans Only)</option>
+                <option value="true">Enabled (Auto-Ban Above Threshold)</option>
+              </select>
+            </div>
+            <div class="field"><label>Auto-Ban Conn Threshold</label><input id="fwAutoBanThresh" class="input mono" type="number" min="0" max="10000"></div>
+            <div class="field"><label>Auto-Ban TTL (seconds)</label><input id="fwAutoBanTtl" class="input mono" type="number" min="60" max="2592000"></div>
+          </div>
+          <div style="margin-top:14px">
+            <button class="btn" onclick="saveShieldCustom()">Save &amp; Apply Shield Ruleset</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div>
+              <div class="card-title">Custom Ingress Firewall Rules (CIDR / Port / Action)</div>
+              <div class="card-desc">Fine-grained kernel rules evaluated in priority order after Whitelist &amp; Global Ban sets</div>
+            </div>
+            <div class="row-actions">
+              <input id="fwRuleSearch" class="input mono" style="width:160px;padding:4px 8px;font-size:12px" placeholder="Search CIDR / ID / port..." oninput="renderStateTables(latestSnap.state)">
+              <select id="fwRuleActionFilter" class="input" style="width:110px;padding:4px 8px;font-size:12px" onchange="renderStateTables(latestSnap.state)">
+                <option value="ALL">All Actions</option>
+                <option value="DROP">DROP</option>
+                <option value="RATELIMIT">RATELIMIT</option>
+                <option value="ACCEPT">ACCEPT</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid" style="margin-bottom:12px">
+            <div class="field"><label>Rule ID</label><input id="crId" class="input mono" placeholder="block-asn-flood"></div>
+            <div class="field"><label>Priority (lower first)</label><input id="crPrio" class="input mono" type="number" value="50"></div>
+            <div class="field">
+              <label>Action</label>
+              <select id="crAction" class="input" onchange="document.getElementById('crRateField').classList.toggle('hidden', this.value !== 'ratelimit')">
+                <option value="drop">DROP (Block Traffic)</option>
+                <option value="ratelimit">RATELIMIT (Cap Pkts/s)</option>
+                <option value="accept">ACCEPT (Trusted Allow)</option>
+              </select>
+            </div>
+            <div class="field"><label>Source IPv4 or CIDR</label><input id="crCidr" class="input mono" placeholder="203.0.113.0/24 or 0.0.0.0/0"></div>
+            <div class="field">
+              <label>Protocol</label>
+              <select id="crProto" class="input" onchange="document.getElementById('crPort').disabled = (this.value === 'icmp')">
+                <option value="any">ANY (TCP/UDP)</option>
+                <option value="tcp">TCP</option>
+                <option value="udp">UDP</option>
+                <option value="icmp">ICMP</option>
+              </select>
+            </div>
+            <div class="field"><label>Target Port (Optional)</label><input id="crPort" class="input mono" type="number" min="1" max="65535" placeholder="25565"></div>
+            <div class="field hidden" id="crRateField"><label>Rate Limit / sec</label><input id="crRate" class="input mono" type="number" min="1" max="100000" value="30"></div>
+            <div class="field"><label>Reason / Note</label><input id="crComment" class="input" placeholder="Mitigate botnet subnet"></div>
+          </div>
+          <div style="margin-bottom:14px">
+            <button class="btn" onclick="addFirewallRule()">Add &amp; Enforce Firewall Rule</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Prio</th><th>Rule ID</th><th>Action</th><th>Source CIDR</th><th>Proto / Port</th><th>Comment</th><th>State</th><th>Actions</th></tr></thead>
+              <tbody id="fwRulesBody"><tr><td colspan="8" class="muted">No custom firewall rules configured.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div>
+              <div class="card-title">Live Top Source IPs &amp; Flood Suspects</div>
+              <div class="card-desc">Aggregated from real-time kernel conntrack &amp; TCP sockets across mapped ports</div>
+            </div>
+            <div class="row-actions">
+              <input id="fwSrcSearch" class="input mono" style="width:160px;padding:4px 8px;font-size:12px" placeholder="Search source IP / port..." oninput="renderSourceStatsTable((latestSnap.telemetry&&latestSnap.telemetry.source_stats)||[],latestSnap.state)">
+              <select id="fwSrcFilter" class="input" style="width:120px;padding:4px 8px;font-size:12px" onchange="renderSourceStatsTable((latestSnap.telemetry&&latestSnap.telemetry.source_stats)||[],latestSnap.state)">
+                <option value="ALL">All Sources</option>
+                <option value="RISK">Flood Suspects</option>
+                <option value="BANNED">Banned Only</option>
+                <option value="WHITELIST">Whitelisted</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Source IP</th><th>Conns</th><th>ESTABLISHED</th><th>SYN_RECV</th><th>UDP Flows</th><th>Bytes</th><th>Target Ports</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody id="fwSourcesBody"><tr><td colspan="9" class="muted">No active source traffic on mapped ports.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="split-grid">
+          <div class="card" style="margin-bottom:0">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Trusted IPv4 Whitelist</div>
+                <div class="card-desc">Comma or newline-separated IPv4 addresses bypassing rate limits &amp; auto-ban</div>
+              </div>
+            </div>
+            <textarea id="whitelistText" class="input mono" rows="4" placeholder="198.51.100.10"></textarea>
+            <div style="margin-top:10px">
+              <button class="btn btn-secondary" onclick="saveWhitelist()">Update Kernel Whitelist</button>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:0">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Ban Source IPv4</div>
+                <div class="card-desc">Drops matching ingress traffic at kernel prerouting hook</div>
+              </div>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label>IPv4 Address</label><input id="banIp" class="input mono" placeholder="203.0.113.50"></div>
+              <div class="field"><label>Reason</label><input id="banReason" class="input" placeholder="Packet flood"></div>
+              <div class="field"><label>Scope Mapping</label><select id="banMapping" class="input mono"><option value="">All Mappings (Global Ban)</option></select></div>
+              <div class="field"><label>Expiry Seconds (Empty = Perm)</label><input id="banExp" class="input mono" type="number" min="1"></div>
+            </div>
+            <div style="margin-top:10px">
+              <button class="btn btn-danger" onclick="submitBan()">Apply IP Ban</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div class="card-title">Active Kernel IP Bans</div>
+            <input id="fwBanSearch" class="input mono" style="width:185px;padding:4px 8px;font-size:12px" placeholder="Filter banned IP / reason..." oninput="renderStateTables(latestSnap.state)">
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>Banned IP</th><th>Reason</th><th>Mapping Scope</th><th>Expires</th><th>Actions</th></tr></thead>
+              <tbody id="bansBody"><tr><td colspan="6" class="muted">No active bans.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="card-head">
+            <div>
+              <div class="card-title">Shield &amp; Firewall Live Security Log</div>
+              <div class="card-desc">Real-time kernel drop spikes, auto-ban mitigations, custom rules, whitelist updates, and session drops</div>
+            </div>
+            <div class="row-actions">
+              <select id="fwLogLevel" class="input" style="width:130px" onchange="renderFirewallLogs()">
+                <option value="ALL">All Events</option>
+                <option value="SECURITY">SECURITY</option>
+                <option value="WARN">WARN</option>
+                <option value="INFO">INFO</option>
+              </select>
+              <input id="fwLogSearch" class="input" style="width:170px" placeholder="Filter IP/rule..." oninput="renderFirewallLogs()">
+              <button class="btn btn-secondary btn-sm" onclick="refreshFirewallLogs()">Refresh</button>
+            </div>
+          </div>
+          <div id="fwEventLog" class="terminal-box" style="height:240px">Waiting for Shield &amp; Firewall telemetry...</div>
+        </div>
+      </section>
+
+      <!-- TAB: KERNEL OPTIMIZER -->
+      <section id="tab-optimizer" class="hidden">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">Kernel Network Stack &amp; WireGuard Optimizer</div>
+              <div class="card-desc">Tune TCP congestion control, socket buffers, conntrack sizing, and WireGuard MTU across Gateway and connected Nodes</div>
+            </div>
+            <div class="row-actions">
+              <button class="btn btn-secondary btn-sm" onclick="loadTuningPreset('balanced')">Preset: Balanced</button>
+              <button class="btn btn-secondary btn-sm" onclick="loadTuningPreset('low_latency')">Preset: Low-Latency Gaming</button>
+              <button class="btn btn-secondary btn-sm" onclick="loadTuningPreset('high_ddos')">Preset: High-Concurrency DDoS</button>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label>TCP Congestion Control</label>
+              <select id="optCc" class="input mono">
+                <option value="cubic">cubic (Standard Linux Default)</option>
+                <option value="bbr">bbr (Google BBR)</option>
+                <option value="reno">reno</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Default Packet Scheduler (qdisc)</label>
+              <select id="optQdisc" class="input mono">
+                <option value="fq_codel">fq_codel</option>
+                <option value="fq">fq (Recommended for BBR)</option>
+                <option value="pfifo_fast">pfifo_fast</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>SYN Cookies</label>
+              <select id="optSynCookies" class="input">
+                <option value="true">Enabled (1)</option>
+                <option value="false">Disabled (0)</option>
+              </select>
+            </div>
+            <div class="field"><label>TCP Max SYN Backlog</label><input id="optSynBacklog" class="input mono" type="number" min="512" max="262144"></div>
+            <div class="field"><label>Socket somaxconn</label><input id="optSomaxconn" class="input mono" type="number" min="128" max="65535"></div>
+            <div class="field"><label>Netfilter Conntrack Max</label><input id="optConntrack" class="input mono" type="number" min="16384" max="4194304"></div>
+            <div class="field"><label>Netdev Max Backlog</label><input id="optNetdevBacklog" class="input mono" type="number" min="1000" max="250000"></div>
+            <div class="field"><label>rmem_max (Bytes)</label><input id="optRmem" class="input mono" type="number" min="262144" max="67108864"></div>
+            <div class="field"><label>wmem_max (Bytes)</label><input id="optWmem" class="input mono" type="number" min="262144" max="67108864"></div>
+            <div class="field"><label>TCP FIN Timeout (sec)</label><input id="optFinTimeout" class="input mono" type="number" min="5" max="120"></div>
+            <div class="field">
+              <label>TCP TIME_WAIT Reuse</label>
+              <select id="optTwReuse" class="input">
+                <option value="1">1 (Loopback + Safe Clients)</option>
+                <option value="2">2 (Loopback Only)</option>
+                <option value="0">0 (Disabled)</option>
+              </select>
+            </div>
+            <div class="field"><label>WireGuard Interface MTU (1280..1500)</label><input id="optWgMtu" class="input mono" type="number" min="1280" max="1500" placeholder="1420"></div>
+          </div>
+
+          <div style="margin-top:16px; display:flex; align-items:center; gap:14px; flex-wrap:wrap">
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; cursor:pointer">
+              <input type="checkbox" id="optPushNodes" checked> Also push sysctl tuning to all online connected Nodes
+            </label>
+            <button class="btn" onclick="applyKernelOptimizations()">Save &amp; Apply Kernel Optimizations</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><div class="card-title">Live Kernel Apply Output</div></div>
+          <div id="optReportBox" class="terminal-box" style="height:210px">Current host sysctl parameters loaded from /proc/sys. Click Apply to persist and push changes.</div>
+        </div>
+      </section>
+
+      <!-- TAB: LOGS & AUDIT -->
+      <section id="tab-logs" class="hidden">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">Unified Logs &amp; Audit Explorer</div>
+              <div class="card-desc">Gateway daemon stream, log files, remote node logs, and SQLite audit events</div>
+            </div>
+            <div class="row-actions">
+              <select id="logSource" class="input" style="width:220px" onchange="loadLogsTab()">
+                <option value="events">Live Control Events</option>
+                <option value="gateway">Gateway Daemon Log</option>
+                <option value="dashboard">Dashboard Server Log</option>
+                <option value="audit">SQLite Audit Trail</option>
+                <optgroup id="logNodeGroup" label="Connected Nodes"></optgroup>
+              </select>
+              <select id="logLevel" class="input" style="width:120px" onchange="loadLogsTab()">
+                <option value="ALL">All Levels</option>
+                <option value="INFO">INFO</option>
+                <option value="WARN">WARN</option>
+                <option value="ERROR">ERROR</option>
+                <option value="SECURITY">SECURITY</option>
+              </select>
+              <input id="logSearch" class="input" style="width:180px" placeholder="Filter text..." oninput="renderLogsBuffer()">
+              <button class="btn btn-secondary btn-sm" onclick="loadLogsTab()">Refresh</button>
+              <button class="btn btn-secondary btn-sm" onclick="exportLogs()">Export .log</button>
+            </div>
+          </div>
+          <div id="logsTerminal" class="terminal-box" style="height:460px"></div>
+        </div>
+      </section>
+
+      <!-- TAB: DIAGNOSTICS & CLI -->
+      <section id="tab-console" class="hidden">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">7-Point Kernel Diagnostics</div>
+              <div class="card-desc" id="docSummary">Read-only verification of forwarding, nftables, WireGuard, and routing</div>
+            </div>
+            <button class="btn btn-sm" onclick="runDoctor()">Run Diagnostics</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead>
+              <tbody id="docBody"><tr><td colspan="3" class="muted">Click Run Diagnostics to inspect host kernel state.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">Allowlisted Operational &amp; RCON Console</div>
+              <div class="card-desc">Zero shell injection; runs strict WireNet CLI, WireGuard, nftables, conntrack, tcpdump, and mc: RCON commands</div>
+            </div>
+            <span id="cliTimer" class="mono muted">Ready</span>
+          </div>
+          <div class="row-actions" style="margin-bottom:10px">
+            <button class="btn btn-secondary btn-sm" onclick="runCli('help')">help</button>
+            <button class="btn btn-secondary btn-sm" onclick="runCli('wirenet status')">wirenet status</button>
+            <button class="btn btn-secondary btn-sm" onclick="runCli('wirenet doctor')">wirenet doctor</button>
+            <button class="btn btn-secondary btn-sm" onclick="runCli('wg show')">wg show</button>
+            <button class="btn btn-secondary btn-sm" onclick="runCli('nft list ruleset')">nft list ruleset</button>
+            <button class="btn btn-secondary btn-sm" onclick="runCli('conntrack -L')">conntrack -L</button>
+            <button class="btn btn-secondary btn-sm" onclick="runSniff()">sniff wg0</button>
+          </div>
+          <div id="cliOut" class="terminal-box" style="height:300px">wirenet@gateway:~$ Ready. Type 'help' for allowlisted commands.
+</div>
+          <div style="display:flex; gap:8px; margin-top:10px">
+            <input id="cliInput" class="input mono" placeholder="wirenet status | wg show | nft list ruleset | mc: list" onkeydown="if(event.key==='Enter')submitCli()">
+            <button class="btn" onclick="submitCli()">Execute</button>
+            <button class="btn btn-secondary" onclick="document.getElementById('cliOut').textContent=''">Clear</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: SECURITY & ACCESS -->
+      <section id="tab-access" class="hidden">
+        <div class="split-grid">
+          <div class="card" style="margin-bottom:0">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Operator Password &amp; Login Toggles</div>
+                <div class="card-desc">PBKDF2-SHA256 operator credentials &amp; web sign-in method policy</div>
+              </div>
+              <span id="pwdStatusPill" class="pill warn">Token Only</span>
+            </div>
+            <div class="form-grid" style="grid-template-columns:1fr">
+              <div class="field"><label>Username</label><input id="secUser" class="input" value="admin"></div>
+              <div class="field"><label>New Password (min 10 characters)</label><input id="secPass" class="input" type="password" placeholder="Strong operator password"></div>
+            </div>
+            <div style="margin-top:12px; padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2); display:grid; gap:8px">
+              <label style="display:flex; align-items:center; justify-content:space-between; gap:12px; cursor:pointer; font-size:12.5px">
+                <span><strong>Show &amp; Allow Operator Password Login</strong><br><span class="muted" style="font-weight:400; font-size:11.5px">Hides password option on login screen until credentials are saved &amp; enabled</span></span>
+                <input id="togPwdEnabled" type="checkbox" style="width:16px; height:16px" onchange="toggleAuthPolicy()">
+              </label>
+              <label style="display:flex; align-items:center; justify-content:space-between; gap:12px; cursor:pointer; font-size:12.5px">
+                <span><strong>Allow Dashboard Token Web Sign-In</strong><br><span class="muted" style="font-weight:400; font-size:11.5px">Turn OFF after setting a password to require username + password on web login (CLI Bearer stays active)</span></span>
+                <input id="togTokWebEnabled" type="checkbox" style="width:16px; height:16px" onchange="toggleAuthPolicy()" checked>
+              </label>
+            </div>
+            <div class="row-actions" style="margin-top:12px">
+              <button class="btn" onclick="saveOperatorPassword()">Save Credentials</button>
+              <button class="btn btn-danger btn-sm" onclick="clearOperatorPassword()">Remove Saved Password</button>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:0">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Master Bearer Token &amp; Session Control</div>
+                <div class="card-desc">Rotate 256-bit API/Dashboard token on disk &amp; invalidate existing browser sessions</div>
+              </div>
+            </div>
+            <div id="rotatedTokenBox" class="code-copy hidden" style="margin-bottom:12px"></div>
+            <div class="row-actions">
+              <button class="btn btn-danger" onclick="rotateMasterToken()">Rotate Master Token</button>
+              <button class="btn btn-secondary" onclick="revokeAllSessions()">Revoke All Sessions</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div>
+              <div class="card-title">Active Authenticated Browser Sessions</div>
+              <div class="card-desc">SHA-256 hashed server-side sessions bound to HttpOnly cookies</div>
+            </div>
+            <div class="row-actions">
+              <input id="sessSearch" class="input mono" style="width:170px;padding:4px 8px;font-size:12px" placeholder="Filter user / IP / agent..." oninput="renderSessionsTable()">
+              <button class="btn btn-secondary btn-sm" onclick="loadAccessSessions()">Refresh</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Session Hash</th><th>User</th><th>Client IP</th><th>User-Agent</th><th>Created</th><th>Expires</th></tr></thead>
+              <tbody id="sessionsBody"><tr><td colspan="6" class="muted">Loading sessions...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- MODAL DRAWER -->
+<div id="modalBackdrop" class="modal-backdrop hidden" onclick="if(event.target===this)closeModal()">
+  <div class="modal">
+    <div class="card-head">
+      <div class="card-title" id="modalTitle">Edit</div>
+      <button class="btn btn-secondary btn-sm" onclick="closeModal()">Close</button>
+    </div>
+    <div id="modalBody"></div>
+    <div class="modal-foot" id="modalFoot"></div>
+  </div>
+</div>
+
+<script>
+const ICONS = {
+  activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+  server: '<rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>',
+  shuffle: '<polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/>',
+  layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+  sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
+  filetext: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+  terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  refresh: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>'
+};
+
+document.querySelectorAll('[data-ico]').forEach(el => {
+  const path = ICONS[el.dataset.ico];
+  if (path) el.innerHTML = `<svg class="ico" viewBox="0 0 24 24">${path}</svg>`;
+});
+
+const TAB_TITLES = {
+  overview: 'Overview',
+  nodes: 'Connected Nodes',
+  ingress: 'Servers & Mappings',
+  minecraft: 'Minecraft & RCON',
+  firewall: 'Shield & Firewall',
+  optimizer: 'Kernel Optimizer',
+  logs: 'Logs & Audit',
+  console: 'Diagnostics & CLI',
+  access: 'Security & Access'
+};
+
+let csrfToken = '';
+let activeTab = 'overview';
+let sseSource = null;
+let pollTimer = null;
+let streamPaused = false;
+let selectedNodeId = null;
+let loginMode = 'token';
+let latestSnap = { telemetry: null, state: { nodes: [], node_heartbeats: [], servers: [], mappings: [], bans: [], shield_mode: 'standard' }, logs: [], gateway_host: null, optimizations: null };
+let logsBuffer = [];
+
+function esc(v) {
+  return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  const k = 1024, u = ['B','KB','MB','GB','TB'];
+  const i = Math.min(u.length - 1, Math.floor(Math.log(b) / Math.log(k)));
+  return (b / Math.pow(k, i)).toFixed(i === 0 ? 0 : 1) + ' ' + u[i];
+}
+
+function fmtTime(sec) {
+  sec = Math.max(0, Number(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
+  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+}
+
+/* Theme Management (Light / Dark / System) */
+function applyThemePref(pref) {
+  let effective = pref;
+  if (pref === 'system') {
+    effective = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+  document.documentElement.setAttribute('data-theme', effective);
+  document.querySelectorAll('[data-th]').forEach(b => b.classList.toggle('active', b.dataset.th === pref));
+}
+function setTheme(pref) {
+  localStorage.setItem('wirenet_theme', pref);
+  applyThemePref(pref);
+}
+setTheme(localStorage.getItem('wirenet_theme') || 'system');
+if (window.matchMedia) {
+  window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+    if ((localStorage.getItem('wirenet_theme') || 'system') === 'system') applyThemePref('system');
+  });
+}
+
+function showToast(msg, ok = true) {
+  const el = document.getElementById('globalToast');
+  el.className = 'toast ' + (ok ? 'ok' : 'err');
+  el.innerHTML = `<span>${esc(msg)}</span><button class="btn btn-secondary btn-sm" onclick="this.parentElement.className='toast'">Dismiss</button>`;
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => { el.className = 'toast'; }, 5000);
+}
+
+async function apiFetch(url, opts = {}) {
+  const method = (opts.method || 'GET').toUpperCase();
+  const headers = Object.assign({}, opts.headers || {});
+  if (method !== 'GET' && method !== 'HEAD') {
+    if (!headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    if (csrfToken) headers['X-WireNet-CSRF'] = csrfToken;
+  }
+  const res = await fetch(url, Object.assign({ credentials: 'same-origin', headers }, opts));
+  if (res.status === 401 && url !== '/api/auth/login') {
+    showLoginGate('Session expired or invalidated. Please sign in again.');
+  }
+  return res;
+}
+
+/* Authentication */
+let authPolicyState = {
+  has_password: false,
+  password_login_enabled: false,
+  allow_token_web_login: true,
+  configured_username: 'admin'
+};
+
+async function errMsg(res) {
+  const txt = await res.text();
+  try {
+    const j = JSON.parse(txt);
+    if (j && j.error) return j.error;
+  } catch (_) {}
+  return txt || `HTTP ${res.status}`;
+}
+
+function setLoginMode(mode) {
+  if (mode === 'password' && !authPolicyState.password_login_enabled) mode = 'token';
+  if (mode === 'token' && !authPolicyState.allow_token_web_login && authPolicyState.password_login_enabled) mode = 'password';
+  loginMode = mode;
+  document.querySelectorAll('#loginModeSeg button').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  document.getElementById('tokenLoginGroup').classList.toggle('hidden', mode !== 'token');
+  document.getElementById('passwordLoginGroup').classList.toggle('hidden', mode !== 'password');
+}
+
+function applyAuthGateUi(data) {
+  authPolicyState = {
+    has_password: !!data.has_password,
+    password_login_enabled: !!data.password_login_enabled,
+    allow_token_web_login: data.allow_token_web_login !== false,
+    configured_username: data.configured_username || authPolicyState.configured_username || 'admin'
+  };
+
+  const canPwd = authPolicyState.password_login_enabled;
+  const canTok = authPolicyState.allow_token_web_login || !canPwd;
+  const showSeg = canPwd && canTok;
+
+  document.getElementById('loginModeSeg').classList.toggle('hidden', !showSeg);
+  document.getElementById('tokenOnlyHint').classList.toggle('hidden', canPwd);
+
+  if (!canPwd) {
+    setLoginMode('token');
+  } else if (!canTok) {
+    setLoginMode('password');
+  } else {
+    setLoginMode(loginMode === 'token' ? 'token' : 'password');
+  }
+
+  const pill = document.getElementById('pwdStatusPill');
+  const togPwd = document.getElementById('togPwdEnabled');
+  const togTok = document.getElementById('togTokWebEnabled');
+  if (pill) {
+    if (!authPolicyState.has_password) {
+      pill.textContent = 'Token Only';
+      pill.className = 'pill warn';
+    } else if (authPolicyState.password_login_enabled) {
+      pill.textContent = authPolicyState.allow_token_web_login ? 'Password + Token' : 'Password Only';
+      pill.className = 'pill ok';
+    } else {
+      pill.textContent = 'Password Disabled';
+      pill.className = 'pill warn';
+    }
+  }
+  if (togPwd) {
+    togPwd.checked = authPolicyState.password_login_enabled;
+    togPwd.disabled = !authPolicyState.has_password;
+  }
+  if (togTok) {
+    togTok.checked = authPolicyState.allow_token_web_login;
+    togTok.disabled = !authPolicyState.password_login_enabled;
+  }
+  if (data.configured_username) {
+    document.getElementById('secUser').value = data.configured_username;
+  }
+}
+
+function showLoginGate(notice = '') {
+  stopRealtime();
+  document.getElementById('appShell').classList.add('hidden');
+  document.getElementById('authView').classList.remove('hidden');
+  const box = document.getElementById('authNotice');
+  if (notice) {
+    box.className = 'toast err';
+    box.textContent = notice;
+  } else {
+    box.className = 'toast';
+  }
+}
+
+async function checkSession() {
+  try {
+    const res = await fetch('/api/auth/session', { credentials: 'same-origin' });
+    const data = await res.json();
+    if (!data.authenticated) {
+      loginMode = data.password_login_enabled ? 'password' : 'token';
+    }
+    applyAuthGateUi(data);
+    if (data.authenticated) {
+      csrfToken = data.csrf_token || '';
+      document.getElementById('sessionUserLabel').textContent = data.username || 'admin';
+      enterWorkspace();
+    } else {
+      showLoginGate('');
+    }
+  } catch (e) {
+    showLoginGate('Unable to reach WireNet daemon.');
+  }
+}
+
+async function submitLogin(e) {
+  e.preventDefault();
+  const btn = document.getElementById('loginSubmitBtn');
+  const box = document.getElementById('authNotice');
+  box.className = 'toast';
+  btn.disabled = true;
+  try {
+    const payload = loginMode === 'token'
+      ? { token: document.getElementById('loginToken').value.trim() }
+      : { username: document.getElementById('loginUser').value.trim(), password: document.getElementById('loginPass').value };
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      box.className = 'toast err';
+      box.textContent = data.error || `Sign in failed (${res.status})`;
+      return;
+    }
+    csrfToken = data.csrf_token || '';
+    document.getElementById('loginToken').value = '';
+    document.getElementById('loginPass').value = '';
+    document.getElementById('sessionUserLabel').textContent = data.username || 'admin';
+    enterWorkspace();
+    fetch('/api/auth/session', { credentials: 'same-origin' }).then(r => r.json()).then(applyAuthGateUi).catch(() => {});
+  } catch (err) {
+    box.className = 'toast err';
+    box.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function logout() {
+  await apiFetch('/api/auth/logout', { method: 'POST', body: '{}' }).catch(() => {});
+  csrfToken = '';
+  await checkSession();
+}
+
+function enterWorkspace() {
+  document.getElementById('authView').classList.add('hidden');
+  document.getElementById('appShell').classList.remove('hidden');
+  refreshSnapshot();
+  startRealtime();
+}
+
+/* Real-time SSE + Snapshot */
+function startRealtime() {
+  stopRealtime();
+  if (typeof EventSource !== 'undefined') {
+    sseSource = new EventSource('/api/stream');
+    sseSource.addEventListener('open', () => {
+      document.getElementById('streamStateLabel').textContent = 'SSE Live (1s)';
+      document.getElementById('connPill').className = 'pill ok';
+      document.getElementById('connText').textContent = 'Connected (Live)';
+    });
+    sseSource.addEventListener('snapshot', (ev) => {
+      try {
+        const snap = JSON.parse(ev.data);
+        applySnapshot(snap);
+      } catch (_) {}
+    });
+    sseSource.onerror = () => {
+      document.getElementById('streamStateLabel').textContent = 'Reconnecting';
+      document.getElementById('connPill').className = 'pill warn';
+      document.getElementById('connText').textContent = 'Reconnecting';
+    };
+  } else {
+    pollTimer = setInterval(refreshSnapshot, 1500);
+  }
+}
+
+function stopRealtime() {
+  if (sseSource) { sseSource.close(); sseSource = null; }
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+async function refreshSnapshot() {
+  const res = await apiFetch('/api/snapshot');
+  if (!res.ok) return;
+  applySnapshot(await res.json());
+}
+
+let latestShieldLogs = [];
+
+function applySnapshot(snap) {
+  latestSnap = snap;
+  if (snap.telemetry) renderTelemetry(snap.telemetry, snap.gateway_host, snap.state);
+  if (snap.state) renderStateTables(snap.state);
+  if (snap.optimizations && activeTab !== 'firewall' && activeTab !== 'optimizer') {
+    syncOptimizationForms(snap.optimizations, false);
+  }
+  if (Array.isArray(snap.shield_logs)) {
+    latestShieldLogs = snap.shield_logs;
+    renderFirewallLogs();
+  }
+  if (Array.isArray(snap.logs)) {
+    renderLiveEventsBox(snap.logs);
+    if (activeTab === 'logs' && document.getElementById('logSource').value === 'events') {
+      logsBuffer = snap.logs.map(l => `[${l.timestamp}] [${l.source}] [${l.level}] ${l.message}`);
+      renderLogsBuffer();
+    }
+  }
+}
+
+function switchTab(tab) {
+  activeTab = tab;
+  document.getElementById('pageTitle').textContent = TAB_TITLES[tab] || 'Control Plane';
+  document.getElementById('sidebar').classList.remove('open');
+  Object.keys(TAB_TITLES).forEach(k => {
+    const sec = document.getElementById('tab-' + k);
+    if (sec) sec.classList.toggle('hidden', k !== tab);
+  });
+  document.querySelectorAll('#sidebarNav .nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+
+  if (tab === 'minecraft') refreshMinecraftCards();
+  if (tab === 'firewall' || tab === 'optimizer') {
+    loadOptimizations(true);
+    if (tab === 'firewall') renderFirewallLogs();
+  }
+  if (tab === 'logs') loadLogsTab();
+  if (tab === 'console') runDoctor();
+  if (tab === 'access') loadAccessSessions();
+  if (tab === 'nodes') {
+    const nodes = (latestSnap.state && latestSnap.state.nodes) || [];
+    if (!selectedNodeId && nodes.length > 0) inspectNode(nodes[0].id);
+    else if (selectedNodeId) renderNodeInspector(selectedNodeId);
+  }
+}
+
+function renderTelemetry(t, gwHost, state) {
+  document.getElementById('sidebarOs').textContent = t.os_name || 'Linux Kernel';
+  document.getElementById('sidebarUptime').textContent = fmtTime(t.uptime_seconds);
+  document.getElementById('ovIface').textContent = t.interface.name + (t.interface.exists ? '' : ' (DOWN)');
+
+  const cls = t.status === 'ONLINE' ? 'ok' : (t.status === 'DEGRADED' ? 'warn' : 'err');
+  const pill = document.getElementById('ovStatusPill');
+  pill.className = 'pill ' + cls;
+  pill.innerHTML = `<span class="pill-dot"></span> ${esc(t.status)}`;
+
+  if (gwHost) {
+    document.getElementById('ovGatewayRes').textContent =
+      `CPU: ${Number(gwHost.cpu_percent || 0).toFixed(1)}% | RAM: ${gwHost.mem_used_mb} / ${gwHost.mem_total_mb} MB | Load: ${gwHost.load_avg}`;
+  }
+  document.getElementById('ovPps').textContent = `${t.interface.current_pps} pkts/s`;
+  document.getElementById('ovTotalPkts').textContent = `${Number(t.interface.total_packets || 0).toLocaleString()} pkts`;
+  document.getElementById('ovBytes').textContent = `RX: ${fmtBytes(t.interface.rx_bytes)} | TX: ${fmtBytes(t.interface.tx_bytes)}`;
+
+  if (t.traffic_history && t.traffic_history.length > 1) {
+    const maxV = Math.max(...t.traffic_history, 10);
+    const pts = t.traffic_history.map((v, i) => {
+      const x = (i / (t.traffic_history.length - 1)) * 300;
+      const y = 34 - ((v / maxV) * 30);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
+    document.getElementById('ovSpark').setAttribute('points', pts);
+  }
+
+  document.getElementById('ovPlayers').textContent = `${(t.active_players || []).length} Flows`;
+  document.getElementById('ovLoadBar').style.width = `${Math.min(100, t.interface.load_percentage || 0)}%`;
+  const nodes = (state && state.nodes) || [];
+  const hbs = (state && state.node_heartbeats) || [];
+  const onlineN = nodes.filter(n => hbs.some(h => h.node_id === n.id && h.online)).length;
+  document.getElementById('ovNodesBadge').textContent = `${onlineN} / ${nodes.length} Online`;
+  document.getElementById('ovPeerSub').textContent = (t.peers && t.peers.length > 0)
+    ? `${t.peers.filter(p => p.is_online).length}/${t.peers.length} WG peer(s) | last: ${t.peers[0].latest_handshake_ago}`
+    : 'No active WireGuard handshakes';
+
+  const fw = t.firewall || {};
+  const totalDrops = (fw.dropped_banned_packets || 0) + (fw.dropped_invalid_packets || 0) + (fw.dropped_ratelimit_packets || 0) + (fw.dropped_custom_rule_packets || 0) + (fw.dropped_unmapped_packets || 0) + (fw.dropped_direct_node_packets || 0);
+  document.getElementById('ovDrops').textContent = `${totalDrops.toLocaleString()} Drops`;
+  const modeStr = (state && state.shield_mode ? state.shield_mode : 'standard').toUpperCase();
+  const sb = document.getElementById('ovShieldBadge');
+  sb.textContent = modeStr;
+  sb.className = 'pill mono ' + (modeStr === 'OFF' ? 'warn' : 'ok');
+  document.getElementById('ovFwSub').textContent = `Accept: ${fw.accepted_packets || 0} | Rate: ${fw.dropped_ratelimit_packets || 0} | Custom: ${fw.dropped_custom_rule_packets || 0} | Inv: ${fw.dropped_invalid_packets || 0} | Ban: ${fw.dropped_banned_packets || 0}`;
+  document.getElementById('fwCountersBadge').textContent = `Accept: ${fw.accepted_packets || 0} (${fmtBytes(fw.accepted_bytes || 0)}) | Drops: ${totalDrops}`;
+
+  if (document.getElementById('fwAcceptVal')) {
+    document.getElementById('fwAcceptVal').textContent = Number(fw.accepted_packets || 0).toLocaleString();
+    document.getElementById('fwAcceptBytes').textContent = fmtBytes(fw.accepted_bytes || 0);
+    document.getElementById('fwRlDrops').textContent = Number(fw.dropped_ratelimit_packets || 0).toLocaleString();
+    document.getElementById('fwInvDrops').textContent = Number(fw.dropped_invalid_packets || 0).toLocaleString();
+    document.getElementById('fwCustDrops').textContent = Number(fw.dropped_custom_rule_packets || 0).toLocaleString();
+    document.getElementById('fwBanDrops').textContent = Number(fw.dropped_banned_packets || 0).toLocaleString();
+    document.getElementById('fwUnmapDrops').textContent = Number(fw.dropped_unmapped_packets || 0).toLocaleString();
+    document.getElementById('fwNodeBypassSub').textContent = `${Number(fw.dropped_direct_node_packets || 0).toLocaleString()} direct node drops`;
+  }
+
+  renderSourceStatsTable(t.source_stats || [], state);
+  renderPlayersTable();
+}
+
+function renderPlayersTable() {
+  const pb = document.getElementById('ovPlayersBody');
+  const badge = document.getElementById('ovPlayersCountBadge');
+  if (!pb) return;
+  const players = (latestSnap.telemetry && latestSnap.telemetry.active_players) || [];
+  const maps = (latestSnap.state && latestSnap.state.mappings) || [];
+  const q = (document.getElementById('ovPlayerSearch')?.value || '').trim().toLowerCase();
+  const pf = (document.getElementById('ovPlayerProto')?.value || 'ALL').toUpperCase();
+  const sf = (document.getElementById('ovPlayerState')?.value || 'ALL').toUpperCase();
+
+  const rows = players.map(p => {
+    const ep = p.public_ip ? `${p.public_ip}:${Number(p.game_port)}` : `:${Number(p.game_port)}`;
+    const matched = maps.find(m =>
+      Number(m.public_port) === Number(p.game_port) &&
+      (m.protocol || '').toLowerCase() === (p.protocol || '').toLowerCase() &&
+      (!p.public_ip || m.public_ip === p.public_ip)
+    );
+    const targetText = matched ? `${matched.server_id} (${matched.node_id})` : 'Gateway Direct';
+    const mapText = matched ? matched.id : '-';
+    return { p, ep, targetText, mapText };
+  }).filter(({ p, ep, targetText, mapText }) => {
+    if (pf !== 'ALL' && (p.protocol || '').toUpperCase() !== pf) return false;
+    if (sf !== 'ALL' && (p.state || '').toUpperCase() !== sf) return false;
+    if (q) {
+      const hay = `${p.client_ip}:${p.client_port} ${ep} ${targetText} ${mapText} ${p.protocol} ${p.state}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (badge) {
+    badge.textContent = (rows.length === players.length) ? `${players.length}` : `${rows.length} / ${players.length}`;
+  }
+
+  if (rows.length === 0) {
+    pb.innerHTML = players.length === 0
+      ? '<tr><td colspan="8" class="muted">No active player sessions on gateway.</td></tr>'
+      : '<tr><td colspan="8" class="muted">No sessions match current search/filter.</td></tr>';
+  } else {
+    pb.innerHTML = rows.map(({ p, ep, targetText, mapText }) => `
+      <tr>
+        <td class="mono">${esc(p.client_ip)}</td>
+        <td class="mono">${Number(p.client_port)}</td>
+        <td class="mono">${esc(ep)}</td>
+        <td style="font-size:12px"><div class="mono">${esc(targetText)}</div><div class="muted mono" style="font-size:11px">${esc(mapText)}</div></td>
+        <td><span class="pill accent mono">${esc(p.protocol)}</span></td>
+        <td><span class="pill ok mono">${esc(p.state)}</span></td>
+        <td class="mono">${fmtBytes(p.bytes)}</td>
+        <td class="row-actions">
+          <button class="btn btn-danger btn-sm" onclick="dropFlow('${esc(p.client_ip)}',${Number(p.client_port)},'${esc(p.protocol)}','${esc(ep)}')">Drop</button>
+          <button class="btn btn-secondary btn-sm" onclick="quickBan('${esc(p.client_ip)}')">Ban IP</button>
+        </td>
+      </tr>`).join('');
+  }
+}
+
+function renderSourceStatsTable(sources, state) {
+  const tb = document.getElementById('fwSourcesBody');
+  if (!tb) return;
+  const q = (document.getElementById('fwSrcSearch')?.value || '').trim().toLowerCase();
+  const flt = (document.getElementById('fwSrcFilter')?.value || 'ALL').toUpperCase();
+  const bans = new Set(((state && state.bans) || []).map(b => b.ip));
+  const wl = new Set((latestSnap.optimizations && latestSnap.optimizations.whitelist_ips) || []);
+
+  const filtered = (sources || []).filter(s => {
+    const isBan = bans.has(s.ip);
+    const isWl = wl.has(s.ip);
+    const isRisk = s.syn_recv_conns >= 3 || s.total_conns >= 15;
+    if (flt === 'RISK' && !isRisk) return false;
+    if (flt === 'BANNED' && !isBan) return false;
+    if (flt === 'WHITELIST' && !isWl) return false;
+    if (q && !`${s.ip} ${(s.ports || []).join(',')}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    tb.innerHTML = '<tr><td colspan="9" class="muted">No source IPs match filter on mapped ports.</td></tr>';
+    return;
+  }
+  tb.innerHTML = filtered.map(s => {
+    const badge = bans.has(s.ip)
+      ? '<span class="pill err">BANNED</span>'
+      : (wl.has(s.ip)
+        ? '<span class="pill ok">WHITELISTED</span>'
+        : (s.syn_recv_conns >= 3 ? '<span class="pill warn">FLOOD RISK</span>' : '<span class="pill accent">ACTIVE</span>'));
+    return `<tr>
+      <td class="mono">${esc(s.ip)}</td>
+      <td class="mono">${Number(s.total_conns)}</td>
+      <td class="mono">${Number(s.established_conns)}</td>
+      <td class="mono" style="${s.syn_recv_conns > 0 ? 'color:var(--warn);font-weight:600' : ''}">${Number(s.syn_recv_conns)}</td>
+      <td class="mono">${Number(s.udp_flows)}</td>
+      <td class="mono">${fmtBytes(s.total_bytes)}</td>
+      <td class="mono" style="font-size:12px">${esc((s.ports || []).join(', '))}</td>
+      <td>${badge}</td>
+      <td class="row-actions">
+        <button class="btn btn-danger btn-sm" onclick="dropIpFlows('${esc(s.ip)}',${Number(s.total_conns)})">Drop All</button>
+        <button class="btn btn-secondary btn-sm" onclick="quickBan('${esc(s.ip)}')">Ban</button>
+        <button class="btn btn-secondary btn-sm" onclick="whitelistAddIp('${esc(s.ip)}')">Allow</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function renderLiveEventsBox(logs) {
+  if (streamPaused) return;
+  const box = document.getElementById('ovEventLog');
+  box.innerHTML = logs.slice(-60).map(l => `
+    <div class="log-row">
+      <span class="log-ts">[${esc(l.timestamp)}]</span>
+      <span class="log-src">[${esc(l.source)}]</span>
+      <span class="log-lvl-${esc(l.level)}">[${esc(l.level)}]</span>
+      <span>${esc(l.message)}</span>
+    </div>
+  `).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+function toggleStreamPause() {
+  streamPaused = !streamPaused;
+  document.getElementById('ovPauseBtn').textContent = streamPaused ? 'Resume Auto-Scroll' : 'Pause Auto-Scroll';
+}
+
+function renderStateTables(state) {
+  const nodes = state.nodes || [];
+  const hbs = Object.fromEntries((state.node_heartbeats || []).map(h => [h.node_id, h]));
+  const wgPeers = (latestSnap.telemetry && latestSnap.telemetry.peers) || [];
+  const peerByKey = Object.fromEntries(wgPeers.map(p => [p.public_key, p]));
+
+  const ovFleet = document.getElementById('ovFleetBody');
+  if (nodes.length === 0) {
+    ovFleet.innerHTML = '<tr><td colspan="4" class="muted">No nodes enrolled.</td></tr>';
+  } else {
+    ovFleet.innerHTML = nodes.map(n => {
+      const hb = hbs[n.id];
+      const m = hb && hb.metrics;
+      const online = hb && hb.online && n.status !== 'disabled';
+      const stCls = n.status === 'disabled' ? 'err' : (online ? 'ok' : 'warn');
+      const stLabel = n.status === 'disabled' ? 'DISABLED' : (online ? 'ONLINE' : 'OFFLINE');
+      const peer = peerByKey[n.public_key];
+      const hs = (m && m.wg_handshake_ago) || (peer && peer.latest_handshake_ago) || '-';
+      return `<tr>
+        <td><a href="#" style="color:var(--text);font-weight:600;text-decoration:none" onclick="event.preventDefault();switchTab('nodes');inspectNode('${esc(n.id)}')">${esc(n.name)}</a><div class="muted mono" style="font-size:11px">${esc(n.id)} (${esc(n.tunnel_ip)})</div></td>
+        <td><span class="pill ${stCls}"><span class="pill-dot"></span>${stLabel}</span></td>
+        <td class="mono" style="font-size:12px;line-height:1.35">${m ? `<div>${Number(m.cpu_percent || 0).toFixed(1)}% CPU</div><div class="muted" style="font-size:11px">${m.mem_used_mb}/${m.mem_total_mb}M</div>` : '<span class="muted">No telemetry</span>'}</td>
+        <td class="mono" style="font-size:12px;white-space:nowrap">${esc(hs)}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  const nf = document.getElementById('nodesFleetBody');
+  const logGrp = document.getElementById('logNodeGroup');
+  if (logGrp) {
+    const prev = document.getElementById('logSource').value;
+    logGrp.innerHTML = nodes.map(n =>
+      `<option value="node:${esc(n.id)}:agent">${esc(n.id)}: Node Agent</option>` +
+      `<option value="node:${esc(n.id)}:wings">${esc(n.id)}: Wings Log</option>` +
+      `<option value="node:${esc(n.id)}:firewall">${esc(n.id)}: Firewall + wg0</option>`
+    ).join('');
+    if (prev && [...document.getElementById('logSource').options].some(o => o.value === prev)) {
+      document.getElementById('logSource').value = prev;
+    }
+  }
+  // Fleet KPI Summary Strip
+  const allSrvs = state.servers || [];
+  const allMaps = state.mappings || [];
+  let onN = 0, cpuSum = 0, cpuCount = 0, memUsed = 0, memTot = 0, wgRx = 0, wgTx = 0, portTot = 0, nAcc = 0, nDrop = 0;
+  for (const n of nodes) {
+    const hb = hbs[n.id];
+    const m = hb && hb.metrics;
+    const peer = peerByKey[n.public_key];
+    if (hb && hb.online && n.status !== 'disabled') onN++;
+    if (m) {
+      cpuSum += Number(m.cpu_percent || 0); cpuCount++;
+      memUsed += Number(m.mem_used_mb || 0); memTot += Number(m.mem_total_mb || 0);
+      nAcc += Number(m.nft_accept_pkts || 0); nDrop += Number(m.nft_drop_direct_pkts || 0);
+    }
+    wgRx += Number((peer ? peer.rx_bytes : (m ? m.wg_rx_bytes : 0)) || 0);
+    wgTx += Number((peer ? peer.tx_bytes : (m ? m.wg_tx_bytes : 0)) || 0);
+    portTot += (hb && hb.reported_ports ? hb.reported_ports.length : 0);
+  }
+  if (document.getElementById('flOnlineCount')) {
+    document.getElementById('flOnlineCount').textContent = `${onN} / ${nodes.length} Online`;
+    document.getElementById('flServerCount').textContent = `${allSrvs.length} servers | ${allMaps.filter(m => m.enabled).length}/${allMaps.length} mappings active`;
+    document.getElementById('flCpuAvg').textContent = cpuCount ? `${(cpuSum / cpuCount).toFixed(1)}% Avg` : '-';
+    document.getElementById('flRamTotal').textContent = memTot ? `RAM: ${memUsed} / ${memTot} MB` : 'RAM: -';
+    document.getElementById('flWgTraffic').textContent = `${fmtBytes(wgRx + wgTx)}`;
+    document.getElementById('flDockerPorts').textContent = `${portTot} Docker sockets discovered`;
+    document.getElementById('flNodeDnat').textContent = `${nAcc.toLocaleString()} DNAT`;
+    document.getElementById('flNodeBypass').textContent = `${nDrop.toLocaleString()} direct bypass blocked`;
+  }
+
+  const fq = (document.getElementById('fleetSearch')?.value || '').trim().toLowerCase();
+  const fst = (document.getElementById('fleetStatusFilter')?.value || 'ALL').toUpperCase();
+  const filtNodes = nodes.filter(n => {
+    const hb = hbs[n.id];
+    const m = hb && hb.metrics;
+    const peer = peerByKey[n.public_key];
+    const online = hb && hb.online;
+    const stName = n.status === 'disabled' ? 'DISABLED' : (online ? (n.status === 'draining' ? 'DRAINING' : 'ONLINE') : 'STALE');
+    if (fst !== 'ALL' && stName !== fst) return false;
+    if (fq) {
+      const ep = (peer && peer.endpoint) || (hb && hb.virtual_ip) || '';
+      const hay = `${n.id} ${n.name} ${n.tunnel_ip} ${ep} ${m?.os_name || ''}`.toLowerCase();
+      if (!hay.includes(fq)) return false;
+    }
+    return true;
+  });
+
+  if (filtNodes.length === 0) {
+    nf.innerHTML = nodes.length === 0
+      ? '<tr><td colspan="9" class="muted">No nodes enrolled. Click Enroll Node to register a backend VPS.</td></tr>'
+      : '<tr><td colspan="9" class="muted">No nodes match current search/status filter.</td></tr>';
+  } else {
+    nf.innerHTML = filtNodes.map(n => {
+      const hb = hbs[n.id];
+      const m = hb && hb.metrics;
+      const peer = peerByKey[n.public_key];
+      const online = hb && hb.online;
+      const stPill = n.status === 'disabled'
+        ? '<span class="pill err"><span class="pill-dot"></span> DISABLED</span>'
+        : (online
+          ? `<span class="pill ok"><span class="pill-dot"></span> ${n.status === 'draining' ? 'DRAINING' : 'ONLINE'}</span>`
+          : '<span class="pill warn"><span class="pill-dot"></span> STALE</span>');
+      const portsCount = (hb && hb.reported_ports ? hb.reported_ports.length : 0);
+      const srvCount = allSrvs.filter(s => s.node_id === n.id).length;
+      const mapCount = allMaps.filter(mp => mp.node_id === n.id && mp.enabled).length;
+      const rx = (peer ? peer.rx_bytes : (m ? m.wg_rx_bytes : 0)) || 0;
+      const tx = (peer ? peer.tx_bytes : (m ? m.wg_tx_bytes : 0)) || 0;
+      const hs = (peer && peer.latest_handshake_ago) || (m && m.wg_handshake_ago) || 'Never';
+      const ep = (peer && peer.endpoint) || (hb && hb.virtual_ip) || '-';
+      const osText = m ? `${m.os_name} (v${m.agent_version})` : 'Waiting heartbeat';
+      const nextSt = n.status === 'active' ? 'draining' : 'active';
+      const nextLbl = n.status === 'active' ? 'Drain' : 'Activate';
+
+      return `<tr>
+        <td><div style="font-weight:600">${esc(n.name)} <span class="mono muted" style="font-size:11px">(${esc(n.id)})</span></div><div class="muted" style="font-size:11.5px">${esc(osText)} ${m ? `| up ${fmtTime(m.uptime_secs)}` : ''}</div></td>
+        <td>${stPill}</td>
+        <td class="mono">${esc(n.tunnel_ip)}<div class="muted" style="font-size:11px">EP: ${esc(ep)}</div></td>
+        <td class="mono">${m ? `${Number(m.cpu_percent || 0).toFixed(1)}%<div class="muted" style="font-size:11px">${esc(m.load_avg)}</div>` : '-'}</td>
+        <td class="mono">${m ? `${m.mem_used_mb}/${m.mem_total_mb} MB<div class="muted" style="font-size:11px">${Number(m.disk_used_gb || 0).toFixed(1)}/${Number(m.disk_total_gb || 0).toFixed(1)} GB</div>` : '-'}</td>
+        <td class="mono" style="font-size:12px">${fmtBytes(rx)} / ${fmtBytes(tx)}</td>
+        <td class="mono" style="font-size:12px">${esc(hs)}</td>
+        <td class="mono" style="font-size:12px">${srvCount} srv / ${mapCount} map<div class="muted" style="font-size:11px">${portsCount} Docker port(s)</div></td>
+        <td class="row-actions">
+          <button class="btn btn-sm" onclick="inspectNode('${esc(n.id)}')">Manage</button>
+          <button class="btn btn-secondary btn-sm" onclick="openNodeModal('${esc(n.id)}')">Edit</button>
+          <button class="btn btn-secondary btn-sm" onclick="toggleNodeStatusQuick('${esc(n.id)}','${nextSt}')">${nextLbl}</button>
+          <button class="btn btn-danger btn-sm" onclick="confirmDeleteNode('${esc(n.id)}')">Remove</button>
+        </td>
+      </tr>`;
+    }).join('');
+  }
+  if (selectedNodeId && activeTab === 'nodes') renderNodeInspector(selectedNodeId);
+
+  const nodeIpById = Object.fromEntries(nodes.map(n => [n.id, n.tunnel_ip]));
+  const mb = document.getElementById('mappingsBody');
+  const maps = state.mappings || [];
+  const mq = (document.getElementById('mapSearch')?.value || '').trim().toLowerCase();
+  const mpf = (document.getElementById('mapProtoFilter')?.value || 'ALL').toLowerCase();
+  const msf = (document.getElementById('mapStateFilter')?.value || 'ALL').toUpperCase();
+  const filtMaps = maps.filter(m => {
+    if (mpf !== 'all' && (m.protocol || '').toLowerCase() !== mpf) return false;
+    if (msf === 'ACTIVE' && !m.enabled) return false;
+    if (msf === 'DISABLED' && m.enabled) return false;
+    if (mq) {
+      const hay = `${m.id} ${m.server_id} ${m.node_id} ${m.public_ip}:${m.public_port} ${nodeIpById[m.node_id] || ''}:${m.backend_port} ${m.protocol}`.toLowerCase();
+      if (!hay.includes(mq)) return false;
+    }
+    return true;
+  });
+  mb.innerHTML = filtMaps.length === 0
+    ? '<tr><td colspan="7" class="muted">No ingress mappings match filter.</td></tr>'
+    : filtMaps.map(m => `
+      <tr>
+        <td class="mono">${esc(m.id)}</td>
+        <td class="mono">${esc(m.server_id)}</td>
+        <td class="mono">${esc(m.public_ip)}:${Number(m.public_port)}</td>
+        <td class="mono">${esc(nodeIpById[m.node_id] || m.node_id)}:${Number(m.backend_port)}</td>
+        <td><span class="pill accent mono">${esc(m.protocol.toUpperCase())}</span></td>
+        <td><span class="pill ${m.enabled ? 'ok' : 'err'}">${m.enabled ? 'ACTIVE' : 'DISABLED'}</span></td>
+        <td class="row-actions">
+          <button class="btn btn-secondary btn-sm" onclick="openMappingModal('${esc(m.id)}')">Edit</button>
+          <button class="btn btn-secondary btn-sm" onclick="toggleMapping('${esc(m.id)}',${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteMapping('${esc(m.id)}')">Delete</button>
+        </td>
+      </tr>`).join('');
+
+  const banMapSel = document.getElementById('banMapping');
+  if (banMapSel) {
+    const prevBm = banMapSel.value;
+    banMapSel.innerHTML = '<option value="">All Mappings (Global Ban)</option>' +
+      maps.map(m => `<option value="${esc(m.id)}">${esc(m.id)} (${esc(m.public_ip)}:${Number(m.public_port)})</option>`).join('');
+    if (prevBm && maps.some(m => m.id === prevBm)) banMapSel.value = prevBm;
+  }
+
+  const sb = document.getElementById('serversBody');
+  const srvs = state.servers || [];
+  const sq = (document.getElementById('srvSearch')?.value || '').trim().toLowerCase();
+  const filtSrvs = sq ? srvs.filter(s => `${s.id} ${s.node_id} ${s.customer_id} ${s.pterodactyl_id} ${s.state}`.toLowerCase().includes(sq)) : srvs;
+  sb.innerHTML = filtSrvs.length === 0
+    ? '<tr><td colspan="6" class="muted">No servers match filter.</td></tr>'
+    : filtSrvs.map(s => `
+      <tr>
+        <td class="mono">${esc(s.id)}</td>
+        <td class="mono">${esc(s.node_id)}</td>
+        <td class="mono">${esc(s.customer_id)}</td>
+        <td class="mono" style="font-size:12px">${esc(s.pterodactyl_id)}</td>
+        <td><span class="pill ${s.state === 'suspended' ? 'warn' : 'ok'}">${esc((s.state || 'active').toUpperCase())}</span></td>
+        <td class="row-actions">
+          <button class="btn btn-secondary btn-sm" onclick="openServerModal('${esc(s.id)}')">Edit</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteServer('${esc(s.id)}')">Delete</button>
+        </td>
+      </tr>`).join('');
+
+  renderDiscoveredPorts();
+
+  const bb = document.getElementById('bansBody');
+  const bans = state.bans || [];
+  const bq = (document.getElementById('fwBanSearch')?.value || '').trim().toLowerCase();
+  const filtBans = bq ? bans.filter(b => `${b.ip} ${b.reason} ${b.mapping_id || ''}`.toLowerCase().includes(bq)) : bans;
+  bb.innerHTML = filtBans.length === 0
+    ? '<tr><td colspan="6" class="muted">No active IP bans match filter.</td></tr>'
+    : filtBans.map(b => `
+      <tr>
+        <td class="mono">${Number(b.id)}</td>
+        <td class="mono" style="color:var(--err);font-weight:600">${esc(b.ip)}</td>
+        <td>${esc(b.reason)}</td>
+        <td class="mono">${esc(b.mapping_id || 'All Mappings')}</td>
+        <td class="mono" style="font-size:12px">${b.expires_at ? new Date(b.expires_at * 1000).toLocaleString() : 'Permanent'}</td>
+        <td><button class="btn btn-danger btn-sm" onclick="deleteBan(${Number(b.id)},'${esc(b.ip)}')">Revoke</button></td>
+      </tr>`).join('');
+
+  const rb = document.getElementById('fwRulesBody');
+  if (rb) {
+    const fwr = state.firewall_rules || [];
+    const rq = (document.getElementById('fwRuleSearch')?.value || '').trim().toLowerCase();
+    const raf = (document.getElementById('fwRuleActionFilter')?.value || 'ALL').toUpperCase();
+    const filtFwr = fwr.filter(r => {
+      if (raf !== 'ALL' && String(r.action || '').toUpperCase() !== raf) return false;
+      if (rq && !`${r.id} ${r.source_cidr} ${r.protocol} ${r.public_port || ''} ${r.comment || ''}`.toLowerCase().includes(rq)) return false;
+      return true;
+    });
+    rb.innerHTML = filtFwr.length === 0
+      ? '<tr><td colspan="8" class="muted">No custom firewall rules match filter.</td></tr>'
+      : filtFwr.map(r => {
+        const act = String(r.action || 'drop').toUpperCase();
+        const actCls = act === 'ACCEPT' ? 'ok' : (act === 'RATELIMIT' ? 'warn' : 'err');
+        const rateInfo = act === 'RATELIMIT' ? ` (${Number(r.rate_limit_per_sec || 20)}/s)` : '';
+        const pp = `${String(r.protocol || 'any').toUpperCase()}${r.public_port ? `:${Number(r.public_port)}` : ''}`;
+        return `<tr>
+          <td class="mono">${Number(r.priority)}</td>
+          <td class="mono">${esc(r.id)}</td>
+          <td><span class="pill ${actCls} mono">${act}${rateInfo}</span></td>
+          <td class="mono">${esc(r.source_cidr)}</td>
+          <td class="mono">${esc(pp)}</td>
+          <td style="font-size:12px">${esc(r.comment || '-')}</td>
+          <td><span class="pill ${r.enabled ? 'ok' : 'err'}">${r.enabled ? 'ACTIVE' : 'OFF'}</span></td>
+          <td class="row-actions">
+            <button class="btn btn-secondary btn-sm" onclick="toggleFirewallRule('${esc(r.id)}',${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteFirewallRule('${esc(r.id)}')">Delete</button>
+          </td>
+        </tr>`;
+      }).join('');
+  }
+}
+
+/* Node Inspector & Remote Control */
+async function inspectNode(id) {
+  selectedNodeId = id;
+  document.getElementById('nodeInspectorCard').classList.remove('hidden');
+  renderNodeInspector(id);
+  const res = await apiFetch(`/api/nodes/${encodeURIComponent(id)}/onboarding`);
+  if (res.ok) {
+    const info = await res.json();
+    document.getElementById('inspOnboardCmd').textContent = info.install_command || '-';
+  }
+}
+
+function copyText(elId) {
+  const txt = (document.getElementById(elId)?.textContent || '').trim();
+  if (!txt || txt === '-') return;
+  navigator.clipboard?.writeText(txt).then(
+    () => showToast('Copied command to clipboard', true),
+    () => showToast('Clipboard unavailable in this browser context', false)
+  );
+}
+
+function renderNodeInspector(id) {
+  const n = (latestSnap.state.nodes || []).find(x => x.id === id);
+  if (!n) {
+    document.getElementById('nodeInspectorCard').classList.add('hidden');
+    return;
+  }
+  const hb = (latestSnap.state.node_heartbeats || []).find(x => x.node_id === id);
+  const m = hb && hb.metrics;
+  const wgPeers = (latestSnap.telemetry && latestSnap.telemetry.peers) || [];
+  const peer = wgPeers.find(p => p.public_key === n.public_key);
+  const ep = (peer && peer.endpoint) || (hb && hb.virtual_ip) || '-';
+  const hs = (peer && peer.latest_handshake_ago) || (m && m.wg_handshake_ago) || 'Never';
+  const rx = (peer ? peer.rx_bytes : (m ? m.wg_rx_bytes : 0)) || 0;
+  const tx = (peer ? peer.tx_bytes : (m ? m.wg_tx_bytes : 0)) || 0;
+
+  document.getElementById('inspNodeTitle').textContent = `${n.name} (${n.id})`;
+  document.getElementById('inspNodeSub').textContent = m
+    ? `${m.os_name} | Agent v${m.agent_version} | Status ${n.status.toUpperCase()} | Tunnel ${n.tunnel_ip} | Endpoint ${ep}`
+    : `Status ${n.status.toUpperCase()} | Tunnel ${n.tunnel_ip} | Endpoint ${ep} | PubKey ${n.public_key}`;
+
+  document.getElementById('inspStatsGrid').innerHTML = `
+    <div class="stat-cell"><div class="k">Host CPU / Load</div><div class="v">${m ? `${Number(m.cpu_percent || 0).toFixed(1)}% (${esc(m.load_avg)})` : '-'}</div></div>
+    <div class="stat-cell"><div class="k">Memory Used</div><div class="v">${m ? `${m.mem_used_mb} / ${m.mem_total_mb} MB` : '-'}</div></div>
+    <div class="stat-cell"><div class="k">Root Disk</div><div class="v">${m ? `${Number(m.disk_used_gb || 0).toFixed(1)} / ${Number(m.disk_total_gb || 0).toFixed(1)} GB` : '-'}</div></div>
+    <div class="stat-cell"><div class="k">Node Uptime</div><div class="v">${m ? fmtTime(m.uptime_secs) : '-'}</div></div>
+    <div class="stat-cell"><div class="k">WG Endpoint &amp; Handshake</div><div class="v mono" style="font-size:12px">${esc(ep)} | ${esc(hs)}</div></div>
+    <div class="stat-cell"><div class="k">WG Tunnel RX / TX</div><div class="v mono">${fmtBytes(rx)} / ${fmtBytes(tx)}</div></div>
+    <div class="stat-cell"><div class="k">Node Kernel DNAT</div><div class="v">${m ? `${m.nft_accept_pkts} accept / ${m.nft_drop_direct_pkts} blocked` : '-'}</div></div>
+    <div class="stat-cell"><div class="k">Conntrack / TCP Stack</div><div class="v" style="font-size:12px">${m ? `${m.conntrack_count}/${m.conntrack_max} | ${esc(m.kernel_tuning?.tcp_congestion_control || '-')} / ${esc(m.kernel_tuning?.default_qdisc || '-')}` : '-'}</div></div>
+    <div class="stat-cell"><div class="k">Host SYN Cookies &amp; Backlog</div><div class="v" style="font-size:12px">${m ? `SYN=${m.kernel_tuning?.tcp_syncookies ? 'ON' : 'OFF'} | somaxconn=${m.kernel_tuning?.somaxconn || '-'}` : '-'}</div></div>
+    <div class="stat-cell"><div class="k">Public Key</div><div class="v mono" style="font-size:11px;word-break:break-all">${esc(n.public_key)}</div></div>
+  `;
+
+  const srvs = (latestSnap.state.servers || []).filter(s => s.node_id === n.id);
+  const maps = (latestSnap.state.mappings || []).filter(mp => mp.node_id === n.id);
+  const isb = document.getElementById('inspServersBody');
+  if (isb) {
+    isb.innerHTML = srvs.length === 0
+      ? '<tr><td colspan="4" class="muted">No servers attached to this node.</td></tr>'
+      : srvs.map(s => {
+        const sMaps = maps.filter(mp => mp.server_id === s.id);
+        const epList = sMaps.length === 0
+          ? '<span class="muted">No mappings</span>'
+          : sMaps.map(mp => `<div class="mono" style="font-size:11.5px">${esc(mp.public_ip)}:${Number(mp.public_port)} &rarr; :${Number(mp.backend_port)}/${esc(mp.protocol.toUpperCase())} <span class="pill ${mp.enabled ? 'ok' : 'err'}" style="font-size:9.5px;padding:0 5px">${mp.enabled ? 'ON' : 'OFF'}</span></div>`).join('');
+        return `<tr>
+          <td class="mono">${esc(s.id)}</td>
+          <td class="mono" style="font-size:11px">${esc(s.pterodactyl_id)}<div class="muted">${esc(s.customer_id)}</div></td>
+          <td>${epList}</td>
+          <td><span class="pill ${s.state === 'suspended' ? 'warn' : 'ok'}">${esc((s.state || 'active').toUpperCase())}</span></td>
+        </tr>`;
+      }).join('');
+  }
+
+  const icb = document.getElementById('inspContainersBody');
+  if (icb) {
+    const rports = (hb && hb.reported_ports) || [];
+    icb.innerHTML = rports.length === 0
+      ? '<tr><td colspan="4" class="muted">No active Docker container ports reported.</td></tr>'
+      : rports.map(rp => {
+        const proto = String(rp.protocol || 'tcp').toLowerCase();
+        const forwarded = maps.some(mp => Number(mp.backend_port) === Number(rp.port) && (mp.protocol || '').toLowerCase() === proto && mp.enabled);
+        return `<tr>
+          <td class="mono" style="font-size:11px">${esc(rp.server_name || 'unnamed')}</td>
+          <td class="mono" style="font-size:11.5px">${esc(rp.container_ip || '127.0.0.1')}:${Number(rp.container_port || rp.port)}</td>
+          <td class="mono">:${Number(rp.port)}/${esc(proto.toUpperCase())}</td>
+          <td><span class="pill ${forwarded ? 'ok' : 'warn'}" style="font-size:10px">${forwarded ? 'FORWARDED' : 'UNMAPPED'}</span></td>
+        </tr>`;
+      }).join('');
+  }
+}
+
+async function toggleNodeStatusQuick(id, nextStatus) {
+  const n = (latestSnap.state.nodes || []).find(x => x.id === id);
+  if (!n) return;
+  const r = await apiFetch(`/api/nodes/${encodeURIComponent(id)}/update`, {
+    method: 'POST',
+    body: JSON.stringify({
+      name: n.name,
+      tunnel_ip: n.tunnel_ip,
+      public_key: n.public_key,
+      status: nextStatus
+    })
+  });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  const d = await r.json().catch(() => ({ detail: `Node ${id} set to ${nextStatus}` }));
+  showToast(d.detail || `Node ${id} -> ${nextStatus}`, true);
+  refreshSnapshot();
+}
+
+async function runNodeCommand(actionType, extra = {}) {
+  if (!selectedNodeId) return;
+  const outBox = document.getElementById('inspOutputBox');
+  outBox.textContent = `Dispatching ${actionType} to ${selectedNodeId} over WireGuard...`;
+  const res = await apiFetch(`/api/nodes/${encodeURIComponent(selectedNodeId)}/command`, {
+    method: 'POST',
+    body: JSON.stringify(Object.assign({ action: actionType }, extra))
+  });
+  const data = await res.json().catch(() => ({ ok: false, output: 'Request failed' }));
+  outBox.textContent = data.output || data.detail || 'No output';
+  showToast(data.ok ? `${selectedNodeId}: ${actionType} completed` : `${selectedNodeId}: ${data.output}`, data.ok);
+}
+
+function fetchInspNodeLogs() {
+  const src = document.getElementById('inspLogSource').value;
+  runNodeCommand('fetch_logs', { source: src, lines: 120 });
+}
+
+async function pushDesiredTuningToNode() {
+  if (!selectedNodeId) return;
+  const res = await apiFetch(`/api/nodes/${encodeURIComponent(selectedNodeId)}/command`, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'apply_tuning', tuning: collectTuningForm() })
+  });
+  const data = await res.json().catch(() => ({ ok: false, output: 'Request failed' }));
+  document.getElementById('inspOutputBox').textContent = data.output || 'Done';
+  showToast(data.ok ? `Synced kernel tuning to ${selectedNodeId}` : data.output, data.ok);
+}
+
+async function reconcileAllNodes() {
+  const nodes = latestSnap.state.nodes || [];
+  let okCount = 0;
+  for (const n of nodes) {
+    if (n.status === 'disabled') continue;
+    const r = await apiFetch(`/api/nodes/${encodeURIComponent(n.id)}/command`, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'reconcile' })
+    });
+    if (r.ok) okCount++;
+  }
+  showToast(`Reconciled ${okCount} connected node(s)`, true);
+}
+
+/* Modals for Full CRUD (Nodes, Servers, Mappings) */
+function openModal(title, bodyHtml, footHtml) {
+  document.getElementById('modalTitle').textContent = title;
+  document.getElementById('modalBody').innerHTML = bodyHtml;
+  document.getElementById('modalFoot').innerHTML = footHtml;
+  document.getElementById('modalBackdrop').classList.remove('hidden');
+}
+function closeModal() {
+  document.getElementById('modalBackdrop').classList.add('hidden');
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
+
+function confirmActionCard({
+  title,
+  message,
+  details = [],
+  checkboxLabel = '',
+  confirmText = 'Confirm',
+  cancelText = 'Cancel',
+  danger = true,
+  onConfirm
+}) {
+  const detailsHtml = details.length
+    ? `<div class="inspector-grid" style="margin-bottom:12px">${details.map(d => `<div class="stat-cell"><div class="k">${esc(d.k)}</div><div class="v mono" style="font-size:12.5px">${esc(d.v)}</div></div>`).join('')}</div>`
+    : '';
+  const checkHtml = checkboxLabel
+    ? `<label style="display:flex;align-items:center;gap:8px;padding:9px 11px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2);cursor:pointer;font-size:12.5px;margin-top:4px"><input id="cfCardCheck" type="checkbox" style="width:15px;height:15px"><span>${esc(checkboxLabel)}</span></label>`
+    : '';
+  openModal(
+    title,
+    `<div class="toast ${danger ? 'err' : 'warn'}" style="display:block;margin-bottom:12px">${esc(message)}</div>${detailsHtml}${checkHtml}`,
+    `<button class="btn btn-secondary" onclick="closeModal()">${esc(cancelText)}</button>
+     <button class="btn ${danger ? 'btn-danger' : ''}" id="cfCardBtn">${esc(confirmText)}</button>`
+  );
+  const btn = document.getElementById('cfCardBtn');
+  btn.onclick = async () => {
+    const checked = !!document.getElementById('cfCardCheck')?.checked;
+    btn.disabled = true;
+    try {
+      const keepOpen = await onConfirm(checked);
+      if (keepOpen !== true) closeModal();
+    } finally {
+      if (document.body.contains(btn)) btn.disabled = false;
+    }
+  };
+}
+
+function openNodeModal(editId = null) {
+  const existing = editId ? (latestSnap.state.nodes || []).find(n => n.id === editId) : null;
+  openModal(
+    existing ? `Edit Node: ${existing.id}` : 'Enroll WireNet Node',
+    `<div class="form-grid" style="grid-template-columns:1fr">
+      <div class="field"><label>Node ID</label><input id="mn_id" class="input mono" value="${esc(existing ? existing.id : '')}" ${existing ? 'disabled' : ''} placeholder="node-3"></div>
+      <div class="field"><label>Display Name</label><input id="mn_name" class="input" value="${esc(existing ? existing.name : '')}" placeholder="Frankfurt-Node-03"></div>
+      <div class="field"><label>WireGuard Tunnel IPv4</label><input id="mn_ip" class="input mono" value="${esc(existing ? existing.tunnel_ip : '10.200.0.')}" placeholder="10.200.0.4"></div>
+      <div class="field"><label>WireGuard Public Key</label><input id="mn_key" class="input mono" value="${esc(existing ? existing.public_key : '')}" placeholder="44-char base64 public key"></div>
+      ${existing ? `<div class="field"><label>Operational Status</label><select id="mn_status" class="input">
+        <option value="active" ${existing.status==='active'?'selected':''}>active</option>
+        <option value="draining" ${existing.status==='draining'?'selected':''}>draining</option>
+        <option value="disabled" ${existing.status==='disabled'?'selected':''}>disabled (pauses traffic)</option>
+      </select></div>` : ''}
+    </div>`,
+    `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+     <button class="btn" onclick="saveNodeModal('${esc(existing ? existing.id : '')}')">${existing ? 'Update Node' : 'Enroll & Apply'}</button>`
+  );
+}
+
+async function saveNodeModal(existingId) {
+  const payload = {
+    id: existingId || document.getElementById('mn_id').value.trim(),
+    name: document.getElementById('mn_name').value.trim(),
+    tunnel_ip: document.getElementById('mn_ip').value.trim(),
+    public_key: document.getElementById('mn_key').value.trim(),
+    status: existingId ? document.getElementById('mn_status').value : 'active'
+  };
+  const url = existingId ? `/api/nodes/${encodeURIComponent(existingId)}/update` : '/api/nodes';
+  const r = await apiFetch(url, { method: 'POST', body: JSON.stringify(payload) });
+  const txt = await r.text();
+  if (!r.ok) { showToast(txt, false); return; }
+  const data = JSON.parse(txt);
+  closeModal();
+  showToast(data.detail || 'Node saved', true);
+  refreshSnapshot();
+}
+
+function confirmDeleteNode(id) {
+  const n = (latestSnap.state.nodes || []).find(x => x.id === id);
+  const attachedSrvs = (latestSnap.state.servers || []).filter(s => s.node_id === id).length;
+  confirmActionCard({
+    title: `Remove Node: ${id}`,
+    message: attachedSrvs > 0
+      ? `Node ${id} currently has ${attachedSrvs} attached server(s). Removing will disconnect it from WireGuard.`
+      : `Remove node ${id} from WireNet desired state and revoke its WireGuard peer?`,
+    details: [
+      { k: 'Node ID', v: id },
+      { k: 'Tunnel IP', v: n ? n.tunnel_ip : '-' },
+      { k: 'Attached Servers', v: String(attachedSrvs) }
+    ],
+    confirmText: 'Remove Node',
+    danger: true,
+    onConfirm: async () => {
+      let r = await apiFetch(`/api/nodes/${encodeURIComponent(id)}/delete`, { method: 'POST', body: '{}' });
+      if (!r.ok) {
+        const err = await errMsg(r);
+        if (err.includes('still assigned')) {
+          confirmActionCard({
+            title: `Force Remove Node: ${id}`,
+            message: `${err}. Force removal will delete all attached servers and ingress mappings on ${id}.`,
+            details: [
+              { k: 'Node ID', v: id },
+              { k: 'Cascade Impact', v: `${attachedSrvs} server(s) + mappings` }
+            ],
+            confirmText: 'Force Delete Everything',
+            danger: true,
+            onConfirm: async () => {
+              const r2 = await apiFetch(`/api/nodes/${encodeURIComponent(id)}/delete`, { method: 'POST', body: JSON.stringify({ force: true }) });
+              const d2 = await r2.json().catch(() => ({ detail: 'Force removed' }));
+              if (selectedNodeId === id) { selectedNodeId = null; document.getElementById('nodeInspectorCard').classList.add('hidden'); }
+              showToast(r2.ok ? d2.detail : await errMsg(r2), r2.ok);
+              refreshSnapshot();
+            }
+          });
+          return true;
+        }
+        showToast(err, false);
+        return;
+      }
+      const d = await r.json().catch(() => ({ detail: 'Removed' }));
+      if (selectedNodeId === id) { selectedNodeId = null; document.getElementById('nodeInspectorCard').classList.add('hidden'); }
+      showToast(d.detail, true);
+      refreshSnapshot();
+    }
+  });
+}
+
+function openServerModal(editId = null) {
+  const existing = editId ? (latestSnap.state.servers || []).find(s => s.id === editId) : null;
+  const nodeOpts = (latestSnap.state.nodes || []).map(n => `<option value="${esc(n.id)}" ${existing && existing.node_id===n.id?'selected':''}>${esc(n.id)} (${esc(n.name)})</option>`).join('');
+  openModal(
+    existing ? `Edit Server: ${existing.id}` : 'Register Backend Server',
+    `<div class="form-grid" style="grid-template-columns:1fr">
+      <div class="field"><label>Server ID</label><input id="ms_id" class="input mono" value="${esc(existing ? existing.id : '')}" ${existing ? 'disabled' : ''} placeholder="srv-3"></div>
+      <div class="field"><label>Assigned Node</label><select id="ms_node" class="input mono">${nodeOpts}</select></div>
+      <div class="field"><label>Customer ID</label><input id="ms_cust" class="input mono" value="${esc(existing ? existing.customer_id : 'cust-1')}"></div>
+      <div class="field"><label>Pterodactyl UUID</label><input id="ms_ptero" class="input mono" value="${esc(existing ? existing.pterodactyl_id : '')}"></div>
+      ${existing ? `<div class="field"><label>Server State</label><select id="ms_state" class="input">
+        <option value="active" ${existing.state==='active'?'selected':''}>active</option>
+        <option value="suspended" ${existing.state==='suspended'?'selected':''}>suspended</option>
+      </select></div>` : ''}
+    </div>`,
+    `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+     <button class="btn" onclick="saveServerModal('${esc(existing ? existing.id : '')}')">${existing ? 'Update Server' : 'Register Server'}</button>`
+  );
+}
+
+async function saveServerModal(existingId) {
+  const payload = {
+    id: existingId || document.getElementById('ms_id').value.trim(),
+    node_id: document.getElementById('ms_node').value.trim(),
+    customer_id: document.getElementById('ms_cust').value.trim(),
+    pterodactyl_id: document.getElementById('ms_ptero').value.trim(),
+    state: existingId ? document.getElementById('ms_state').value : 'active'
+  };
+  const url = existingId ? `/api/servers/${encodeURIComponent(existingId)}/update` : '/api/servers';
+  const r = await apiFetch(url, { method: 'POST', body: JSON.stringify(payload) });
+  if (!r.ok) { showToast(await r.text(), false); return; }
+  closeModal();
+  showToast('Server saved and reconciled', true);
+  refreshSnapshot();
+}
+
+function deleteServer(id) {
+  confirmActionCard({
+    title: `Delete Server: ${id}`,
+    message: `Remove server ${id} from WireNet controller registry?`,
+    details: [{ k: 'Server ID', v: id }],
+    confirmText: 'Delete Server',
+    danger: true,
+    onConfirm: async () => {
+      const r = await apiFetch(`/api/servers/${encodeURIComponent(id)}/delete`, { method: 'POST', body: '{}' });
+      if (!r.ok) {
+        const err = await errMsg(r);
+        if (err.includes('attached')) {
+          confirmActionCard({
+            title: `Force Delete Server: ${id}`,
+            message: `${err}. Force removing this server will also delete all attached ingress port mappings.`,
+            details: [{ k: 'Server ID', v: id }, { k: 'Action', v: 'Cascade delete mappings' }],
+            confirmText: 'Force Delete Server',
+            danger: true,
+            onConfirm: async () => {
+              const r2 = await apiFetch(`/api/servers/${encodeURIComponent(id)}/delete`, { method: 'POST', body: JSON.stringify({ force: true }) });
+              showToast(r2.ok ? `Removed server ${id}` : await errMsg(r2), r2.ok);
+              refreshSnapshot();
+            }
+          });
+          return true;
+        }
+        showToast(err, false);
+        return;
+      }
+      showToast(`Removed server ${id}`, true);
+      refreshSnapshot();
+    }
+  });
+}
+
+function calcNextFreePort(publicIp, preferred = 25565, proto = 'tcp') {
+  const used = new Set((latestSnap.state.mappings || [])
+    .filter(m => m.public_ip === publicIp && (m.protocol || '').toLowerCase() === proto.toLowerCase())
+    .map(m => Number(m.public_port)));
+  const start = Math.max(1024, Number(preferred) || 25565);
+  for (let p = start; p <= 65535; p++) if (!used.has(p)) return p;
+  for (let p = 1024; p < start; p++) if (!used.has(p)) return p;
+  return start;
+}
+
+function getGatewayIpsList() {
+  const optIps = (latestSnap.optimizations && latestSnap.optimizations.gateway_ips) || [];
+  const mapIps = (latestSnap.state.mappings || []).map(m => m.public_ip).filter(Boolean);
+  const uniq = [...new Set([...optIps, ...mapIps])];
+  return uniq.length ? uniq : ['172.31.0.10'];
+}
+
+function renderDiscoveredPorts() {
+  const sel = document.getElementById('discPublicIp');
+  const tb = document.getElementById('discoveredPortsBody');
+  if (!sel || !tb) return;
+
+  const ips = getGatewayIpsList();
+  const prevIp = sel.value;
+  sel.innerHTML = ips.map(ip => `<option value="${esc(ip)}">${esc(ip)}</option>`).join('');
+  if (prevIp && ips.includes(prevIp)) sel.value = prevIp;
+  const targetIp = sel.value || ips[0];
+
+  const nodes = latestSnap.state.nodes || [];
+  const hbs = latestSnap.state.node_heartbeats || [];
+  const maps = latestSnap.state.mappings || [];
+  const dq = (document.getElementById('discSearch')?.value || '').trim().toLowerCase();
+  const dsf = (document.getElementById('discStateFilter')?.value || 'ALL').toUpperCase();
+  const rows = [];
+
+  for (const n of nodes) {
+    const hb = hbs.find(h => h.node_id === n.id);
+    const ports = (hb && hb.reported_ports) || [];
+    for (const rp of ports) {
+      const proto = String(rp.protocol || 'tcp').toLowerCase();
+      const bport = Number(rp.port);
+      const srvName = rp.server_name || `docker-${bport}`;
+      const matched = maps.filter(m => m.node_id === n.id && Number(m.backend_port) === bport && (m.protocol || '').toLowerCase() === proto);
+      if (dsf === 'FORWARDED' && matched.length === 0) continue;
+      if (dsf === 'UNMAPPED' && matched.length > 0) continue;
+      if (dq) {
+        const hay = `${n.id} ${n.name} ${srvName} ${rp.container_ip || ''}:${rp.container_port || bport} ${bport} ${proto} ${matched.map(m => `${m.public_ip}:${m.public_port}`).join(' ')}`.toLowerCase();
+        if (!hay.includes(dq)) continue;
+      }
+      const nextFree = calcNextFreePort(targetIp, bport, proto);
+
+      const mapHtml = matched.length === 0
+        ? '<span class="muted">Not forwarded yet</span>'
+        : matched.map(m => `
+            <div style="display:flex; align-items:center; gap:6px; margin:2px 0">
+              <span class="mono" style="font-size:12px">${esc(m.public_ip)}:${Number(m.public_port)}</span>
+              <span class="pill ${m.enabled ? 'ok' : 'err'}" style="font-size:10px; padding:1px 6px">${m.enabled ? 'ACTIVE' : 'OFF'}</span>
+              <button class="btn btn-secondary btn-sm" style="padding:1px 6px; font-size:11px" onclick="toggleMapping('${esc(m.id)}',${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>
+              <button class="btn btn-danger btn-sm" style="padding:1px 6px; font-size:11px" onclick="deleteMapping('${esc(m.id)}')">Del</button>
+            </div>`).join('');
+
+      rows.push(`
+        <tr>
+          <td class="mono">${esc(n.id)} <span class="pill ${hb && hb.online ? 'ok' : 'warn'}" style="font-size:10px;padding:1px 5px">${hb && hb.online ? 'UP' : 'DOWN'}</span></td>
+          <td class="mono" style="font-size:12px">${esc(srvName)}</td>
+          <td class="mono" style="font-size:12px">${esc(rp.container_ip || '127.0.0.1')}:${Number(rp.container_port || bport)} <span class="muted">(host :${bport}/${esc(proto.toUpperCase())})</span></td>
+          <td>${mapHtml}</td>
+          <td class="mono" style="font-size:12px">${esc(targetIp)}:${nextFree}</td>
+          <td class="row-actions">
+            <button class="btn btn-sm" onclick='autoAssignDiscoveredPort(${JSON.stringify(n.id)},${JSON.stringify(srvName)},${bport},${JSON.stringify(proto)})'>Auto-Forward</button>
+            <button class="btn btn-secondary btn-sm" onclick='openMappingModal(null,{node_id:${JSON.stringify(n.id)},server_name:${JSON.stringify(srvName)},backend_port:${bport},protocol:${JSON.stringify(proto)},public_ip:${JSON.stringify(targetIp)}})'>Custom</button>
+          </td>
+        </tr>`);
+    }
+  }
+
+  tb.innerHTML = rows.length
+    ? rows.join('')
+    : '<tr><td colspan="6" class="muted">No running Docker/Wings ports reported by nodes yet. Click Sync Nodes Now.</td></tr>';
+}
+
+async function syncDiscoveredPorts() {
+  await reconcileAllNodes();
+  setTimeout(refreshSnapshot, 350);
+}
+
+async function autoAssignDiscoveredPort(nodeId, containerName, backendPort, protocol) {
+  const publicIp = (document.getElementById('discPublicIp') && document.getElementById('discPublicIp').value) || getGatewayIpsList()[0];
+  const r = await apiFetch('/api/ports/assign', {
+    method: 'POST',
+    body: JSON.stringify({
+      node_id: nodeId,
+      container_name: containerName,
+      backend_port: Number(backendPort),
+      protocol,
+      public_ip: publicIp,
+      public_port: 0
+    })
+  });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  const d = await r.json();
+  showToast(`Forwarded ${d.public_ip}:${d.public_port} -> ${nodeId}:${d.backend_port}/${d.protocol.toUpperCase()} (${d.detail})`, true);
+  refreshSnapshot();
+}
+
+let mmUserEditedPort = false;
+async function refreshSuggestedPort(forceReset = false) {
+  const ipEl = document.getElementById('mm_ip');
+  const bpEl = document.getElementById('mm_bport');
+  const prEl = document.getElementById('mm_proto');
+  const ppEl = document.getElementById('mm_pport');
+  const hintEl = document.getElementById('mm_suggestHint');
+  if (!ipEl || !bpEl || !prEl || !ppEl || !hintEl) return;
+
+  const publicIp = ipEl.value.trim();
+  const preferred = parseInt(bpEl.value, 10) || 25565;
+  const proto = prEl.value;
+  const fallback = calcNextFreePort(publicIp, preferred, proto);
+
+  if (forceReset || !mmUserEditedPort) {
+    ppEl.value = fallback;
+  }
+  hintEl.textContent = `Suggested free public port on ${publicIp} (${proto.toUpperCase()}): ${fallback}`;
+
+  try {
+    const r = await apiFetch(`/api/ports/suggest?public_ip=${encodeURIComponent(publicIp)}&preferred=${preferred}&protocol=${encodeURIComponent(proto)}`);
+    if (r.ok) {
+      const d = await r.json();
+      if (forceReset || !mmUserEditedPort) ppEl.value = d.suggested_port;
+      hintEl.textContent = `Suggested free public port on ${d.public_ip} (${d.protocol.toUpperCase()}): ${d.suggested_port}`;
+    }
+  } catch (_) {}
+}
+
+function openMappingModal(editId = null, prefill = null) {
+  const existing = editId ? (latestSnap.state.mappings || []).find(m => m.id === editId) : null;
+  const srvs = latestSnap.state.servers || [];
+  let matchedSrvId = existing ? existing.server_id : '';
+  let autoOption = '';
+  if (!existing && prefill) {
+    const foundSrv = srvs.find(s => s.node_id === prefill.node_id && (s.pterodactyl_id === prefill.server_name || srvs.filter(x => x.node_id === prefill.node_id).length === 1))
+      || srvs.find(s => s.node_id === prefill.node_id);
+    if (foundSrv) {
+      matchedSrvId = foundSrv.id;
+    } else {
+      const autoVal = `__auto__:${prefill.node_id}:${prefill.server_name || 'mc'}`;
+      matchedSrvId = autoVal;
+      autoOption = `<option value="${esc(autoVal)}" selected>Auto-register on ${esc(prefill.node_id)} (${esc(prefill.server_name || 'mc')})</option>`;
+    }
+  }
+
+  const srvOpts = autoOption + srvs.map(s => `<option value="${esc(s.id)}" ${matchedSrvId === s.id ? 'selected' : ''}>${esc(s.id)} (${esc(s.node_id)})</option>`).join('');
+  const gwIps = getGatewayIpsList();
+  const ipDatalist = `<datalist id="gwIpList">${gwIps.map(ip => `<option value="${esc(ip)}">`).join('')}</datalist>`;
+  const defaultIp = existing ? existing.public_ip : ((prefill && prefill.public_ip) || gwIps[0]);
+  const defaultBackend = existing ? Number(existing.backend_port) : ((prefill && prefill.backend_port) || 25565);
+  const defaultProto = existing ? existing.protocol : ((prefill && prefill.protocol) || 'tcp');
+  const defaultPublicPort = existing ? Number(existing.public_port) : calcNextFreePort(defaultIp, defaultBackend, defaultProto);
+  mmUserEditedPort = !!existing;
+
+  openModal(
+    existing ? `Edit Mapping: ${existing.id}` : 'Reserve Ingress Mapping',
+    `${ipDatalist}<div class="form-grid" style="grid-template-columns:1fr 1fr">
+      <div class="field" style="grid-column:span 2"><label>Mapping ID</label><input id="mm_id" class="input mono" value="${esc(existing ? existing.id : (prefill ? `map-${prefill.node_id}-${defaultProto}-${defaultPublicPort}` : ''))}" ${existing ? 'disabled' : ''} placeholder="map-n2-single"></div>
+      <div class="field" style="grid-column:span 2"><label>Server</label><select id="mm_srv" class="input mono">${srvOpts}</select></div>
+      <div class="field" style="grid-column:span 2"><label>Gateway Public IPv4 (${gwIps.join(', ')})</label><input id="mm_ip" list="gwIpList" class="input mono" value="${esc(defaultIp)}" ${existing ? '' : 'onchange="refreshSuggestedPort()" oninput="refreshSuggestedPort()"'}></div>
+      <div class="field"><label>Public Port</label><input id="mm_pport" class="input mono" type="number" value="${defaultPublicPort}" oninput="mmUserEditedPort=true"></div>
+      <div class="field"><label>Backend Port</label><input id="mm_bport" class="input mono" type="number" value="${defaultBackend}" ${existing ? '' : 'oninput="refreshSuggestedPort()"'}></div>
+      <div class="field"><label>Protocol</label><select id="mm_proto" class="input" ${existing ? '' : 'onchange="refreshSuggestedPort()"'}>
+        <option value="tcp" ${defaultProto==='tcp'?'selected':''}>TCP (Java / RCON / Votifier)</option>
+        <option value="udp" ${defaultProto==='udp'?'selected':''}>UDP (Bedrock / Voice Chat)</option>
+      </select></div>
+      ${existing ? `<div class="field"><label>Enabled</label><select id="mm_en" class="input">
+        <option value="true" ${existing.enabled?'selected':''}>Enabled</option>
+        <option value="false" ${!existing.enabled?'selected':''}>Disabled</option>
+      </select></div>` : ''}
+      <div id="mm_suggestHint" class="card-desc" style="grid-column:span 2; margin-top:2px"></div>
+    </div>`,
+    `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+     <button class="btn" onclick="saveMappingModal('${esc(existing ? existing.id : '')}')">${existing ? 'Update & Apply' : 'Reserve & Apply'}</button>`
+  );
+  if (!existing) refreshSuggestedPort(false);
+}
+
+async function saveMappingModal(existingId) {
+  const srvVal = document.getElementById('mm_srv').value.trim();
+  const publicIp = document.getElementById('mm_ip').value.trim();
+  const publicPort = parseInt(document.getElementById('mm_pport').value, 10);
+  const backendPort = parseInt(document.getElementById('mm_bport').value, 10);
+  const protocol = document.getElementById('mm_proto').value;
+  const mapIdInput = existingId || document.getElementById('mm_id').value.trim();
+
+  if (!existingId && srvVal.startsWith('__auto__:')) {
+    const parts = srvVal.split(':');
+    const nodeId = parts[1];
+    const cname = parts.slice(2).join(':') || 'mc';
+    const r = await apiFetch('/api/ports/assign', {
+      method: 'POST',
+      body: JSON.stringify({
+        node_id: nodeId,
+        container_name: cname,
+        backend_port: backendPort,
+        protocol,
+        public_ip: publicIp,
+        public_port: publicPort,
+        mapping_id: mapIdInput || null
+      })
+    });
+    if (!r.ok) { showToast(await errMsg(r), false); return; }
+    const d = await r.json();
+    closeModal();
+    showToast(`Forwarded ${d.public_ip}:${d.public_port} -> ${nodeId}:${d.backend_port} (${d.detail})`, true);
+    refreshSnapshot();
+    return;
+  }
+
+  const payload = {
+    id: mapIdInput,
+    server_id: srvVal,
+    public_ip: publicIp,
+    public_port: publicPort,
+    backend_port: backendPort,
+    protocol,
+    enabled: existingId ? document.getElementById('mm_en').value === 'true' : true
+  };
+  const url = existingId ? `/api/mappings/${encodeURIComponent(existingId)}/update` : '/api/mappings';
+  const r = await apiFetch(url, { method: 'POST', body: JSON.stringify(payload) });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  const d = await r.json();
+  closeModal();
+  showToast(d.detail, true);
+  refreshSnapshot();
+}
+
+async function toggleMapping(id, enable) {
+  const r = await apiFetch(`/api/mappings/${encodeURIComponent(id)}/${enable ? 'enable' : 'disable'}`, { method: 'POST', body: '{}' });
+  if (r.ok) { showToast((await r.json()).detail, true); refreshSnapshot(); }
+  else showToast(await errMsg(r), false);
+}
+
+function deleteMapping(id) {
+  const m = (latestSnap.state.mappings || []).find(x => x.id === id);
+  confirmActionCard({
+    title: `Delete Mapping: ${id}`,
+    message: 'Remove this Gateway ingress forwarding rule and re-apply kernel nftables immediately.',
+    details: [
+      { k: 'Mapping ID', v: id },
+      { k: 'Public Endpoint', v: m ? `${m.public_ip}:${m.public_port}` : '-' },
+      { k: 'Target', v: m ? `${m.server_id} (:${m.backend_port}/${String(m.protocol || '').toUpperCase()})` : '-' }
+    ],
+    confirmText: 'Delete Mapping',
+    danger: true,
+    onConfirm: async () => {
+      const r = await apiFetch(`/api/mappings/${encodeURIComponent(id)}/delete`, { method: 'POST', body: '{}' });
+      if (r.ok) { showToast((await r.json()).detail, true); refreshSnapshot(); }
+      else showToast(await errMsg(r), false);
+    }
+  });
+}
+
+/* Kernel Actions, Firewall & Bans */
+async function applyKernelState() {
+  const r = await apiFetch('/api/apply', { method: 'POST', body: '{}' });
+  const d = await r.json().catch(() => ({ detail: 'Apply failed', ok: false }));
+  showToast(d.detail, d.ok);
+  refreshSnapshot();
+}
+
+function dropFlow(ip, port, proto, endpoint = '') {
+  confirmActionCard({
+    title: 'Terminate Active Connection',
+    message: 'Immediately kill this client session in Linux kernel conntrack & TCP socket state.',
+    details: [
+      { k: 'Source IPv4', v: ip },
+      { k: 'Source Port', v: String(port) },
+      { k: 'Protocol', v: proto },
+      { k: 'Gateway Endpoint', v: endpoint || 'Ingress Port' }
+    ],
+    checkboxLabel: `Also ban ${ip} on Kernel Shield (prevent immediate reconnect)`,
+    confirmText: 'Terminate Session',
+    danger: true,
+    onConfirm: async (banIp) => {
+      const r = await apiFetch('/api/connections/drop', {
+        method: 'POST',
+        body: JSON.stringify({
+          client_ip: ip,
+          client_port: port,
+          protocol: proto,
+          ban_ip: banIp,
+          ban_reason: banIp ? 'Terminated and blocked from Live Endpoints' : null
+        })
+      });
+      if (r.ok) {
+        const d = await r.json().catch(() => ({ detail: `Dropped session ${ip}:${port}` }));
+        showToast(d.detail || `Dropped session ${ip}:${port}`, true);
+      } else {
+        showToast(await errMsg(r), false);
+      }
+      refreshSnapshot();
+    }
+  });
+}
+
+function dropIpFlows(ip, connCount = 0) {
+  confirmActionCard({
+    title: `Drop All Connections from ${ip}`,
+    message: `Terminate all tracked sessions originating from ${ip} in kernel conntrack.`,
+    details: [
+      { k: 'Source IPv4', v: ip },
+      { k: 'Active Sessions', v: String(connCount || 'All matching') }
+    ],
+    checkboxLabel: `Also permanently ban ${ip} in Kernel Shield`,
+    confirmText: 'Drop All & Apply',
+    danger: true,
+    onConfirm: async (banIp) => {
+      const r = await apiFetch('/api/connections/drop-ip', {
+        method: 'POST',
+        body: JSON.stringify({ client_ip: ip, ban_ip: banIp, ban_reason: banIp ? 'Source IP mitigation ban' : null })
+      });
+      if (r.ok) {
+        const d = await r.json().catch(() => ({ detail: `Dropped flows from ${ip}` }));
+        showToast(d.detail, true);
+      } else {
+        showToast(await errMsg(r), false);
+      }
+      refreshSnapshot();
+    }
+  });
+}
+
+function quickBan(ip) {
+  const maps = (latestSnap.state && latestSnap.state.mappings) || [];
+  const mapOpts = '<option value="">All Mappings (Global Ban)</option>' +
+    maps.map(m => `<option value="${esc(m.id)}">${esc(m.id)} (${esc(m.public_ip)}:${Number(m.public_port)})</option>`).join('');
+  openModal(
+    `Ban Source IPv4: ${ip}`,
+    `<div class="toast err" style="display:block;margin-bottom:12px">Kernel nftables will immediately drop all ingress packets from ${esc(ip)} at prerouting.</div>
+     <div class="form-grid" style="grid-template-columns:1fr">
+       <div class="field"><label>Source IPv4</label><input id="qb_ip" class="input mono" value="${esc(ip)}" disabled></div>
+       <div class="field"><label>Reason</label><input id="qb_reason" class="input" value="Blocked from live Shield monitor"></div>
+       <div class="field"><label>Scope Mapping</label><select id="qb_map" class="input mono">${mapOpts}</select></div>
+       <div class="field"><label>Expiry Seconds (Empty = Permanent)</label><input id="qb_exp" class="input mono" type="number" min="1" placeholder="e.g. 3600"></div>
+     </div>`,
+    `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+     <button class="btn btn-danger" onclick="executeQuickBan('${esc(ip)}')">Ban IP Now</button>`
+  );
+}
+
+async function executeQuickBan(ip) {
+  const exp = document.getElementById('qb_exp').value.trim();
+  const payload = {
+    ip,
+    reason: document.getElementById('qb_reason').value.trim() || 'Manual Shield ban',
+    mapping_id: document.getElementById('qb_map').value.trim() || null,
+    expires_in_secs: exp ? parseInt(exp, 10) : null
+  };
+  const r = await apiFetch('/api/bans', { method: 'POST', body: JSON.stringify(payload) });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  closeModal();
+  showToast((await r.json()).detail, true);
+  refreshSnapshot();
+}
+
+async function whitelistAddIp(ip) {
+  const existing = (document.getElementById('whitelistText').value || '').split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  if (!existing.includes(ip)) existing.push(ip);
+  const r = await apiFetch('/api/optimizations/whitelist', { method: 'POST', body: JSON.stringify({ ips: existing }) });
+  if (r.ok) {
+    document.getElementById('whitelistText').value = existing.join('\n');
+    showToast(`Added ${ip} to trusted IPv4 whitelist`, true);
+    refreshSnapshot();
+  } else {
+    showToast(await errMsg(r), false);
+  }
+}
+
+async function submitBan() {
+  const ip = document.getElementById('banIp').value.trim();
+  if (!ip) { showToast('Enter an IPv4 address to ban.', false); return; }
+  const exp = document.getElementById('banExp').value.trim();
+  const payload = {
+    ip,
+    reason: document.getElementById('banReason').value.trim() || 'Manual Shield ban',
+    mapping_id: document.getElementById('banMapping').value.trim() || null,
+    expires_in_secs: exp ? parseInt(exp, 10) : null
+  };
+  const r = await apiFetch('/api/bans', { method: 'POST', body: JSON.stringify(payload) });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  document.getElementById('banIp').value = '';
+  document.getElementById('banExp').value = '';
+  showToast((await r.json()).detail, true);
+  refreshSnapshot();
+}
+
+function deleteBan(id, ip = '') {
+  confirmActionCard({
+    title: `Revoke IP Ban #${id}`,
+    message: `Remove kernel IP ban #${id}${ip ? ` (${ip})` : ''} and re-allow ingress traffic?`,
+    details: [{ k: 'Ban ID', v: String(id) }, { k: 'Source IPv4', v: ip || '-' }],
+    confirmText: 'Revoke Ban',
+    danger: false,
+    onConfirm: async () => {
+      const r = await apiFetch(`/api/bans/${id}/delete`, { method: 'POST', body: '{}' });
+      showToast(r.ok ? (await r.json()).detail : await errMsg(r), r.ok);
+      refreshSnapshot();
+    }
+  });
+}
+
+/* Shield Custom Limits & Optimizations */
+const PRESET_SHIELD = {
+  standard: { syn_rate_per_sec: 15, syn_burst: 30, max_conns_per_ip: 25, udp_rate_per_sec: 150, udp_burst: 300, block_invalid_tcp: true, drop_fragments: true, block_icmp: false, icmp_rate_limit_per_sec: 0, auto_ban_enabled: false, auto_ban_conns_threshold: 45, auto_ban_ttl_secs: 600 },
+  strict:   { syn_rate_per_sec: 5,  syn_burst: 12, max_conns_per_ip: 10, udp_rate_per_sec: 60,  udp_burst: 120, block_invalid_tcp: true, drop_fragments: true, block_icmp: false, icmp_rate_limit_per_sec: 5, auto_ban_enabled: true,  auto_ban_conns_threshold: 25, auto_ban_ttl_secs: 900 },
+  off:      { syn_rate_per_sec: 0,  syn_burst: 0,  max_conns_per_ip: 0,  udp_rate_per_sec: 0,   udp_burst: 0,   block_invalid_tcp: false, drop_fragments: false, block_icmp: false, icmp_rate_limit_per_sec: 0, auto_ban_enabled: false, auto_ban_conns_threshold: 0, auto_ban_ttl_secs: 600 }
+};
+
+function applyShieldPresetDefaults() {
+  const p = PRESET_SHIELD[document.getElementById('fwProfile').value] || PRESET_SHIELD.standard;
+  document.getElementById('fwSynRate').value = p.syn_rate_per_sec;
+  document.getElementById('fwSynBurst').value = p.syn_burst;
+  document.getElementById('fwMaxConns').value = p.max_conns_per_ip;
+  document.getElementById('fwUdpRate').value = p.udp_rate_per_sec;
+  document.getElementById('fwUdpBurst').value = p.udp_burst;
+  document.getElementById('fwBlockInvalid').value = p.block_invalid_tcp ? 'true' : 'false';
+  document.getElementById('fwDropFrags').value = p.drop_fragments ? 'true' : 'false';
+  document.getElementById('fwBlockIcmp').value = p.block_icmp ? 'true' : 'false';
+  document.getElementById('fwIcmpRate').value = p.icmp_rate_limit_per_sec;
+  document.getElementById('fwAutoBan').value = p.auto_ban_enabled ? 'true' : 'false';
+  document.getElementById('fwAutoBanThresh').value = p.auto_ban_conns_threshold;
+  document.getElementById('fwAutoBanTtl').value = p.auto_ban_ttl_secs;
+}
+
+async function loadOptimizations(forceSync = false) {
+  const r = await apiFetch('/api/optimizations');
+  if (!r.ok) return;
+  const opt = await r.json();
+  syncOptimizationForms(opt, forceSync);
+}
+
+function syncOptimizationForms(opt, forceSync) {
+  if (!opt) return;
+  if (forceSync || document.activeElement.tagName === 'BODY') {
+    document.getElementById('fwProfile').value = opt.shield_mode || 'standard';
+    const sc = opt.shield_custom || PRESET_SHIELD.standard;
+    document.getElementById('fwSynRate').value = sc.syn_rate_per_sec ?? 15;
+    document.getElementById('fwSynBurst').value = sc.syn_burst ?? 30;
+    document.getElementById('fwMaxConns').value = sc.max_conns_per_ip ?? 25;
+    document.getElementById('fwUdpRate').value = sc.udp_rate_per_sec ?? 150;
+    document.getElementById('fwUdpBurst').value = sc.udp_burst ?? 300;
+    document.getElementById('fwBlockInvalid').value = sc.block_invalid_tcp === false ? 'false' : 'true';
+    document.getElementById('fwDropFrags').value = sc.drop_fragments === false ? 'false' : 'true';
+    document.getElementById('fwBlockIcmp').value = sc.block_icmp ? 'true' : 'false';
+    document.getElementById('fwIcmpRate').value = sc.icmp_rate_limit_per_sec ?? 0;
+    document.getElementById('fwAutoBan').value = sc.auto_ban_enabled ? 'true' : 'false';
+    document.getElementById('fwAutoBanThresh').value = sc.auto_ban_conns_threshold ?? 45;
+    document.getElementById('fwAutoBanTtl').value = sc.auto_ban_ttl_secs ?? 600;
+    document.getElementById('whitelistText').value = (opt.whitelist_ips || []).join('\n');
+
+    const kt = opt.kernel_tuning || {};
+    document.getElementById('optCc').value = kt.tcp_congestion_control || 'cubic';
+    document.getElementById('optQdisc').value = kt.default_qdisc || 'fq_codel';
+    document.getElementById('optSynCookies').value = kt.tcp_syncookies === false ? 'false' : 'true';
+    document.getElementById('optSynBacklog').value = kt.tcp_max_syn_backlog || 16384;
+    document.getElementById('optSomaxconn').value = kt.somaxconn || 8192;
+    document.getElementById('optConntrack').value = kt.nf_conntrack_max || 524288;
+    document.getElementById('optNetdevBacklog').value = kt.netdev_max_backlog || 16384;
+    document.getElementById('optRmem').value = kt.rmem_max || 8388608;
+    document.getElementById('optWmem').value = kt.wmem_max || 8388608;
+    document.getElementById('optFinTimeout').value = kt.tcp_fin_timeout || 20;
+    document.getElementById('optTwReuse').value = String(kt.tcp_tw_reuse ?? 1);
+    document.getElementById('optWgMtu').value = opt.wg_mtu || 1420;
+  }
+}
+
+async function saveShieldCustom() {
+  const payload = {
+    mode: document.getElementById('fwProfile').value,
+    custom: {
+      syn_rate_per_sec: parseInt(document.getElementById('fwSynRate').value || '15', 10),
+      syn_burst: parseInt(document.getElementById('fwSynBurst').value || '30', 10),
+      max_conns_per_ip: parseInt(document.getElementById('fwMaxConns').value || '25', 10),
+      udp_rate_per_sec: parseInt(document.getElementById('fwUdpRate').value || '150', 10),
+      udp_burst: parseInt(document.getElementById('fwUdpBurst').value || '300', 10),
+      block_invalid_tcp: document.getElementById('fwBlockInvalid').value === 'true',
+      drop_fragments: document.getElementById('fwDropFrags').value === 'true',
+      block_icmp: document.getElementById('fwBlockIcmp').value === 'true',
+      icmp_rate_limit_per_sec: parseInt(document.getElementById('fwIcmpRate').value || '0', 10),
+      auto_ban_enabled: document.getElementById('fwAutoBan').value === 'true',
+      auto_ban_conns_threshold: parseInt(document.getElementById('fwAutoBanThresh').value || '45', 10),
+      auto_ban_ttl_secs: parseInt(document.getElementById('fwAutoBanTtl').value || '600', 10)
+    }
+  };
+  const r = await apiFetch('/api/shield', { method: 'POST', body: JSON.stringify(payload) });
+  showToast(r.ok ? (await r.json()).detail : await errMsg(r), r.ok);
+  refreshSnapshot();
+}
+
+async function saveWhitelist() {
+  const ips = document.getElementById('whitelistText').value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  const r = await apiFetch('/api/optimizations/whitelist', { method: 'POST', body: JSON.stringify({ ips }) });
+  showToast(r.ok ? (await r.json()).detail : await errMsg(r), r.ok);
+}
+
+async function addFirewallRule() {
+  const action = document.getElementById('crAction').value;
+  const proto = document.getElementById('crProto').value;
+  const portVal = parseInt(document.getElementById('crPort').value, 10);
+  const idVal = document.getElementById('crId').value.trim() || `rule-${action}-${Date.now().toString(36).slice(-4)}`;
+  const payload = {
+    id: idVal,
+    priority: parseInt(document.getElementById('crPrio').value || '50', 10),
+    action,
+    source_cidr: document.getElementById('crCidr').value.trim(),
+    protocol: proto,
+    public_port: (Number.isFinite(portVal) && portVal > 0) ? portVal : null,
+    rate_limit_per_sec: action === 'ratelimit' ? (parseInt(document.getElementById('crRate').value || '30', 10) || 30) : null,
+    comment: document.getElementById('crComment').value.trim(),
+    enabled: true
+  };
+  const r = await apiFetch('/api/firewall/rules', { method: 'POST', body: JSON.stringify(payload) });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  document.getElementById('crId').value = '';
+  document.getElementById('crComment').value = '';
+  showToast((await r.json()).detail, true);
+  refreshSnapshot();
+}
+
+async function toggleFirewallRule(id, enabled) {
+  const r = await apiFetch(`/api/firewall/rules/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) });
+  showToast(r.ok ? (await r.json()).detail : await errMsg(r), r.ok);
+  refreshSnapshot();
+}
+
+function deleteFirewallRule(id) {
+  confirmActionCard({
+    title: `Delete Firewall Rule: ${id}`,
+    message: `Remove custom kernel rule "${id}" and reload WireNet nftables?`,
+    details: [{ k: 'Rule ID', v: id }],
+    confirmText: 'Delete Rule',
+    danger: true,
+    onConfirm: async () => {
+      const r = await apiFetch(`/api/firewall/rules/${encodeURIComponent(id)}/delete`, { method: 'POST', body: '{}' });
+      showToast(r.ok ? (await r.json()).detail : await errMsg(r), r.ok);
+      refreshSnapshot();
+    }
+  });
+}
+
+function renderFirewallLogs() {
+  const box = document.getElementById('fwEventLog');
+  if (!box) return;
+  const lvl = (document.getElementById('fwLogLevel')?.value || 'ALL').toUpperCase();
+  const q = (document.getElementById('fwLogSearch')?.value || '').toLowerCase().trim();
+  const filtered = latestShieldLogs.filter(e => {
+    if (lvl !== 'ALL' && String(e.level || '').toUpperCase() !== lvl) return false;
+    if (q && !`${e.source} ${e.level} ${e.message}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  box.innerHTML = filtered.length === 0
+    ? '<div class="muted">No matching Shield &amp; Firewall security events yet.</div>'
+    : filtered.map(l => `
+      <div class="log-row">
+        <span class="log-ts">[${esc(l.timestamp)}]</span>
+        <span class="log-src">[${esc(l.source)}]</span>
+        <span class="log-lvl-${esc(l.level)}">[${esc(l.level)}]</span>
+        <span>${esc(l.message)}</span>
+      </div>`).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+async function refreshFirewallLogs() {
+  const r = await apiFetch('/api/firewall/logs?limit=200');
+  if (!r.ok) return;
+  latestShieldLogs = await r.json();
+  renderFirewallLogs();
+}
+
+const TUNING_PRESETS = {
+  balanced:    { preset:'balanced', cc:'cubic', qdisc:'fq_codel', syn:16384, soma:8192, ct:524288, nd:16384, buf:8388608, fin:20, tw:'1', mtu:1420 },
+  low_latency: { preset:'low_latency', cc:'bbr', qdisc:'fq', syn:32768, soma:16384, ct:1048576, nd:32768, buf:16777216, fin:15, tw:'1', mtu:1420 },
+  high_ddos:   { preset:'high_ddos', cc:'bbr', qdisc:'fq', syn:131072, soma:32768, ct:2097152, nd:65536, buf:33554432, fin:10, tw:'1', mtu:1380 }
+};
+
+function loadTuningPreset(name) {
+  const p = TUNING_PRESETS[name]; if (!p) return;
+  document.getElementById('optCc').value = p.cc;
+  document.getElementById('optQdisc').value = p.qdisc;
+  document.getElementById('optSynCookies').value = 'true';
+  document.getElementById('optSynBacklog').value = p.syn;
+  document.getElementById('optSomaxconn').value = p.soma;
+  document.getElementById('optConntrack').value = p.ct;
+  document.getElementById('optNetdevBacklog').value = p.nd;
+  document.getElementById('optRmem').value = p.buf;
+  document.getElementById('optWmem').value = p.buf;
+  document.getElementById('optFinTimeout').value = p.fin;
+  document.getElementById('optTwReuse').value = p.tw;
+  document.getElementById('optWgMtu').value = p.mtu;
+  showToast(`Loaded ${name} values into form. Click Save & Apply to enforce.`, true);
+}
+
+function collectTuningForm() {
+  return {
+    preset: 'custom',
+    tcp_congestion_control: document.getElementById('optCc').value,
+    default_qdisc: document.getElementById('optQdisc').value,
+    tcp_syncookies: document.getElementById('optSynCookies').value === 'true',
+    tcp_max_syn_backlog: parseInt(document.getElementById('optSynBacklog').value, 10),
+    somaxconn: parseInt(document.getElementById('optSomaxconn').value, 10),
+    nf_conntrack_max: parseInt(document.getElementById('optConntrack').value, 10),
+    netdev_max_backlog: parseInt(document.getElementById('optNetdevBacklog').value, 10),
+    rmem_max: parseInt(document.getElementById('optRmem').value, 10),
+    wmem_max: parseInt(document.getElementById('optWmem').value, 10),
+    tcp_fin_timeout: parseInt(document.getElementById('optFinTimeout').value, 10),
+    tcp_tw_reuse: parseInt(document.getElementById('optTwReuse').value, 10)
+  };
+}
+
+async function applyKernelOptimizations() {
+  const payload = {
+    kernel_tuning: collectTuningForm(),
+    wg_mtu: parseInt(document.getElementById('optWgMtu').value || '1420', 10),
+    apply_to_nodes: document.getElementById('optPushNodes').checked
+  };
+  const box = document.getElementById('optReportBox');
+  box.textContent = 'Applying kernel sysctls and WireGuard MTU...';
+  const r = await apiFetch('/api/optimizations/apply', { method: 'POST', body: JSON.stringify(payload) });
+  const data = await r.json().catch(() => ({ ok: false, report: 'Failed' }));
+  box.textContent = data.report || JSON.stringify(data, null, 2);
+  showToast(data.ok ? 'Optimizations applied' : 'Optimization failed', data.ok);
+}
+
+/* Minecraft SLP & RCON */
+async function refreshMinecraftCards() {
+  const grid = document.getElementById('mcGrid');
+  const maps = (latestSnap.state.mappings || []).filter(m => m.enabled);
+  const nodeIpById = Object.fromEntries((latestSnap.state.nodes || []).map(n => [n.id, n.tunnel_ip]));
+  if (maps.length === 0) { grid.innerHTML = '<div class="muted">No enabled mappings configured.</div>'; return; }
+
+  let html = '';
+  for (const m of maps) {
+    const target = nodeIpById[m.node_id] || '127.0.0.1';
+    const r = await apiFetch(`/api/minecraft/status?host=${encodeURIComponent(target)}&port=${Number(m.backend_port)}`);
+    const st = r.ok ? await r.json() : { online: false };
+    html += `<div class="card" style="margin-bottom:0">
+      <div class="card-head">
+        <div>
+          <div class="card-title">${esc(m.server_id)} (${esc(m.id)})</div>
+          <div class="card-desc mono">${esc(m.public_ip)}:${Number(m.public_port)} -> ${esc(target)}:${Number(m.backend_port)} (${esc(m.protocol.toUpperCase())})</div>
+        </div>
+        <span class="pill ${st.online ? 'ok' : 'err'}"><span class="pill-dot"></span> ${st.online ? 'ONLINE' : 'OFFLINE'}</span>
+      </div>
+      <div class="mc-motd">${st.online ? esc(st.motd_clean || st.motd || 'Minecraft Server') : 'Unreachable via SLP/RakNet probe'}</div>
+      <div style="display:flex;justify-content:space-between;margin-top:10px;font-size:12.5px" class="mono">
+        <span>${esc(st.edition || m.protocol.toUpperCase())} ${esc(st.version_name || '')}</span>
+        <span>${st.online ? `${Number(st.online_players)}/${Number(st.max_players)} players (${Number(st.latency_ms)}ms)` : '-'}</span>
+      </div>
+      <div style="display:flex;gap:6px;margin-top:12px;flex-wrap:wrap">
+        <input id="rh_${esc(m.id)}" class="input mono" style="width:112px" value="${esc(target)}" placeholder="RCON Host">
+        <input id="rp_${esc(m.id)}" class="input mono" style="width:74px" type="number" value="25575">
+        <input id="rw_${esc(m.id)}" class="input mono" style="width:105px" type="password" placeholder="Password">
+        <input id="rc_${esc(m.id)}" class="input mono" style="flex:1;min-width:110px" placeholder="list">
+        <button class="btn btn-sm" onclick="sendRcon('${esc(m.id)}')">RCON</button>
+      </div>
+      <div id="ro_${esc(m.id)}" class="terminal-box hidden" style="margin-top:8px;max-height:110px"></div>
+    </div>`;
+  }
+  grid.innerHTML = html;
+}
+
+async function sendRcon(id) {
+  const out = document.getElementById('ro_' + id);
+  out.classList.remove('hidden');
+  out.textContent = 'Running...';
+  const r = await apiFetch('/api/minecraft/rcon', {
+    method: 'POST',
+    body: JSON.stringify({
+      host: document.getElementById('rh_' + id).value.trim(),
+      port: parseInt(document.getElementById('rp_' + id).value, 10),
+      password: document.getElementById('rw_' + id).value,
+      command: document.getElementById('rc_' + id).value.trim()
+    })
+  });
+  const d = await r.json().catch(() => ({ output: 'Error' }));
+  out.textContent = d.output || 'Done';
+}
+
+async function runManualProbe() {
+  const host = document.getElementById('probeHost').value.trim();
+  const port = parseInt(document.getElementById('probePort').value, 10);
+  const out = document.getElementById('probeOut');
+  out.classList.remove('hidden');
+  out.textContent = 'Probing...';
+  const r = await apiFetch(`/api/minecraft/status?host=${encodeURIComponent(host)}&port=${port}`);
+  const d = await r.json();
+  out.textContent = d.online
+    ? `ONLINE (${d.edition}) | ${d.version_name} (Proto ${d.protocol_version}) | ${d.online_players}/${d.max_players} players | ${d.latency_ms}ms\nMOTD: ${d.motd_clean || d.motd}`
+    : `OFFLINE or unreachable at ${host}:${port}`;
+}
+
+/* Logs, Doctor & CLI */
+async function loadLogsTab() {
+  const src = document.getElementById('logSource').value;
+  const lvl = document.getElementById('logLevel').value;
+  if (src === 'audit') {
+    const r = await apiFetch('/api/audit');
+    const items = r.ok ? await r.json() : [];
+    logsBuffer = items.map(a => `[${new Date(a.created_at*1000).toISOString()}] [${a.actor}] [${a.action}] target=${a.target} | ${a.detail}`);
+  } else if (src.startsWith('node:')) {
+    const [, nodeId, nodeSrc] = src.split(':');
+    document.getElementById('logsTerminal').textContent = `Fetching ${nodeSrc} logs from ${nodeId} over WireGuard...`;
+    const r = await apiFetch(`/api/nodes/${encodeURIComponent(nodeId)}/command`, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'fetch_logs', source: nodeSrc, lines: 200 })
+    });
+    const d = r.ok ? await r.json() : { output: 'Failed to fetch remote node logs.' };
+    logsBuffer = (d.output || 'No logs available.').split(/\r?\n/);
+  } else {
+    const r = await apiFetch(`/api/logs?source=${encodeURIComponent(src)}&level=${encodeURIComponent(lvl)}&limit=300`);
+    const items = r.ok ? await r.json() : [];
+    logsBuffer = items.map(l => `[${l.timestamp}] [${l.source}] [${l.level}] ${l.message}`);
+  }
+  renderLogsBuffer();
+}
+
+function renderLogsBuffer() {
+  const q = document.getElementById('logSearch').value.trim().toLowerCase();
+  const rows = q ? logsBuffer.filter(line => line.toLowerCase().includes(q)) : logsBuffer;
+  const box = document.getElementById('logsTerminal');
+  box.textContent = rows.length ? rows.join('\n') : 'No matching log entries.';
+  box.scrollTop = box.scrollHeight;
+}
+
+function exportLogs() {
+  const blob = new Blob([document.getElementById('logsTerminal').textContent], { type: 'text/plain' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `wirenet_${document.getElementById('logSource').value}_${Date.now()}.log`;
+  a.click();
+}
+
+async function runDoctor() {
+  const r = await apiFetch('/api/doctor');
+  if (!r.ok) return;
+  const rep = await r.json();
+  document.getElementById('docSummary').textContent = `${rep.os_name} (${rep.role}) — ${rep.pass_count} PASS, ${rep.warn_count} WARN, ${rep.fail_count} FAIL`;
+  document.getElementById('docBody').innerHTML = (rep.checks || []).map(c => {
+    const cls = c.status === 'PASS' ? 'ok' : (c.status === 'WARN' ? 'warn' : 'err');
+    return `<tr><td>${esc(c.name)}</td><td><span class="pill ${cls} mono">${esc(c.status)}</span></td><td class="mono" style="font-size:12px">${esc(c.detail)}</td></tr>`;
+  }).join('');
+}
+
+function runCli(cmd) { document.getElementById('cliInput').value = cmd; submitCli(); }
+async function submitCli() {
+  const inp = document.getElementById('cliInput');
+  const cmd = inp.value.trim(); if (!cmd) return;
+  inp.value = '';
+  const box = document.getElementById('cliOut');
+  box.textContent += `\nwirenet@gateway:~$ ${cmd}\n`;
+  document.getElementById('cliTimer').textContent = 'Running...';
+  const r = await apiFetch('/api/commands/exec', { method: 'POST', body: JSON.stringify({ command: cmd }) });
+  const d = await r.json().catch(() => ({ output: 'Error', duration_ms: 0 }));
+  document.getElementById('cliTimer').textContent = `${d.duration_ms}ms`;
+  box.textContent += `${d.output}\n`;
+  box.scrollTop = box.scrollHeight;
+}
+
+async function runSniff() {
+  const box = document.getElementById('cliOut');
+  box.textContent += '\nwirenet@gateway:~$ tcpdump -c 20 -nn -i wg0\n';
+  const r = await apiFetch('/api/packets/sniff');
+  const pkts = r.ok ? await r.json() : [];
+  box.textContent += pkts.length ? pkts.join('\n') + '\n' : 'No packets captured during 2s sample.\n';
+  box.scrollTop = box.scrollHeight;
+}
+
+/* Security & Access */
+let latestSessions = [];
+async function loadAccessSessions() {
+  const r = await apiFetch('/api/auth/sessions');
+  if (!r.ok) return;
+  latestSessions = await r.json();
+  renderSessionsTable();
+}
+
+function renderSessionsTable() {
+  const tb = document.getElementById('sessionsBody');
+  if (!tb) return;
+  const q = (document.getElementById('sessSearch')?.value || '').trim().toLowerCase();
+  const rows = q
+    ? latestSessions.filter(s => `${s.token_prefix} ${s.username} ${s.remote_ip} ${s.user_agent}`.toLowerCase().includes(q))
+    : latestSessions;
+  tb.innerHTML = rows.length === 0
+    ? '<tr><td colspan="6" class="muted">No browser cookie sessions match filter.</td></tr>'
+    : rows.map(s => `
+      <tr>
+        <td class="mono">${esc(s.token_prefix)}...</td>
+        <td class="mono">${esc(s.username)}</td>
+        <td class="mono">${esc(s.remote_ip)}</td>
+        <td style="font-size:12px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.user_agent)}</td>
+        <td class="mono" style="font-size:12px">${new Date(s.created_at*1000).toLocaleString()}</td>
+        <td class="mono" style="font-size:12px">${new Date(s.expires_at*1000).toLocaleString()}</td>
+      </tr>`).join('');
+}
+
+async function saveOperatorPassword() {
+  const username = document.getElementById('secUser').value.trim();
+  const password = document.getElementById('secPass').value;
+  const allowTok = document.getElementById('togTokWebEnabled').checked;
+  const r = await apiFetch('/api/auth/password', {
+    method: 'POST',
+    body: JSON.stringify({ username, password, enabled: true, allow_token_web_login: allowTok })
+  });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  const data = await r.json();
+  document.getElementById('secPass').value = '';
+  data.configured_username = username;
+  applyAuthGateUi(data);
+  showToast('Operator password saved & enabled cleanly', true);
+}
+
+async function toggleAuthPolicy() {
+  const togPwd = document.getElementById('togPwdEnabled');
+  const togTok = document.getElementById('togTokWebEnabled');
+  const r = await apiFetch('/api/auth/password', {
+    method: 'POST',
+    body: JSON.stringify({ enabled: togPwd.checked, allow_token_web_login: togTok.checked })
+  });
+  if (!r.ok) {
+    showToast(await errMsg(r), false);
+    togPwd.checked = authPolicyState.password_login_enabled;
+    togTok.checked = authPolicyState.allow_token_web_login;
+    return;
+  }
+  const data = await r.json();
+  applyAuthGateUi(data);
+  showToast('Login policy updated cleanly', true);
+}
+
+function clearOperatorPassword() {
+  confirmActionCard({
+    title: 'Remove Operator Password',
+    message: 'Delete stored operator credentials and revert web sign-in to Dashboard Token only?',
+    details: [{ k: 'Web Auth Mode', v: 'Dashboard Token Only' }],
+    confirmText: 'Remove Password',
+    danger: true,
+    onConfirm: async () => {
+      const r = await apiFetch('/api/auth/password', { method: 'POST', body: JSON.stringify({ username: 'admin', password: '' }) });
+      if (!r.ok) { showToast(await errMsg(r), false); return; }
+      const data = await r.json();
+      applyAuthGateUi(data);
+      showToast('Saved password removed; web login reverted to Dashboard Token only', true);
+    }
+  });
+}
+
+function rotateMasterToken() {
+  confirmActionCard({
+    title: 'Rotate 256-Bit Master Token',
+    message: 'Generate a new cryptographic token on disk? Existing API callers using the old token will fail immediately.',
+    details: [{ k: 'Token File', v: '/etc/wirenet/dashboard.token' }],
+    confirmText: 'Rotate Token Now',
+    danger: true,
+    onConfirm: async () => {
+      const r = await apiFetch('/api/auth/rotate-token', { method: 'POST', body: '{}' });
+      if (!r.ok) { showToast(await errMsg(r), false); return; }
+      const d = await r.json();
+      const box = document.getElementById('rotatedTokenBox');
+      box.textContent = `NEW MASTER TOKEN (save immediately):\n${d.token}`;
+      box.classList.remove('hidden');
+      showToast('Master token rotated and persisted', true);
+    }
+  });
+}
+
+async function revokeAllSessions() {
+  const r = await apiFetch('/api/auth/revoke-all', { method: 'POST', body: '{}' });
+  if (r.ok) {
+    showToast('All browser sessions revoked. Sign in again.', true);
+    setTimeout(() => showLoginGate('All sessions revoked.'), 800);
+  }
+}
+
+checkSession();
+</script>
+</body>
+</html>

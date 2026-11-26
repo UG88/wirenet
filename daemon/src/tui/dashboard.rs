@@ -1,5 +1,7 @@
+use crate::config::DEFAULT_DATABASE_PATH;
+use crate::controller::Store;
 use crate::net::telemetry::TelemetryCollector;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
     execute,
@@ -13,13 +15,18 @@ use ratatui::{
     widgets::{Block, Borders, Gauge, List, ListItem, Paragraph, Row, Sparkline, Table},
     Terminal,
 };
-use std::io;
+use std::io::{self, IsTerminal};
+use std::path::Path;
 use std::time::Duration;
 
 pub struct TuiDashboard;
 
 impl TuiDashboard {
     pub fn run() -> Result<()> {
+        if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
+            bail!("interactive TUI requires a terminal (TTY); run `wirenet status` or `wirenet --help` instead");
+        }
+
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -28,25 +35,50 @@ impl TuiDashboard {
 
         let res = Self::run_app(&mut terminal);
 
-        disable_raw_mode()?;
-        execute!(
+        let _ = disable_raw_mode();
+        let _ = execute!(
             terminal.backend_mut(),
             LeaveAlternateScreen,
             DisableMouseCapture
-        )?;
-        terminal.show_cursor()?;
+        );
+        let _ = terminal.show_cursor();
 
         res
     }
 
     fn run_app<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) -> Result<()> {
         let mut collector = TelemetryCollector::new("wg0");
+        let db_path = Path::new(DEFAULT_DATABASE_PATH);
 
         loop {
-            // Collect real kernel telemetry strictly on tunnel wg0
-            let tele = collector.collect(&[]);
-            let elapsed = tele.uptime_seconds;
+            let (tracked_ports, shield_cfg, summary_line) = if db_path.exists() {
+                Store::open(db_path)
+                    .ok()
+                    .and_then(|s| s.state().ok())
+                    .map(|st| {
+                        let ports: Vec<u16> = st
+                            .mappings
+                            .iter()
+                            .filter(|m| m.enabled)
+                            .map(|m| m.public_port)
+                            .collect();
+                        let online_nodes = st.node_heartbeats.iter().filter(|h| h.online).count();
+                        let info = format!(
+                            "Nodes: {}/{} online | Mappings: {} | Bans: {}",
+                            online_nodes,
+                            st.nodes.len(),
+                            st.mappings.len(),
+                            st.bans.len()
+                        );
+                        (ports, Some(st.shield_mode), info)
+                    })
+                    .unwrap_or_else(|| (Vec::new(), None, "Desired state DB empty".to_string()))
+            } else {
+                (Vec::new(), None, "Standalone / Node telemetry".to_string())
+            };
 
+            let tele = collector.collect(&tracked_ports, shield_cfg.as_deref());
+            let elapsed = tele.uptime_seconds;
             let packet_data: Vec<u64> = tele.traffic_history.clone();
 
             terminal.draw(|f| {
@@ -56,64 +88,46 @@ impl TuiDashboard {
                     .margin(1)
                     .constraints([
                         Constraint::Length(4), // Header
-                        Constraint::Length(4), // Live Real Throughput Graph
-                        Constraint::Length(5), // Protection Telemetry
-                        Constraint::Length(7), // Active Player Client IPs Table
-                        Constraint::Min(5),    // Real-Time IP Connection Stream
-                        Constraint::Length(3), // Footer
+                        Constraint::Length(4), // Throughput Sparkline + Gauge
+                        Constraint::Length(5), // Protection & Kernel Counters
+                        Constraint::Length(7), // Live Connected Real Player IPs
+                        Constraint::Min(5),    // Packet Event Log
+                        Constraint::Length(2), // Footer
                     ])
                     .split(size);
 
-                // 1. Header Block
-                let status_style = if tele.status == "ONLINE" {
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-                };
-
-                let status_text = if tele.status == "ONLINE" {
-                    "● LIVE KERNEL LINK (100% Online)"
-                } else {
-                    "● TUNNEL OFFLINE"
+                let status_style = match tele.status.as_str() {
+                    "ONLINE" => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                    "DEGRADED" => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    _ => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                 };
 
                 let title = Paragraph::new(vec![
                     Line::from(vec![
                         Span::styled(
-                            " 🌐 WireNet ",
-                            Style::default()
-                                .fg(Color::Cyan)
-                                .add_modifier(Modifier::BOLD),
+                            " WireNet ",
+                            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                         ),
-                        Span::raw("── Real-Time Packet & Real IP Monitor (Rust Engine)"),
+                        Span::raw(format!("── {} ({summary_line})", tele.os_name)),
                     ]),
                     Line::from(vec![
-                        Span::styled(" Status: ", Style::default().fg(Color::Gray)),
-                        Span::styled(status_text, status_style),
+                        Span::styled(" Link: ", Style::default().fg(Color::Gray)),
+                        Span::styled(format!("● {}", tele.status), status_style),
                         Span::styled(
                             format!(
-                                "  │  Uptime: {:02}:{:02}:{:02}  │  Active Player Connections: {}",
+                                "  │  Uptime: {:02}:{:02}:{:02}  │  Active Players: {}",
                                 elapsed / 3600,
                                 (elapsed % 3600) / 60,
                                 elapsed % 60,
                                 tele.active_players.len()
                             ),
-                            Style::default()
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
                         ),
                     ]),
                 ])
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" WireNet Live Engine "),
-                );
+                .block(Block::default().borders(Borders::ALL).title(" WireNet Live Engine "));
                 f.render_widget(title, chunks[0]);
 
-                // 2. Live Packet Throughput Sparkline & Gauge
                 let sub_chunks = Layout::default()
                     .direction(Direction::Horizontal)
                     .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
@@ -122,8 +136,8 @@ impl TuiDashboard {
                 let max_scale = (*packet_data.iter().max().unwrap_or(&10)).max(20);
                 let sparkline = Sparkline::default()
                     .block(Block::default().borders(Borders::ALL).title(format!(
-                        " Live Traffic: {} pkts/sec (Total: {}) ",
-                        tele.interface.current_pps, tele.interface.total_packets
+                        " {} Throughput: {} pkts/s (Total: {}) ",
+                        tele.interface.name, tele.interface.current_pps, tele.interface.total_packets
                     )))
                     .style(Style::default().fg(if tele.interface.current_pps > 0 {
                         Color::Green
@@ -135,56 +149,44 @@ impl TuiDashboard {
                 f.render_widget(sparkline, sub_chunks[0]);
 
                 let gauge = Gauge::default()
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .title(" Tunnel Load Capacity "),
-                    )
+                    .block(Block::default().borders(Borders::ALL).title(" Tunnel Load "))
                     .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray))
                     .percent(tele.interface.load_percentage);
                 f.render_widget(gauge, sub_chunks[1]);
 
-                // 3. Protection Telemetry Stats
+                let fw = &tele.firewall;
                 let stats = Paragraph::new(vec![
                     Line::from(vec![
-                        Span::styled(
-                            " 🛡️  Shield Mode        : ",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Span::styled(
-                            &tele.protection.shield_mode,
-                            Style::default().fg(Color::Green),
-                        ),
+                        Span::styled(" Shield     : ", Style::default().fg(Color::Yellow)),
+                        Span::styled(&tele.protection.shield_mode, Style::default().fg(Color::Green)),
                     ]),
                     Line::from(vec![
-                        Span::styled(
-                            " 🔒  Tunnel Interface   : ",
-                            Style::default().fg(Color::Yellow),
-                        ),
+                        Span::styled(" Kernel NFT : ", Style::default().fg(Color::Yellow)),
                         Span::styled(
                             format!(
-                                "{} Kernel Fastpath (Conntrack: {} states)",
-                                tele.interface.name, tele.protection.conntrack_count
+                                "accept={} | drop(ban={} rate={} inv={} unmap={} direct={}) | ct={}",
+                                fw.accepted_packets,
+                                fw.dropped_banned_packets,
+                                fw.dropped_ratelimit_packets,
+                                fw.dropped_invalid_packets,
+                                fw.dropped_unmapped_packets,
+                                fw.dropped_direct_node_packets,
+                                tele.protection.conntrack_count
                             ),
                             Style::default().fg(Color::Cyan),
                         ),
                     ]),
                 ])
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Live Protection Status "),
-                );
+                .block(Block::default().borders(Borders::ALL).title(" Kernel Firewall & DDoS Shield "));
                 f.render_widget(stats, chunks[2]);
 
-                // 4. Live Active Player Client IPs Table (100% Real IPs)
                 let rows: Vec<Row> = if tele.active_players.is_empty() {
                     vec![Row::new(vec![
-                        format!("Waiting for incoming packets on {}...", tele.interface.name),
+                        format!("Listening on {} kernel fastpath...", tele.interface.name),
                         "-".to_string(),
-                        "Mapped Ports".to_string(),
-                        "TCP / UDP".to_string(),
-                        "● LISTENING ON FASTPATH".to_string(),
+                        "-".to_string(),
+                        "TCP/UDP".to_string(),
+                        "IDLE".to_string(),
                     ])
                     .style(Style::default().fg(Color::DarkGray))]
                 } else {
@@ -206,11 +208,11 @@ impl TuiDashboard {
                 let table = Table::new(
                     rows,
                     [
-                        Constraint::Percentage(30), // Player IP
-                        Constraint::Percentage(15), // Source Port
-                        Constraint::Percentage(15), // Game Port
-                        Constraint::Percentage(15), // Protocol
-                        Constraint::Percentage(25), // State
+                        Constraint::Percentage(30),
+                        Constraint::Percentage(15),
+                        Constraint::Percentage(15),
+                        Constraint::Percentage(15),
+                        Constraint::Percentage(25),
                     ],
                 )
                 .header(
@@ -219,45 +221,34 @@ impl TuiDashboard {
                         "Src Port",
                         "Game Port",
                         "Protocol",
-                        "Live Connection State",
+                        "State",
                     ])
-                    .style(
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
+                    .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                 )
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(" Live Connected Player IPs (100% Real IP Stream) "),
+                        .title(" Live Connected Player IPs (Zero-Proxy Real IP) "),
                 );
                 f.render_widget(table, chunks[3]);
 
-                // 5. Real-Time Packet & IP Event Log
                 let log_items: Vec<ListItem> = if tele.packet_events.is_empty() {
                     vec![ListItem::new(Line::from(Span::styled(
-                        "  ▶ [SYSTEM] WireNet Real-Time Packet Sniffer Active on wg0",
+                        "  > Waiting for connection events on kernel fastpath...",
                         Style::default().fg(Color::DarkGray),
                     )))]
                 } else {
                     tele.packet_events
                         .iter()
+                        .rev()
                         .map(|ev| {
-                            let style = if ev.event_type == "CONNECTED" {
-                                Style::default()
-                                    .fg(Color::Green)
-                                    .add_modifier(Modifier::BOLD)
-                            } else if ev.event_type == "TRAFFIC" {
-                                Style::default().fg(Color::Cyan)
-                            } else {
-                                Style::default().fg(Color::Yellow)
+                            let style = match ev.event_type.as_str() {
+                                "CONNECTED" => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                                "TRAFFIC" => Style::default().fg(Color::Cyan),
+                                _ => Style::default().fg(Color::Yellow),
                             };
                             ListItem::new(Line::from(vec![
-                                Span::styled(
-                                    format!("  ▶ [{}] ", ev.timestamp),
-                                    Style::default().fg(Color::DarkGray),
-                                ),
+                                Span::styled(format!("  [{}] ", ev.timestamp), Style::default().fg(Color::DarkGray)),
                                 Span::styled(format!("[{}] ", ev.event_type), style),
                                 Span::styled(&ev.message, Style::default().fg(Color::White)),
                             ]))
@@ -265,28 +256,21 @@ impl TuiDashboard {
                         .collect()
                 };
 
-                let list = List::new(log_items).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Real-Time Packet & IP Event Log "),
-                );
+                let list = List::new(log_items)
+                    .block(Block::default().borders(Borders::ALL).title(" Real-Time Event Log "));
                 f.render_widget(list, chunks[4]);
 
-                // 6. Footer
-                let footer = Paragraph::new(
-                    " Press [Q] or [Esc] to exit │ Live Kernel IP & Packet Sniffer Active ",
-                )
-                .style(Style::default().fg(Color::DarkGray));
+                let footer = Paragraph::new(" [Q] / [Esc] Quit  │  [R] Refresh immediately ")
+                    .style(Style::default().fg(Color::DarkGray));
                 f.render_widget(footer, chunks[5]);
             })?;
 
             if event::poll(Duration::from_millis(500))? {
                 if let Event::Key(key) = event::read()? {
-                    if key.code == KeyCode::Char('q')
-                        || key.code == KeyCode::Char('Q')
-                        || key.code == KeyCode::Esc
-                    {
-                        return Ok(());
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return Ok(()),
+                        KeyCode::Char('r') | KeyCode::Char('R') => continue,
+                        _ => {}
                     }
                 }
             }

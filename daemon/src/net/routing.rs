@@ -1,61 +1,74 @@
+use super::sys::{run_checked, run_output, validate_iface, validate_ipv4};
 use anyhow::{bail, Context, Result};
-use std::process::Command;
 
 pub struct PolicyRoutingManager;
 
 impl PolicyRoutingManager {
-    /// Enables IPv4 kernel forwarding required for packet transit
+    /// Enables IPv4 kernel forwarding required for packet transit.
     pub fn enable_ip_forwarding() -> Result<()> {
-        let _ = Command::new("sysctl")
-            .args(["-w", "net.ipv4.ip_forward=1"])
-            .output();
-        let _ = Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.all.forwarding=1"])
-            .output();
+        run_checked("sysctl", &["-w", "net.ipv4.ip_forward=1"])?;
+        run_checked("sysctl", &["-w", "net.ipv4.conf.all.forwarding=1"])?;
         Ok(())
     }
 
-    /// Sets reverse path filtering mode (e.g. 0=disabled, 2=loose)
+    /// Sets reverse path filtering mode (0 = disabled, 1 = strict, 2 = loose).
     pub fn set_rp_filter(iface: &str, mode: u8) -> Result<()> {
-        let key = format!("net.ipv4.conf.{}.rp_filter", iface);
-        let val = mode.to_string();
-        let out = Command::new("sysctl")
-            .args(["-w", &format!("{}={}", key, val)])
-            .output()
-            .with_context(|| format!("setting sysctl {}={}", key, val))?;
-
-        if !out.status.success() {
-            bail!(
-                "failed setting rp_filter: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        validate_iface(iface)?;
+        if mode > 2 {
+            bail!("rp_filter mode must be 0, 1, or 2 (got {mode})");
         }
+        let arg = format!("net.ipv4.conf.{iface}.rp_filter={mode}");
+        run_checked("sysctl", &["-w", &arg]).with_context(|| format!("setting {arg}"))?;
         Ok(())
     }
 
-    /// Checks if a policy routing rule exists for the given fwmark and table
-    pub fn rule_exists(table_id: u32, mark: u32) -> bool {
-        let out = Command::new("ip").args(["rule", "show"]).output();
-        if let Ok(res) = out {
-            let s = String::from_utf8_lossy(&res.stdout);
-            let mark_hex = format!("{:#x}", mark);
-            let mark_dec = format!("{}", mark);
-            let table_str = format!("{}", table_id);
-
-            for line in s.lines() {
-                if (line.contains(&format!("fwmark {}", mark_hex))
-                    || line.contains(&format!("fwmark {}", mark_dec)))
-                    && (line.contains(&format!("lookup {}", table_str))
-                        || line.contains(&format!("table {}", table_str)))
-                {
-                    return true;
-                }
-            }
-        }
-        false
+    /// Enables conntrack byte/packet accounting so live telemetry shows real byte counts.
+    pub fn enable_conntrack_accounting() {
+        let _ = run_output("sysctl", &["-w", "net.netfilter.nf_conntrack_acct=1"]);
     }
 
-    /// Installs table 100 default route and fwmark 0x1 policy rule for reply routing
+    /// Checks whether a policy routing rule exists for the given fwmark and routing table.
+    pub fn rule_exists(table_id: u32, mark: u32) -> bool {
+        let Ok(out) = run_output("ip", &["rule", "show"]) else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let mark_hex = format!("{mark:#x}");
+        let mark_dec = format!("{mark}");
+        let table_str = format!("{table_id}");
+
+        s.lines().any(|line| {
+            let has_mark = line.contains(&format!("fwmark {mark_hex}"))
+                || line.contains(&format!("fwmark {mark_dec}"));
+            let has_table = line.contains(&format!("lookup {table_str}"))
+                || line.contains(&format!("table {table_str}"));
+            has_mark && has_table
+        })
+    }
+
+    /// Verifies that both the fwmark policy rule and policy table default route are present.
+    pub fn verify_policy_routing(table_id: u32, mark: u32, dev: &str) -> Result<String> {
+        validate_iface(dev)?;
+        if !Self::rule_exists(table_id, mark) {
+            bail!("ip rule for fwmark {mark:#x} -> table {table_id} is missing");
+        }
+        let table_str = table_id.to_string();
+        let routes = run_checked("ip", &["route", "show", "table", &table_str])?;
+        if !routes
+            .lines()
+            .any(|l| l.contains("default") && l.contains(dev))
+        {
+            bail!("table {table_id} has no default route via dev {dev}");
+        }
+        Ok(format!(
+            "fwmark {mark:#x} -> table {table_id} (default dev {dev})"
+        ))
+    }
+
+    /// Installs table `table_id` default route and `fwmark` policy rule for symmetric return routing.
     pub fn setup_node_policy_routing(
         table_id: u32,
         mark: u32,
@@ -63,14 +76,36 @@ impl PolicyRoutingManager {
         dev: &str,
         gateway_ip: Option<&str>,
     ) -> Result<()> {
-        Self::enable_ip_forwarding()?;
+        validate_iface(dev)?;
+        if let Some(gw) = gateway_ip {
+            validate_ipv4(gw)?;
+        }
 
-        // Ensure loose or disabled reverse path filtering on wireguard interface
+        Self::enable_ip_forwarding()?;
+        Self::enable_conntrack_accounting();
+
+        // Loose rp_filter globally + disabled strictly on tunnel device for asymmetric ingress/egress.
         let _ = Self::set_rp_filter("all", 2);
         let _ = Self::set_rp_filter("default", 2);
-        let _ = Self::set_rp_filter(dev, 0);
+        Self::set_rp_filter(dev, 0)?;
+        // Allow DNAT to 127.0.0.1 for host-networked Minecraft containers without martian drops.
+        let _ = run_output(
+            "sysctl",
+            &["-w", &format!("net.ipv4.conf.{dev}.route_localnet=1")],
+        );
 
-        // 1. Add route in designated routing table
+        let table_str = table_id.to_string();
+        if let Some(gw) = gateway_ip {
+            let gw_cidr = format!("{gw}/32");
+            run_checked("ip", &["route", "replace", &gw_cidr, "dev", dev])?;
+            run_checked(
+                "ip",
+                &[
+                    "route", "replace", &gw_cidr, "dev", dev, "table", &table_str,
+                ],
+            )?;
+        }
+
         let mut route_args = vec!["route", "replace", "default"];
         if let Some(gw) = gateway_ip {
             route_args.push("via");
@@ -78,65 +113,42 @@ impl PolicyRoutingManager {
         }
         route_args.push("dev");
         route_args.push(dev);
-
-        let table_str = table_id.to_string();
         route_args.push("table");
         route_args.push(&table_str);
 
-        let route_out = Command::new("ip")
-            .args(&route_args)
-            .output()
-            .with_context(|| format!("adding default route via {} to table {}", dev, table_id))?;
+        run_checked("ip", &route_args)?;
 
-        if !route_out.status.success() {
-            bail!(
-                "failed adding default route to table {}: {}",
-                table_id,
-                String::from_utf8_lossy(&route_out.stderr)
-            );
-        }
-
-        // 2. Add ip rule idempotently
         if !Self::rule_exists(table_id, mark) {
-            let mark_hex = format!("{:#x}", mark);
+            let mark_hex = format!("{mark:#x}");
             let pref_str = pref.to_string();
-            let rule_out = Command::new("ip")
-                .args([
+            run_checked(
+                "ip",
+                &[
                     "rule", "add", "fwmark", &mark_hex, "table", &table_str, "pref", &pref_str,
-                ])
-                .output()
-                .with_context(|| {
-                    format!("adding ip rule for fwmark {} table {}", mark_hex, table_id)
-                })?;
-
-            if !rule_out.status.success() {
-                bail!(
-                    "failed adding ip rule: {}",
-                    String::from_utf8_lossy(&rule_out.stderr)
-                );
-            }
+                ],
+            )?;
         }
 
         Ok(())
     }
 
-    /// Removes policy routing table and matching fwmark rule
+    /// Removes WireNet's policy routing table and matching fwmark rules.
     pub fn teardown_node_policy_routing(table_id: u32, mark: u32) -> Result<()> {
         let table_str = table_id.to_string();
-        let _ = Command::new("ip")
-            .args(["route", "flush", "table", &table_str])
-            .output();
+        let _ = run_output("ip", &["route", "flush", "table", &table_str]);
 
         while Self::rule_exists(table_id, mark) {
-            let mark_hex = format!("{:#x}", mark);
-            let res = Command::new("ip")
-                .args(["rule", "del", "fwmark", &mark_hex, "table", &table_str])
-                .output();
-            if res.is_err() || !res.unwrap().status.success() {
+            let mark_hex = format!("{mark:#x}");
+            let Ok(out) = run_output(
+                "ip",
+                &["rule", "del", "fwmark", &mark_hex, "table", &table_str],
+            ) else {
+                break;
+            };
+            if !out.status.success() {
                 break;
             }
         }
-
         Ok(())
     }
 }

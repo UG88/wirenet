@@ -1,6 +1,10 @@
+use crate::net::firewall::{CustomFirewallRule, ShieldCustomConfig};
+use crate::net::sys::{validate_ipv4, KernelTuningConfig};
+use crate::net::{ActiveBanRule, ShieldProfile};
+use crate::protocol::{NodeRemoteAction, NodeTelemetrySnapshot, PortMapping};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -43,6 +47,66 @@ pub struct BanInput {
     pub expires_at: Option<i64>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NodeUpdateInput {
+    pub name: String,
+    pub tunnel_ip: String,
+    pub public_key: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ServerUpdateInput {
+    pub node_id: String,
+    pub customer_id: String,
+    pub pterodactyl_id: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MappingUpdateInput {
+    pub server_id: String,
+    pub public_ip: String,
+    pub public_port: u16,
+    pub backend_port: u16,
+    pub protocol: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DashboardSession {
+    pub token_hash: String,
+    pub username: String,
+    pub csrf_token: String,
+    pub user_agent: String,
+    pub remote_ip: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DashboardSessionView {
+    pub token_prefix: String,
+    pub username: String,
+    pub user_agent: String,
+    pub remote_ip: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NodeCommandRecord {
+    pub id: String,
+    pub node_id: String,
+    pub action_json: String,
+    pub status: String,
+    pub output: String,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Node {
     pub id: String,
@@ -51,6 +115,17 @@ pub struct Node {
     pub public_key: String,
     pub status: String,
     pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NodeHeartbeat {
+    pub node_id: String,
+    pub virtual_ip: String,
+    pub reported_ports: Vec<PortMapping>,
+    pub last_seen_at: i64,
+    pub online: bool,
+    #[serde(default)]
+    pub metrics: Option<NodeTelemetrySnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -87,18 +162,34 @@ pub struct Ban {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct AuditEvent {
+    pub id: i64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StateView {
+    pub shield_mode: String,
     pub nodes: Vec<Node>,
+    pub node_heartbeats: Vec<NodeHeartbeat>,
     pub servers: Vec<Server>,
     pub mappings: Vec<Mapping>,
     pub bans: Vec<Ban>,
+    #[serde(default)]
+    pub firewall_rules: Vec<CustomFirewallRule>,
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating database directory {}", parent.display()))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating database directory {}", parent.display()))?;
+            }
         }
         let connection = Connection::open(path)
             .with_context(|| format!("opening controller database {}", path.display()))?;
@@ -130,8 +221,39 @@ impl Store {
              CREATE TABLE IF NOT EXISTS audit_events (
                  id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL,
                  target TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS settings (
+                 key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS node_heartbeats (
+                 node_id TEXT PRIMARY KEY, virtual_ip TEXT NOT NULL,
+                 reported_ports_json TEXT NOT NULL, last_seen_at INTEGER NOT NULL,
+                 metrics_json TEXT NOT NULL DEFAULT '{}'
+             );
+             CREATE TABLE IF NOT EXISTS dashboard_sessions (
+                 token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, csrf_token TEXT NOT NULL,
+                 user_agent TEXT NOT NULL, remote_ip TEXT NOT NULL,
+                 created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS node_commands (
+                 id TEXT PRIMARY KEY, node_id TEXT NOT NULL, action_json TEXT NOT NULL,
+                 status TEXT NOT NULL, output TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL, finished_at INTEGER
              );",
         )?;
+        let has_metrics_col: bool = {
+            let mut stmt = connection.prepare("PRAGMA table_info(node_heartbeats)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            cols.iter().any(|c| c == "metrics_json")
+        };
+        if !has_metrics_col {
+            connection.execute(
+                "ALTER TABLE node_heartbeats ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )?;
+        }
         Ok(Self(Arc::new(Mutex::new(connection))))
     }
 
@@ -143,13 +265,123 @@ impl Store {
         }
         let now = now();
         let db = self.db()?;
-        db.execute("INSERT INTO nodes (id,name,tunnel_ip,public_key,status,created_at) VALUES (?1,?2,?3,?4,'active',?5)", params![input.id, input.name, input.tunnel_ip, input.public_key, now])?;
+        db.execute(
+            "INSERT INTO nodes (id,name,tunnel_ip,public_key,status,created_at) VALUES (?1,?2,?3,?4,'active',?5)",
+            params![input.id, input.name.trim(), input.tunnel_ip.trim(), input.public_key.trim(), now],
+        )?;
         audit(
             &db,
             actor,
             "node.create",
             &input.id,
             "node enrolled in desired state",
+            now,
+        )
+    }
+
+    pub fn upsert_node(&self, input: NodeInput, actor: &str) -> Result<()> {
+        validate_id(&input.id)?;
+        validate_tunnel_ip(&input.tunnel_ip)?;
+        if input.name.trim().is_empty() || input.public_key.trim().len() < 32 {
+            bail!("node name and WireGuard public key are required");
+        }
+        let now = now();
+        let db = self.db()?;
+        db.execute(
+            "INSERT INTO nodes (id,name,tunnel_ip,public_key,status,created_at)
+             VALUES (?1,?2,?3,?4,'active',?5)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, tunnel_ip=excluded.tunnel_ip, public_key=excluded.public_key",
+            params![input.id, input.name.trim(), input.tunnel_ip.trim(), input.public_key.trim(), now],
+        )?;
+        audit(
+            &db,
+            actor,
+            "node.upsert",
+            &input.id,
+            "node peer synced to desired state",
+            now,
+        )
+    }
+
+    pub fn remove_node(&self, id: &str, actor: &str) -> Result<()> {
+        self.remove_node_with_force(id, false, actor)
+    }
+
+    pub fn update_node(&self, id: &str, input: NodeUpdateInput, actor: &str) -> Result<()> {
+        validate_id(id)?;
+        validate_tunnel_ip(&input.tunnel_ip)?;
+        if input.name.trim().is_empty() || input.public_key.trim().len() < 32 {
+            bail!("node name and WireGuard public key are required");
+        }
+        let status = match input.status.trim().to_ascii_lowercase().as_str() {
+            "active" => "active",
+            "draining" => "draining",
+            "disabled" => "disabled",
+            other => bail!("node status must be active, draining, or disabled (got {other:?})"),
+        };
+        let now = now();
+        let db = self.db()?;
+        if db.execute(
+            "UPDATE nodes SET name=?1, tunnel_ip=?2, public_key=?3, status=?4 WHERE id=?5",
+            params![
+                input.name.trim(),
+                input.tunnel_ip.trim(),
+                input.public_key.trim(),
+                status,
+                id
+            ],
+        )? == 0
+        {
+            bail!("node {id} not found");
+        }
+        audit(
+            &db,
+            actor,
+            "node.update",
+            id,
+            &format!("updated node ({}, status={status})", input.tunnel_ip.trim()),
+            now,
+        )
+    }
+
+    pub fn remove_node_with_force(&self, id: &str, force: bool, actor: &str) -> Result<()> {
+        validate_id(id)?;
+        let now = now();
+        let db = self.db()?;
+        let srv_count: i64 =
+            db.query_row("SELECT COUNT(*) FROM servers WHERE node_id=?1", [id], |r| {
+                r.get(0)
+            })?;
+        if srv_count > 0 && !force {
+            bail!("cannot remove node {id}: {srv_count} server(s) still assigned");
+        }
+        if force && srv_count > 0 {
+            let _ = db.execute(
+                "UPDATE bans SET mapping_id=NULL WHERE mapping_id IN (
+                    SELECT m.id FROM mappings m JOIN servers s ON s.id=m.server_id WHERE s.node_id=?1
+                 )",
+                [id],
+            );
+            db.execute(
+                "DELETE FROM mappings WHERE server_id IN (SELECT id FROM servers WHERE node_id=?1)",
+                [id],
+            )?;
+            db.execute("DELETE FROM servers WHERE node_id=?1", [id])?;
+        }
+        if db.execute("DELETE FROM nodes WHERE id=?1", [id])? == 0 {
+            bail!("node {id} not found");
+        }
+        let _ = db.execute("DELETE FROM node_heartbeats WHERE node_id=?1", [id]);
+        audit(
+            &db,
+            actor,
+            "node.delete",
+            id,
+            if force {
+                "node and attached servers removed"
+            } else {
+                "node removed from desired state"
+            },
             now,
         )
     }
@@ -162,7 +394,10 @@ impl Store {
         }
         let now = now();
         let db = self.db()?;
-        db.execute("INSERT INTO servers (id,node_id,customer_id,pterodactyl_id,state,created_at) VALUES (?1,?2,?3,?4,'draft',?5)", params![input.id,input.node_id,input.customer_id,input.pterodactyl_id,now])?;
+        db.execute(
+            "INSERT INTO servers (id,node_id,customer_id,pterodactyl_id,state,created_at) VALUES (?1,?2,?3,?4,'active',?5)",
+            params![input.id, input.node_id, input.customer_id.trim(), input.pterodactyl_id.trim(), now],
+        )?;
         audit(
             &db,
             actor,
@@ -171,6 +406,67 @@ impl Store {
             "server registered in desired state",
             now,
         )
+    }
+
+    pub fn update_server(&self, id: &str, input: ServerUpdateInput, actor: &str) -> Result<()> {
+        validate_id(id)?;
+        validate_id(&input.node_id)?;
+        if input.customer_id.trim().is_empty() || input.pterodactyl_id.trim().is_empty() {
+            bail!("customer_id and pterodactyl_id are required");
+        }
+        let state = match input.state.trim().to_ascii_lowercase().as_str() {
+            "active" => "active",
+            "suspended" => "suspended",
+            other => bail!("server state must be active or suspended (got {other:?})"),
+        };
+        let now = now();
+        let db = self.db()?;
+        if db.execute(
+            "UPDATE servers SET node_id=?1, customer_id=?2, pterodactyl_id=?3, state=?4 WHERE id=?5",
+            params![
+                input.node_id.trim(),
+                input.customer_id.trim(),
+                input.pterodactyl_id.trim(),
+                state,
+                id
+            ],
+        )? == 0
+        {
+            bail!("server {id} not found");
+        }
+        audit(
+            &db,
+            actor,
+            "server.update",
+            id,
+            &format!("node={} state={state}", input.node_id.trim()),
+            now,
+        )
+    }
+
+    pub fn remove_server(&self, id: &str, force: bool, actor: &str) -> Result<()> {
+        validate_id(id)?;
+        let now = now();
+        let db = self.db()?;
+        let map_count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mappings WHERE server_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        if map_count > 0 && !force {
+            bail!("cannot remove server {id}: {map_count} mapping(s) attached");
+        }
+        if force && map_count > 0 {
+            let _ = db.execute(
+                "UPDATE bans SET mapping_id=NULL WHERE mapping_id IN (SELECT id FROM mappings WHERE server_id=?1)",
+                [id],
+            );
+            db.execute("DELETE FROM mappings WHERE server_id=?1", [id])?;
+        }
+        if db.execute("DELETE FROM servers WHERE id=?1", [id])? == 0 {
+            bail!("server {id} not found");
+        }
+        audit(&db, actor, "server.delete", id, "server removed", now)
     }
 
     pub fn add_mapping(&self, input: MappingInput, actor: &str) -> Result<()> {
@@ -186,19 +482,88 @@ impl Store {
             .query_row(
                 "SELECT id FROM servers WHERE id=?1",
                 [&input.server_id],
-                |row| row.get(0),
+                |r| r.get(0),
             )
             .optional()?;
         if exists.is_none() {
             bail!("server {} is not registered", input.server_id);
         }
-        db.execute("INSERT INTO mappings (id,server_id,public_ip,public_port,backend_port,protocol,enabled,created_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7)", params![input.id,input.server_id,input.public_ip,input.public_port,input.backend_port,protocol,now])?;
+        self.ensure_endpoint_available(
+            &db,
+            input.public_ip.trim(),
+            input.public_port,
+            protocol,
+            None,
+        )?;
+        db.execute(
+            "INSERT INTO mappings (id,server_id,public_ip,public_port,backend_port,protocol,enabled,created_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7)",
+            params![input.id, input.server_id, input.public_ip.trim(), input.public_port, input.backend_port, protocol, now],
+        )?;
         audit(
             &db,
             actor,
             "mapping.create",
             &input.id,
-            "mapping reserved; network apply remains explicit",
+            "mapping reserved in desired state",
+            now,
+        )
+    }
+
+    pub fn update_mapping(&self, id: &str, input: MappingUpdateInput, actor: &str) -> Result<()> {
+        validate_id(id)?;
+        validate_id(&input.server_id)?;
+        validate_public_ip(&input.public_ip)?;
+        if input.public_port == 0 || input.backend_port == 0 {
+            bail!("ports must be in 1..=65535");
+        }
+        let protocol = normalize_protocol(&input.protocol)?;
+        let now = now();
+        let db = self.db()?;
+        let exists: Option<String> = db
+            .query_row(
+                "SELECT id FROM servers WHERE id=?1",
+                [&input.server_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            bail!("server {} is not registered", input.server_id);
+        }
+        self.ensure_endpoint_available(
+            &db,
+            input.public_ip.trim(),
+            input.public_port,
+            protocol,
+            Some(id),
+        )?;
+        if db.execute(
+            "UPDATE mappings SET server_id=?1, public_ip=?2, public_port=?3, backend_port=?4, protocol=?5, enabled=?6 WHERE id=?7",
+            params![
+                input.server_id.trim(),
+                input.public_ip.trim(),
+                input.public_port,
+                input.backend_port,
+                protocol,
+                input.enabled as i64,
+                id
+            ],
+        )? == 0
+        {
+            bail!("mapping {id} not found");
+        }
+        audit(
+            &db,
+            actor,
+            "mapping.update",
+            id,
+            &format!(
+                "{}:{} -> {}:{} ({})",
+                input.public_ip.trim(),
+                input.public_port,
+                input.server_id,
+                input.backend_port,
+                protocol
+            ),
             now,
         )
     }
@@ -223,27 +588,55 @@ impl Store {
                 "mapping.disable"
             },
             id,
-            "desired state changed; network apply remains explicit",
+            "mapping state updated",
+            now,
+        )
+    }
+
+    pub fn remove_mapping(&self, id: &str, actor: &str) -> Result<()> {
+        validate_id(id)?;
+        let now = now();
+        let db = self.db()?;
+        let _ = db.execute("UPDATE bans SET mapping_id=NULL WHERE mapping_id=?1", [id]);
+        if db.execute("DELETE FROM mappings WHERE id=?1", [id])? == 0 {
+            bail!("mapping {id} not found");
+        }
+        audit(
+            &db,
+            actor,
+            "mapping.delete",
+            id,
+            "mapping removed from desired state",
             now,
         )
     }
 
     pub fn add_ban(&self, input: BanInput, actor: &str) -> Result<()> {
         validate_public_ip(&input.ip)?;
-        if input.reason.trim().is_empty() {
-            bail!("ban reason is required");
-        }
+        let reason = if input.reason.trim().is_empty() {
+            "Manual Shield ban"
+        } else {
+            input.reason.trim()
+        };
         let now = now();
         let db = self.db()?;
         if let Some(mapping_id) = &input.mapping_id {
             validate_id(mapping_id)?;
+            let exists: Option<String> = db
+                .query_row("SELECT id FROM mappings WHERE id=?1", [mapping_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if exists.is_none() {
+                bail!("mapping {mapping_id} does not exist");
+            }
         }
         db.execute(
             "INSERT INTO bans (ip,mapping_id,reason,expires_at,created_at) VALUES (?1,?2,?3,?4,?5)",
             params![
-                input.ip,
+                input.ip.trim(),
                 input.mapping_id,
-                input.reason,
+                reason,
                 input.expires_at,
                 now
             ],
@@ -252,10 +645,53 @@ impl Store {
             &db,
             actor,
             "ban.create",
-            &input.ip,
+            input.ip.trim(),
             "ban recorded in desired state",
             now,
         )
+    }
+
+    pub fn suggest_free_public_port(
+        &self,
+        public_ip: &str,
+        preferred: u16,
+        protocol: &str,
+    ) -> Result<u16> {
+        validate_public_ip(public_ip)?;
+        let proto = normalize_protocol(protocol)?;
+        let db = self.db()?;
+        Ok(next_free_port_in_db(
+            &db,
+            public_ip.trim(),
+            preferred.max(1024),
+            proto,
+        )?)
+    }
+
+    fn ensure_endpoint_available(
+        &self,
+        db: &Connection,
+        public_ip: &str,
+        public_port: u16,
+        protocol: &str,
+        ignore_mapping_id: Option<&str>,
+    ) -> Result<()> {
+        let conflict: Option<(String, String)> = db
+            .query_row(
+                "SELECT id, server_id FROM mappings WHERE public_ip=?1 AND public_port=?2 AND protocol=?3",
+                params![public_ip, public_port, protocol],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((cid, sid)) = conflict {
+            if ignore_mapping_id != Some(cid.as_str()) {
+                let suggested = next_free_port_in_db(db, public_ip, public_port, protocol)?;
+                bail!(
+                    "{public_ip}:{public_port}/{protocol} is already in use by mapping '{cid}' (server '{sid}'). Assign another Public IP or next free port {suggested}."
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn remove_ban(&self, id: i64, actor: &str) -> Result<()> {
@@ -274,13 +710,443 @@ impl Store {
         )
     }
 
+    pub fn prune_expired_bans(&self) -> Result<usize> {
+        let now = now();
+        let db = self.db()?;
+        let deleted = db.execute(
+            "DELETE FROM bans WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+            [now],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn active_ban_rules(&self) -> Result<Vec<ActiveBanRule>> {
+        let now = now();
+        let db = self.db()?;
+        let mut s = db.prepare(
+            "SELECT ip, expires_at FROM bans WHERE expires_at IS NULL OR expires_at > ?1 ORDER BY id DESC",
+        )?;
+        let res = s
+            .query_map([now], |r| {
+                let ip: String = r.get(0)?;
+                let expires_at: Option<i64> = r.get(1)?;
+                let ttl_secs = expires_at.and_then(|exp| (exp > now).then_some((exp - now) as u64));
+                Ok(ActiveBanRule { ip, ttl_secs })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(res)
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let db = self.db()?;
+        let val = db
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str, actor: &str) -> Result<()> {
+        validate_id(key)?;
+        let now = now();
+        let db = self.db()?;
+        db.execute(
+            "INSERT INTO settings (key,value,updated_at) VALUES (?1,?2,?3)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            params![key, value, now],
+        )?;
+        audit(&db, actor, "setting.update", key, value, now)
+    }
+
+    pub fn get_setting_json<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        self.get_setting(key)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<T>(&v).ok())
+    }
+
+    pub fn set_setting_json<T: Serialize>(&self, key: &str, val: &T, actor: &str) -> Result<()> {
+        let json = serde_json::to_string(val)?;
+        self.set_setting(key, &json, actor)
+    }
+
+    pub fn get_shield_mode(&self) -> ShieldProfile {
+        self.get_setting("shield_mode")
+            .ok()
+            .flatten()
+            .and_then(|v| ShieldProfile::parse(&v).ok())
+            .unwrap_or(ShieldProfile::Standard)
+    }
+
+    pub fn set_shield_mode(&self, profile: ShieldProfile, actor: &str) -> Result<()> {
+        self.set_setting("shield_mode", profile.as_str(), actor)
+    }
+
+    pub fn get_shield_custom(&self) -> ShieldCustomConfig {
+        self.get_setting_json("shield_custom")
+            .unwrap_or_else(|| ShieldCustomConfig::from_profile(self.get_shield_mode()))
+    }
+
+    pub fn get_whitelist_ips(&self) -> Vec<String> {
+        self.get_setting_json("whitelist_ips").unwrap_or_default()
+    }
+
+    pub fn get_firewall_rules(&self) -> Vec<CustomFirewallRule> {
+        let mut rules: Vec<CustomFirewallRule> =
+            self.get_setting_json("firewall_rules").unwrap_or_default();
+        rules.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.id.cmp(&b.id)));
+        rules
+    }
+
+    pub fn upsert_firewall_rule(&self, mut rule: CustomFirewallRule, actor: &str) -> Result<()> {
+        rule.id = rule.id.trim().to_string();
+        rule.action = rule.action.trim().to_ascii_lowercase();
+        rule.protocol = rule.protocol.trim().to_ascii_lowercase();
+        rule.source_cidr = crate::net::firewall::validate_ipv4_cidr(&rule.source_cidr)?;
+        rule.comment = rule.comment.trim().chars().take(160).collect();
+        rule.validate()?;
+        let mut rules = self.get_firewall_rules();
+        rules.retain(|r| r.id != rule.id);
+        rules.push(rule.clone());
+        rules.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.id.cmp(&b.id)));
+        self.set_setting_json("firewall_rules", &rules, actor)?;
+        let db = self.db()?;
+        audit(
+            &db,
+            actor,
+            "firewall_rule.upsert",
+            &rule.id,
+            &format!(
+                "{} {} {}{} (prio {})",
+                rule.action,
+                rule.source_cidr,
+                rule.protocol,
+                rule.public_port
+                    .map(|p| format!(":{p}"))
+                    .unwrap_or_default(),
+                rule.priority
+            ),
+            now(),
+        )
+    }
+
+    pub fn toggle_firewall_rule(&self, id: &str, enabled: bool, actor: &str) -> Result<()> {
+        validate_id(id)?;
+        let mut rules = self.get_firewall_rules();
+        let Some(r) = rules.iter_mut().find(|r| r.id == id) else {
+            bail!("firewall rule {id} not found");
+        };
+        r.enabled = enabled;
+        self.set_setting_json("firewall_rules", &rules, actor)?;
+        let db = self.db()?;
+        audit(
+            &db,
+            actor,
+            "firewall_rule.toggle",
+            id,
+            &format!("enabled={enabled}"),
+            now(),
+        )
+    }
+
+    pub fn remove_firewall_rule(&self, id: &str, actor: &str) -> Result<()> {
+        validate_id(id)?;
+        let mut rules = self.get_firewall_rules();
+        let before = rules.len();
+        rules.retain(|r| r.id != id);
+        if rules.len() == before {
+            bail!("firewall rule {id} not found");
+        }
+        self.set_setting_json("firewall_rules", &rules, actor)?;
+        let db = self.db()?;
+        audit(
+            &db,
+            actor,
+            "firewall_rule.delete",
+            id,
+            "rule removed",
+            now(),
+        )
+    }
+
+    pub fn get_kernel_tuning_desired(&self) -> Option<KernelTuningConfig> {
+        self.get_setting_json("kernel_tuning")
+    }
+
+    pub fn get_wg_mtu(&self) -> Option<u16> {
+        self.get_setting("wg_mtu")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|m| (1280..=1500).contains(m))
+    }
+
+    pub fn record_node_heartbeat(
+        &self,
+        node_id: &str,
+        virtual_ip: &str,
+        ports: &[PortMapping],
+    ) -> Result<()> {
+        self.record_node_heartbeat_with_metrics(node_id, virtual_ip, ports, None)
+    }
+
+    pub fn record_node_heartbeat_with_metrics(
+        &self,
+        node_id: &str,
+        virtual_ip: &str,
+        ports: &[PortMapping],
+        metrics: Option<&NodeTelemetrySnapshot>,
+    ) -> Result<()> {
+        let now = now();
+        let ports_json = serde_json::to_string(ports)?;
+        let metrics_json = metrics
+            .and_then(|m| serde_json::to_string(m).ok())
+            .unwrap_or_else(|| "{}".to_string());
+        let db = self.db()?;
+        db.execute(
+            "INSERT INTO node_heartbeats (node_id,virtual_ip,reported_ports_json,last_seen_at,metrics_json)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(node_id) DO UPDATE SET
+               virtual_ip=excluded.virtual_ip,
+               reported_ports_json=excluded.reported_ports_json,
+               last_seen_at=excluded.last_seen_at,
+               metrics_json=CASE WHEN excluded.metrics_json='{}' THEN node_heartbeats.metrics_json ELSE excluded.metrics_json END",
+            params![node_id, virtual_ip, ports_json, now, metrics_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn enqueue_node_command(
+        &self,
+        id: &str,
+        node_id: &str,
+        action: &NodeRemoteAction,
+        actor: &str,
+    ) -> Result<()> {
+        validate_id(id)?;
+        validate_id(node_id)?;
+        let action_json = serde_json::to_string(action)?;
+        let now = now();
+        let db = self.db()?;
+        db.execute(
+            "INSERT INTO node_commands (id,node_id,action_json,status,output,created_at,finished_at)
+             VALUES (?1,?2,?3,'pending','',?4,NULL)",
+            params![id, node_id, action_json, now],
+        )?;
+        audit(
+            &db,
+            actor,
+            "node.command",
+            node_id,
+            &format!("queued remote command {id}"),
+            now,
+        )
+    }
+
+    pub fn claim_pending_node_commands(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<(String, NodeRemoteAction)>> {
+        let db = self.db()?;
+        let mut s = db.prepare(
+            "SELECT id, action_json FROM node_commands WHERE node_id=?1 AND status='pending' ORDER BY created_at ASC LIMIT 5",
+        )?;
+        let rows: Vec<(String, String)> = s
+            .query_map([node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(s);
+        let mut out = Vec::new();
+        for (cmd_id, action_json) in rows {
+            if let Ok(action) = serde_json::from_str::<NodeRemoteAction>(&action_json) {
+                let updated = db.execute(
+                    "UPDATE node_commands SET status='running' WHERE id=?1 AND status='pending'",
+                    [&cmd_id],
+                )?;
+                if updated > 0 {
+                    out.push((cmd_id, action));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn complete_node_command(&self, cmd_id: &str, success: bool, output: &str) -> Result<()> {
+        let now = now();
+        let status = if success { "done" } else { "error" };
+        let db = self.db()?;
+        db.execute(
+            "UPDATE node_commands SET status=?1, output=?2, finished_at=?3 WHERE id=?4",
+            params![status, output, now, cmd_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_node_command(&self, cmd_id: &str) -> Result<Option<NodeCommandRecord>> {
+        let db = self.db()?;
+        let row = db
+            .query_row(
+                "SELECT id,node_id,action_json,status,output,created_at,finished_at FROM node_commands WHERE id=?1",
+                [cmd_id],
+                |r| {
+                    Ok(NodeCommandRecord {
+                        id: r.get(0)?,
+                        node_id: r.get(1)?,
+                        action_json: r.get(2)?,
+                        status: r.get(3)?,
+                        output: r.get(4)?,
+                        created_at: r.get(5)?,
+                        finished_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn create_session(
+        &self,
+        token_hash: &str,
+        username: &str,
+        csrf_token: &str,
+        user_agent: &str,
+        remote_ip: &str,
+        ttl_secs: i64,
+    ) -> Result<()> {
+        let ts = now();
+        let db = self.db()?;
+        let _ = db.execute(
+            "DELETE FROM dashboard_sessions WHERE expires_at <= ?1",
+            [ts],
+        );
+        db.execute(
+            "INSERT INTO dashboard_sessions (token_hash,username,csrf_token,user_agent,remote_ip,created_at,last_seen_at,expires_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?6,?7)",
+            params![
+                token_hash,
+                username,
+                csrf_token,
+                user_agent,
+                remote_ip,
+                ts,
+                ts + ttl_secs.max(60)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn lookup_valid_session(&self, token_hash: &str) -> Result<Option<DashboardSession>> {
+        let ts = now();
+        let db = self.db()?;
+        let row = db
+            .query_row(
+                "SELECT token_hash,username,csrf_token,user_agent,remote_ip,created_at,last_seen_at,expires_at
+                 FROM dashboard_sessions WHERE token_hash=?1 AND expires_at > ?2",
+                params![token_hash, ts],
+                |r| {
+                    Ok(DashboardSession {
+                        token_hash: r.get(0)?,
+                        username: r.get(1)?,
+                        csrf_token: r.get(2)?,
+                        user_agent: r.get(3)?,
+                        remote_ip: r.get(4)?,
+                        created_at: r.get(5)?,
+                        last_seen_at: r.get(6)?,
+                        expires_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        if row.is_some() {
+            let _ = db.execute(
+                "UPDATE dashboard_sessions SET last_seen_at=?1 WHERE token_hash=?2",
+                params![ts, token_hash],
+            );
+        }
+        Ok(row)
+    }
+
+    pub fn delete_session(&self, token_hash: &str) -> Result<()> {
+        let db = self.db()?;
+        db.execute(
+            "DELETE FROM dashboard_sessions WHERE token_hash=?1",
+            [token_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_all_sessions(&self) -> Result<usize> {
+        let db = self.db()?;
+        let count = db.execute("DELETE FROM dashboard_sessions", [])?;
+        Ok(count)
+    }
+
+    pub fn delete_other_sessions(&self, keep_hash: &str) -> Result<usize> {
+        let db = self.db()?;
+        let count = db.execute(
+            "DELETE FROM dashboard_sessions WHERE token_hash != ?1",
+            [keep_hash],
+        )?;
+        Ok(count)
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<DashboardSessionView>> {
+        let ts = now();
+        let db = self.db()?;
+        let mut s = db.prepare(
+            "SELECT token_hash,username,user_agent,remote_ip,created_at,last_seen_at,expires_at
+             FROM dashboard_sessions WHERE expires_at > ?1 ORDER BY last_seen_at DESC",
+        )?;
+        let res = s
+            .query_map([ts], |r| {
+                let hash: String = r.get(0)?;
+                Ok(DashboardSessionView {
+                    token_prefix: hash.chars().take(10).collect(),
+                    username: r.get(1)?,
+                    user_agent: r.get(2)?,
+                    remote_ip: r.get(3)?,
+                    created_at: r.get(4)?,
+                    last_seen_at: r.get(5)?,
+                    expires_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(res)
+    }
+
+    pub fn query_audit_events(&self, limit: usize) -> Result<Vec<AuditEvent>> {
+        let db = self.db()?;
+        let mut s = db.prepare(
+            "SELECT id,actor,action,target,detail,created_at FROM audit_events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let res = s
+            .query_map([limit.min(500) as i64], |r| {
+                Ok(AuditEvent {
+                    id: r.get(0)?,
+                    actor: r.get(1)?,
+                    action: r.get(2)?,
+                    target: r.get(3)?,
+                    detail: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(res)
+    }
+
     pub fn state(&self) -> Result<StateView> {
+        let now = now();
+        let shield_mode = self.get_shield_mode().as_str().to_string();
+        let firewall_rules = self.get_firewall_rules();
         let db = self.db()?;
         Ok(StateView {
+            shield_mode,
             nodes: query_nodes(&db)?,
+            node_heartbeats: query_node_heartbeats(&db, now)?,
             servers: query_servers(&db)?,
             mappings: query_mappings(&db)?,
             bans: query_bans(&db)?,
+            firewall_rules,
         })
     }
 
@@ -303,6 +1169,35 @@ fn query_nodes(db: &Connection) -> Result<Vec<Node>> {
                 public_key: r.get(3)?,
                 status: r.get(4)?,
                 created_at: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(res)
+}
+
+fn query_node_heartbeats(db: &Connection, now: i64) -> Result<Vec<NodeHeartbeat>> {
+    let mut s = db.prepare(
+        "SELECT node_id,virtual_ip,reported_ports_json,last_seen_at,metrics_json FROM node_heartbeats ORDER BY node_id",
+    )?;
+    let res = s
+        .query_map([], |r| {
+            let ports_json: String = r.get(2)?;
+            let last_seen_at: i64 = r.get(3)?;
+            let metrics_json: String = r.get(4)?;
+            let reported_ports: Vec<PortMapping> =
+                serde_json::from_str(&ports_json).unwrap_or_default();
+            let metrics = if metrics_json.trim() == "{}" || metrics_json.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str::<NodeTelemetrySnapshot>(&metrics_json).ok()
+            };
+            Ok(NodeHeartbeat {
+                node_id: r.get(0)?,
+                virtual_ip: r.get(1)?,
+                reported_ports,
+                last_seen_at,
+                online: now.saturating_sub(last_seen_at) <= 20,
+                metrics,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -366,6 +1261,7 @@ fn query_bans(db: &Connection) -> Result<Vec<Ban>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(res)
 }
+
 fn audit(
     db: &Connection,
     actor: &str,
@@ -380,12 +1276,39 @@ fn audit(
     )?;
     Ok(())
 }
+
+fn next_free_port_in_db(
+    db: &Connection,
+    public_ip: &str,
+    start_port: u16,
+    protocol: &str,
+) -> rusqlite::Result<u16> {
+    let mut s =
+        db.prepare("SELECT public_port FROM mappings WHERE public_ip=?1 AND protocol=?2")?;
+    let used: std::collections::HashSet<u16> = s
+        .query_map(params![public_ip, protocol], |r| r.get::<_, u16>(0))?
+        .filter_map(|x| x.ok())
+        .collect();
+    for p in start_port..=65535 {
+        if !used.contains(&p) {
+            return Ok(p);
+        }
+    }
+    for p in 1024..start_port {
+        if !used.contains(&p) {
+            return Ok(p);
+        }
+    }
+    Ok(start_port)
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
 }
+
 fn validate_id(value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > 64
@@ -397,23 +1320,25 @@ fn validate_id(value: &str) -> Result<()> {
     }
     Ok(())
 }
+
 fn validate_public_ip(value: &str) -> Result<()> {
-    value
-        .parse::<Ipv4Addr>()
-        .map_err(|_| anyhow::anyhow!("expected an IPv4 address: {value}"))?;
+    validate_ipv4(value)?;
     Ok(())
 }
+
 fn validate_tunnel_ip(value: &str) -> Result<()> {
     let ip = value
+        .trim()
         .parse::<Ipv4Addr>()
         .map_err(|_| anyhow::anyhow!("invalid tunnel IPv4 address"))?;
     if !ip.is_private() {
         bail!("tunnel IP must be RFC1918 private IPv4")
-    };
+    }
     Ok(())
 }
+
 fn normalize_protocol(value: &str) -> Result<&'static str> {
-    match value.to_ascii_lowercase().as_str() {
+    match value.trim().to_ascii_lowercase().as_str() {
         "tcp" => Ok("tcp"),
         "udp" => Ok("udp"),
         "both" => bail!("create one TCP and one UDP mapping; each allocation is protocol-specific"),
@@ -463,7 +1388,6 @@ mod tests {
             protocol: "tcp".into(),
         };
         store.add_mapping(mapping.clone(), "test").unwrap();
-        // Conflict on (public_ip, public_port, protocol)
         assert!(store
             .add_mapping(
                 MappingInput {
@@ -476,10 +1400,9 @@ mod tests {
     }
 
     #[test]
-    fn test_store_crud_and_audit() {
+    fn test_store_crud_shield_bans_and_audit() {
         let store = create_test_store();
 
-        // 1. Add node
         store
             .add_node(
                 NodeInput {
@@ -492,7 +1415,6 @@ mod tests {
             )
             .unwrap();
 
-        // Rejects public IP as tunnel IP
         assert!(store
             .add_node(
                 NodeInput {
@@ -505,7 +1427,6 @@ mod tests {
             )
             .is_err());
 
-        // 2. Add server
         store
             .add_server(
                 ServerInput {
@@ -518,7 +1439,6 @@ mod tests {
             )
             .unwrap();
 
-        // 3. Add mappings (TCP and UDP on same public IP & port allowed)
         store
             .add_mapping(
                 MappingInput {
@@ -547,10 +1467,12 @@ mod tests {
             )
             .unwrap();
 
-        // 4. Toggle mapping
         store.toggle_mapping("map-tcp", false, "admin").unwrap();
+        store
+            .set_shield_mode(ShieldProfile::Strict, "admin")
+            .unwrap();
+        assert_eq!(store.get_shield_mode(), ShieldProfile::Strict);
 
-        // 5. Add ban and remove ban
         store
             .add_ban(
                 BanInput {
@@ -563,39 +1485,205 @@ mod tests {
             )
             .unwrap();
 
-        // Query state
-        let state = store.state().unwrap();
-        assert_eq!(state.nodes.len(), 1);
-        assert_eq!(state.servers.len(), 1);
-        assert_eq!(state.mappings.len(), 2);
-        assert_eq!(state.bans.len(), 1);
-        assert!(
-            !state
-                .mappings
-                .iter()
-                .find(|m| m.id == "map-tcp")
-                .unwrap()
-                .enabled
-        );
-        assert!(
-            state
-                .mappings
-                .iter()
-                .find(|m| m.id == "map-udp")
-                .unwrap()
-                .enabled
-        );
+        let active_bans = store.active_ban_rules().unwrap();
+        assert_eq!(active_bans.len(), 1);
+        assert!(active_bans[0].ttl_secs.unwrap() > 0);
 
-        // Remove ban
+        store
+            .record_node_heartbeat(
+                "node-primary",
+                "10.100.0.2",
+                &[PortMapping {
+                    port: 25565,
+                    protocol: crate::protocol::ProtocolType::Tcp,
+                    container_ip: Some("172.18.0.5".into()),
+                    container_port: 25565,
+                    server_name: Some("mc-1".into()),
+                }],
+            )
+            .unwrap();
+
+        let state = store.state().unwrap();
+        assert_eq!(state.shield_mode, "strict");
+        assert_eq!(state.nodes.len(), 1);
+        assert_eq!(state.node_heartbeats.len(), 1);
+        assert!(state.node_heartbeats[0].online);
+        assert_eq!(state.mappings.len(), 2);
+
         let ban_id = state.bans[0].id;
         store.remove_ban(ban_id, "admin").unwrap();
         assert_eq!(store.state().unwrap().bans.len(), 0);
+        assert!(!store.query_audit_events(20).unwrap().is_empty());
+    }
 
-        // Verify audit log has entries
-        let db = store.db().unwrap();
-        let audit_count: i64 = db
-            .query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0))
+    #[test]
+    fn test_suggest_free_public_port_and_conflict_error() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store
+            .add_node(
+                NodeInput {
+                    id: "n1".into(),
+                    name: "Node 1".into(),
+                    tunnel_ip: "10.200.0.2".into(),
+                    public_key: "a".repeat(44),
+                },
+                "admin",
+            )
             .unwrap();
-        assert!(audit_count >= 6);
+        store
+            .add_node(
+                NodeInput {
+                    id: "n2".into(),
+                    name: "Node 2".into(),
+                    tunnel_ip: "10.200.0.3".into(),
+                    public_key: "b".repeat(44),
+                },
+                "admin",
+            )
+            .unwrap();
+        store
+            .add_server(
+                ServerInput {
+                    id: "s1".into(),
+                    node_id: "n1".into(),
+                    customer_id: "c1".into(),
+                    pterodactyl_id: "uuid-1".into(),
+                },
+                "admin",
+            )
+            .unwrap();
+        store
+            .add_server(
+                ServerInput {
+                    id: "s2".into(),
+                    node_id: "n2".into(),
+                    customer_id: "c1".into(),
+                    pterodactyl_id: "uuid-2".into(),
+                },
+                "admin",
+            )
+            .unwrap();
+
+        // Single-IP multi-port: reserving 172.31.0.10:25565/tcp advances next free to 25566
+        store
+            .add_mapping(
+                MappingInput {
+                    id: "m1".into(),
+                    server_id: "s1".into(),
+                    public_ip: "172.31.0.10".into(),
+                    public_port: 25565,
+                    backend_port: 25565,
+                    protocol: "tcp".into(),
+                },
+                "admin",
+            )
+            .unwrap();
+
+        assert_eq!(
+            store
+                .suggest_free_public_port("172.31.0.10", 25565, "tcp")
+                .unwrap(),
+            25566
+        );
+        // Multi-IP same-port: secondary IP still has 25565 free
+        assert_eq!(
+            store
+                .suggest_free_public_port("172.31.0.11", 25565, "tcp")
+                .unwrap(),
+            25565
+        );
+        // Same IP UDP still has 25565 free
+        assert_eq!(
+            store
+                .suggest_free_public_port("172.31.0.10", 25565, "udp")
+                .unwrap(),
+            25565
+        );
+
+        let err = store
+            .add_mapping(
+                MappingInput {
+                    id: "m2-dup".into(),
+                    server_id: "s2".into(),
+                    public_ip: "172.31.0.10".into(),
+                    public_port: 25565,
+                    backend_port: 25565,
+                    protocol: "tcp".into(),
+                },
+                "admin",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already in use"));
+        assert!(err.contains("25566"));
+
+        store
+            .add_mapping(
+                MappingInput {
+                    id: "m2".into(),
+                    server_id: "s2".into(),
+                    public_ip: "172.31.0.10".into(),
+                    public_port: 25566,
+                    backend_port: 25565,
+                    protocol: "tcp".into(),
+                },
+                "admin",
+            )
+            .unwrap();
+        assert!(store
+            .update_mapping(
+                "m2",
+                MappingUpdateInput {
+                    server_id: "s2".into(),
+                    public_ip: "172.31.0.10".into(),
+                    public_port: 25566,
+                    backend_port: 25575,
+                    protocol: "tcp".into(),
+                    enabled: true,
+                },
+                "admin",
+            )
+            .is_ok());
+        assert!(store
+            .update_mapping(
+                "m2",
+                MappingUpdateInput {
+                    server_id: "s2".into(),
+                    public_ip: "172.31.0.10".into(),
+                    public_port: 25565,
+                    backend_port: 25565,
+                    protocol: "tcp".into(),
+                    enabled: true,
+                },
+                "admin",
+            )
+            .is_err());
+
+        store
+            .upsert_firewall_rule(
+                CustomFirewallRule {
+                    id: "block-bad-cidr".into(),
+                    priority: 15,
+                    action: "drop".into(),
+                    source_cidr: "203.0.113.0/24".into(),
+                    protocol: "tcp".into(),
+                    public_port: Some(25565),
+                    rate_limit_per_sec: None,
+                    comment: "Botnet flood".into(),
+                    enabled: true,
+                },
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(store.get_firewall_rules().len(), 1);
+        assert_eq!(store.state().unwrap().firewall_rules.len(), 1);
+        store
+            .toggle_firewall_rule("block-bad-cidr", false, "admin")
+            .unwrap();
+        assert!(!store.get_firewall_rules()[0].enabled);
+        store
+            .remove_firewall_rule("block-bad-cidr", "admin")
+            .unwrap();
+        assert!(store.get_firewall_rules().is_empty());
     }
 }

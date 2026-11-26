@@ -1,15 +1,18 @@
+use super::sys::{
+    run_checked, run_output, validate_iface, validate_ipv4_cidr, validate_wg_key, write_secret_file,
+};
 use anyhow::{bail, Context, Result};
-use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::Stdio;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireGuardInterface {
     pub name: String,
     pub private_key: String,
-    pub listen_port: u16,
+    pub listen_port: Option<u16>,
     pub address: String,
     pub table: Option<String>,
+    pub mtu: Option<u16>,
     pub peers: Vec<WireGuardPeer>,
 }
 
@@ -26,11 +29,17 @@ impl WireGuardInterface {
         Self {
             name: name.to_string(),
             private_key: private_key.trim().to_string(),
-            listen_port,
+            listen_port: Some(listen_port),
             address: address.trim().to_string(),
             table: None,
+            mtu: None,
             peers: Vec::new(),
         }
+    }
+
+    pub fn with_optional_listen_port(mut self, port: Option<u16>) -> Self {
+        self.listen_port = port;
+        self
     }
 
     pub fn with_table(mut self, table: &str) -> Self {
@@ -38,21 +47,66 @@ impl WireGuardInterface {
         self
     }
 
+    pub fn with_mtu(mut self, mtu: Option<u16>) -> Self {
+        self.mtu = mtu;
+        self
+    }
+
     pub fn add_peer(&mut self, peer: WireGuardPeer) {
         self.peers.push(peer);
     }
 
+    /// Validates interface fields and checks that gateway peer AllowedIPs do not overlap.
+    pub fn validate(&self) -> Result<()> {
+        validate_iface(&self.name)?;
+        validate_ipv4_cidr(&self.address)?;
+        validate_wg_key(&self.private_key)?;
+        if let Some(mtu) = self.mtu {
+            if !(1280..=1500).contains(&mtu) {
+                bail!("WireGuard MTU must be between 1280 and 1500 (got {mtu})");
+            }
+        }
+        for peer in &self.peers {
+            validate_wg_key(&peer.public_key)?;
+            for cidr in &peer.allowed_ips {
+                validate_ipv4_cidr(cidr)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Renders full `wg-quick`-compatible config for `/etc/wireguard/<iface>.conf`.
     pub fn render_config(&self) -> String {
         let mut conf = String::new();
         conf.push_str("[Interface]\n");
         conf.push_str(&format!("Address = {}\n", self.address));
-        conf.push_str(&format!("ListenPort = {}\n", self.listen_port));
-        conf.push_str(&format!("PrivateKey = {}\n", self.private_key));
-
-        if let Some(table) = &self.table {
-            conf.push_str(&format!("Table = {}\n", table));
+        if let Some(port) = self.listen_port {
+            conf.push_str(&format!("ListenPort = {port}\n"));
         }
+        conf.push_str(&format!("PrivateKey = {}\n", self.private_key));
+        if let Some(mtu) = self.mtu {
+            conf.push_str(&format!("MTU = {mtu}\n"));
+        }
+        if let Some(table) = &self.table {
+            conf.push_str(&format!("Table = {table}\n"));
+        }
+        self.append_peers(&mut conf);
+        conf
+    }
 
+    /// Renders pure `wg setconf`/`wg syncconf`-compatible config (without `Address`/`Table`).
+    pub fn render_wg_setconf(&self) -> String {
+        let mut conf = String::new();
+        conf.push_str("[Interface]\n");
+        if let Some(port) = self.listen_port {
+            conf.push_str(&format!("ListenPort = {port}\n"));
+        }
+        conf.push_str(&format!("PrivateKey = {}\n", self.private_key));
+        self.append_peers(&mut conf);
+        conf
+    }
+
+    fn append_peers(&self, conf: &mut String) {
         for peer in &self.peers {
             conf.push_str("\n[Peer]\n");
             conf.push_str(&format!("PublicKey = {}\n", peer.public_key));
@@ -60,138 +114,121 @@ impl WireGuardInterface {
                 conf.push_str(&format!("AllowedIPs = {}\n", peer.allowed_ips.join(", ")));
             }
             if let Some(endpoint) = &peer.endpoint {
-                conf.push_str(&format!("Endpoint = {}\n", endpoint));
+                conf.push_str(&format!("Endpoint = {endpoint}\n"));
             }
             if let Some(keepalive) = peer.persistent_keepalive {
-                conf.push_str(&format!("PersistentKeepalive = {}\n", keepalive));
+                conf.push_str(&format!("PersistentKeepalive = {keepalive}\n"));
             }
         }
-
-        conf
     }
 
     pub fn write_config(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating directory {}", parent.display()))?;
-        }
-
-        let content = self.render_config();
-        fs::write(path, content)
-            .with_context(|| format!("writing wireguard configuration to {}", path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("securing permissions for {}", path.display()))?;
-        }
-
-        Ok(())
+        write_secret_file(path, &self.render_config())
     }
 
+    /// Atomically applies the WireGuard interface and peers across systemd, container, and netns environments.
     pub fn apply(&self, conf_path: &Path) -> Result<()> {
+        self.validate()?;
         self.write_config(conf_path)?;
 
-        // Try syncing live interface first (zero downtime)
-        let sync_res = Command::new("wg")
-            .args(["syncconf", &self.name, &conf_path.to_string_lossy()])
-            .output();
+        let tmp_wg_conf = std::env::temp_dir().join(format!(
+            "wirenet_wg_{}_{}.conf",
+            self.name,
+            rand::random::<u32>()
+        ));
+        write_secret_file(&tmp_wg_conf, &self.render_wg_setconf())?;
+        let tmp_str = tmp_wg_conf.to_string_lossy().to_string();
 
-        if let Ok(out) = sync_res {
-            if out.status.success() {
+        let iface_exists = run_output("ip", &["link", "show", "dev", &self.name])
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if iface_exists {
+            let sync_res = run_checked("wg", &["syncconf", &self.name, &tmp_str]);
+            if sync_res.is_ok() {
+                if let Some(mtu) = self.mtu {
+                    let mtu_s = mtu.to_string();
+                    let _ = run_output("ip", &["link", "set", "dev", &self.name, "mtu", &mtu_s]);
+                }
+                let _ = run_output("ip", &["addr", "replace", &self.address, "dev", &self.name]);
+                let _ = run_output("ip", &["link", "set", "up", "dev", &self.name]);
+                let _ = std::fs::remove_file(&tmp_wg_conf);
                 return Ok(());
             }
+        } else {
+            run_checked(
+                "ip",
+                &["link", "add", "dev", &self.name, "type", "wireguard"],
+            )?;
         }
 
-        // Interface may not be up yet; try bringing it up via wg-quick
-        let up_res = Command::new("wg-quick")
-            .args(["up", &conf_path.to_string_lossy()])
-            .output();
-
-        if let Ok(out) = up_res {
-            if out.status.success() {
-                return Ok(());
+        let res = (|| -> Result<()> {
+            if let Some(mtu) = self.mtu {
+                let mtu_s = mtu.to_string();
+                let _ = run_output("ip", &["link", "set", "dev", &self.name, "mtu", &mtu_s]);
             }
-        }
+            run_checked("ip", &["addr", "replace", &self.address, "dev", &self.name])?;
+            run_checked("wg", &["setconf", &self.name, &tmp_str])?;
+            run_checked("ip", &["link", "set", "up", "dev", &self.name])?;
+            Ok(())
+        })();
 
-        // Direct ip link fallback
-        let _ = Command::new("ip")
-            .args(["link", "add", "dev", &self.name, "type", "wireguard"])
-            .output();
-        let _ = Command::new("ip")
-            .args(["addr", "add", &self.address, "dev", &self.name])
-            .output();
-        let setconf = Command::new("wg")
-            .args(["setconf", &self.name, &conf_path.to_string_lossy()])
-            .output();
-        let _ = Command::new("ip")
-            .args(["link", "set", "up", "dev", &self.name])
-            .output();
-
-        if let Ok(out) = setconf {
-            if !out.status.success() {
-                bail!(
-                    "failed to apply wireguard config: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-        }
-
-        Ok(())
+        let _ = std::fs::remove_file(&tmp_wg_conf);
+        res
     }
 }
 
 pub fn generate_keypair() -> Result<(String, String)> {
-    let priv_out = Command::new("wg")
-        .arg("genkey")
-        .output()
-        .context("running wg genkey")?;
+    let priv_key = run_checked("wg", &["genkey"])?.trim().to_string();
+    let pub_key = derive_public_key(&priv_key)?;
+    Ok((priv_key, pub_key))
+}
 
-    if !priv_out.status.success() {
-        bail!(
-            "wg genkey failed: {}",
-            String::from_utf8_lossy(&priv_out.stderr)
-        );
-    }
-
-    let priv_key = String::from_utf8_lossy(&priv_out.stdout).trim().to_string();
-
-    let mut pub_cmd = Command::new("wg");
-    pub_cmd.arg("pubkey");
-    #[cfg(windows)]
-    let mut child = {
-        use std::process::Stdio;
-        pub_cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("spawning wg pubkey")?
-    };
-    #[cfg(not(windows))]
-    let mut child = {
-        use std::process::Stdio;
-        pub_cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("spawning wg pubkey")?
-    };
+pub fn derive_public_key(priv_key: &str) -> Result<String> {
+    let trimmed = validate_wg_key(priv_key)?;
+    let mut child = super::sys::cmd("wg")
+        .arg("pubkey")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning wg pubkey")?;
 
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
-        stdin.write_all(priv_key.as_bytes())?;
+        writeln!(stdin, "{trimmed}")?;
     }
 
     let pub_out = child.wait_with_output().context("waiting on wg pubkey")?;
     if !pub_out.status.success() {
         bail!(
             "wg pubkey failed: {}",
-            String::from_utf8_lossy(&pub_out.stderr)
+            String::from_utf8_lossy(&pub_out.stderr).trim()
         );
     }
 
     let pub_key = String::from_utf8_lossy(&pub_out.stdout).trim().to_string();
+    validate_wg_key(&pub_key)?;
+    Ok(pub_key)
+}
+
+pub fn load_or_generate_keypair(priv_path: &Path, pub_path: &Path) -> Result<(String, String)> {
+    if priv_path.exists() {
+        let priv_key = validate_wg_key(&std::fs::read_to_string(priv_path)?)?;
+        let pub_key = if pub_path.exists() {
+            validate_wg_key(&std::fs::read_to_string(pub_path)?)
+                .or_else(|_| derive_public_key(&priv_key))?
+        } else {
+            let pk = derive_public_key(&priv_key)?;
+            write_secret_file(pub_path, &format!("{pk}\n"))?;
+            pk
+        };
+        return Ok((priv_key, pub_key));
+    }
+
+    let (priv_key, pub_key) = generate_keypair()?;
+    write_secret_file(priv_path, &format!("{priv_key}\n"))?;
+    write_secret_file(pub_path, &format!("{pub_key}\n"))?;
     Ok((priv_key, pub_key))
 }
 
@@ -221,6 +258,13 @@ mod tests {
         assert!(conf.contains("AllowedIPs = 10.200.0.2/32"));
         assert!(conf.contains("Endpoint = 198.51.100.5:51820"));
         assert!(!conf.contains("Table = off"));
+
+        let setconf = iface.render_wg_setconf();
+        assert!(!setconf.contains("Address ="));
+        assert!(!setconf.contains("Table ="));
+        assert!(setconf.contains("PrivateKey ="));
+        assert!(setconf.contains("AllowedIPs = 10.200.0.2/32"));
+        assert!(iface.validate().is_ok());
     }
 
     #[test]
@@ -231,6 +275,7 @@ mod tests {
             51820,
             "10.200.0.2/32",
         )
+        .with_optional_listen_port(None)
         .with_table("off");
 
         iface.add_peer(WireGuardPeer {
@@ -245,5 +290,7 @@ mod tests {
         assert!(conf.contains("Table = off"));
         assert!(conf.contains("AllowedIPs = 0.0.0.0/0"));
         assert!(conf.contains("PersistentKeepalive = 25"));
+        assert!(!conf.contains("ListenPort ="));
+        assert!(iface.validate().is_ok());
     }
 }
