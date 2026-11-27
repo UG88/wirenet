@@ -62,6 +62,72 @@ fn validate_setup_target_state(
     Ok(())
 }
 
+fn configure_gateway_ufw_if_active(wan_iface: Option<&str>, wg_iface: &str, wg_port: u16) {
+    let Ok(status) = run_output("ufw", &["status"]) else {
+        return;
+    };
+    if !status.status.success()
+        || !String::from_utf8_lossy(&status.stdout).contains("Status: active")
+    {
+        return;
+    }
+    let wg_rule = format!("{wg_port}/udp");
+    let _ = run_output("ufw", &["allow", &wg_rule, "comment", "WireNet WireGuard"]);
+    let _ = run_output(
+        "ufw",
+        &[
+            "allow",
+            "in",
+            "on",
+            wg_iface,
+            "to",
+            "any",
+            "port",
+            "9000",
+            "proto",
+            "tcp",
+            "comment",
+            "WireNet Control Plane",
+        ],
+    );
+    if let Some(wan) = wan_iface {
+        let _ = run_output(
+            "ufw",
+            &[
+                "route",
+                "allow",
+                "in",
+                "on",
+                wan,
+                "out",
+                "on",
+                wg_iface,
+                "comment",
+                "WireNet WAN->WG",
+            ],
+        );
+        let _ = run_output(
+            "ufw",
+            &[
+                "route",
+                "allow",
+                "in",
+                "on",
+                wg_iface,
+                "out",
+                "on",
+                wan,
+                "comment",
+                "WireNet WG->WAN",
+            ],
+        );
+    }
+    println!(
+        " [✓] Active UFW detected: allowed UDP/{wg_port}, {wg_iface}:9000, and {wan_iface_name}<->{wg_iface} routing.",
+        wan_iface_name = wan_iface.unwrap_or("wan")
+    );
+}
+
 fn ensure_safe_setup_target(expected: HostRole, wg_iface: &str) -> Result<()> {
     let existing_role = fs::read_to_string(ROLE_FILE_PATH)
         .ok()
@@ -152,6 +218,7 @@ impl SetupManager {
         )?;
 
         Self::install_gateway_systemd(&gw_ip.to_string(), detected_wan.as_deref())?;
+        configure_gateway_ufw_if_active(detected_wan.as_deref(), DEFAULT_WG_IFACE, wg_port);
 
         println!(" [✓] Role             : Gateway");
         println!(" [✓] Tunnel Interface : {DEFAULT_WG_IFACE} ({tunnel_cidr}, UDP/{wg_port})");

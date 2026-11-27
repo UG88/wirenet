@@ -35,32 +35,40 @@ impl Default for MinecraftStatus {
     }
 }
 
-/// Unified query that tries Java SLP first, then Bedrock RakNet ping if Java fails or port is 19132.
+/// Unified query with optional protocol hint ("tcp" = Java SLP only, "udp" = Bedrock RakNet only).
+/// When `proto_hint` is `None` or `"both"`, probes Java SLP and Bedrock RakNet concurrently so unresponsive targets fail in 1.5s max.
 pub async fn query_minecraft_status(host: &str, port: u16) -> MinecraftStatus {
+    query_minecraft_status_for_proto(host, port, None).await
+}
+
+pub async fn query_minecraft_status_for_proto(
+    host: &str,
+    port: u16,
+    proto_hint: Option<&str>,
+) -> MinecraftStatus {
     let timeout = Duration::from_millis(1500);
-
-    // If port is 19132 (Bedrock standard), try Bedrock first
-    if port == 19132 {
-        if let Ok(status) = ping_minecraft_bedrock(host, port, timeout).await {
-            return status;
+    match proto_hint.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("tcp") => ping_minecraft_java(host, port, timeout)
+            .await
+            .unwrap_or_default(),
+        Some("udp") => ping_minecraft_bedrock(host, port, timeout)
+            .await
+            .unwrap_or_default(),
+        _ => {
+            if port == 19132 {
+                if let Ok(status) = ping_minecraft_bedrock(host, port, timeout).await {
+                    return status;
+                }
+                return ping_minecraft_java(host, port, timeout)
+                    .await
+                    .unwrap_or_default();
+            }
+            let (java_res, bedrock_res) = tokio::join!(
+                ping_minecraft_java(host, port, timeout),
+                ping_minecraft_bedrock(host, port, timeout)
+            );
+            java_res.or(bedrock_res).unwrap_or_default()
         }
-    }
-
-    // Try Java SLP
-    if let Ok(status) = ping_minecraft_java(host, port, timeout).await {
-        return status;
-    }
-
-    // Fallback to Bedrock if not tried yet
-    if port != 19132 {
-        if let Ok(status) = ping_minecraft_bedrock(host, port, timeout).await {
-            return status;
-        }
-    }
-
-    MinecraftStatus {
-        online: false,
-        ..Default::default()
     }
 }
 

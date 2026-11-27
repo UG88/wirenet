@@ -2,6 +2,8 @@
 
 Kernel-level IPv4 ingress & WireGuard mesh for Minecraft (Java / Bedrock) and Pterodactyl / Docker backends. Public traffic enters the WireNet Gateway over `nftables` DNAT (preserving true client source IPs), traverses WireGuard with path-MTU clamping, and routes back through policy routing (`fwmark 0x1` / table `100`) from private nodes without exposing node WAN ports or requiring game plugins.
 
+> **Full Documentation & Production Guide:** See [**WIRENET_MANUAL.md**](./WIRENET_MANUAL.md) for the complete reference covering Pterodactyl Node & Allocation IP/Domain setup across Minecraft Java, Bedrock, Voice, Discord Bots & Websites, Subdomain Lockdown (`403` on raw IP), **Drain vs Activate vs Disabled**, and every Web UI page, card, and action.
+
 ---
 
 ## 1. Install (Ubuntu 20.04–26.04 / Debian 11–13)

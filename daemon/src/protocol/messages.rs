@@ -44,6 +44,54 @@ pub struct NodeTelemetrySnapshot {
     pub conntrack_count: u64,
     pub conntrack_max: u64,
     pub kernel_tuning: KernelTuningConfig,
+    pub tunnel_rtt_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeAgentConfig {
+    pub docker_scan_interval_secs: u64,
+    pub heartbeat_interval_secs: u64,
+    pub block_icmp_ping: bool,
+    pub protect_direct_wan: bool,
+    pub mss_clamp: Option<u16>,
+    pub ignored_ports: Vec<u16>,
+}
+
+impl Default for NodeAgentConfig {
+    fn default() -> Self {
+        Self {
+            docker_scan_interval_secs: 2,
+            heartbeat_interval_secs: 5,
+            block_icmp_ping: true,
+            protect_direct_wan: true,
+            mss_clamp: None,
+            ignored_ports: Vec::new(),
+        }
+    }
+}
+
+impl NodeAgentConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=60).contains(&self.docker_scan_interval_secs) {
+            anyhow::bail!("docker_scan_interval_secs must be between 1 and 60");
+        }
+        if !(2..=60).contains(&self.heartbeat_interval_secs) {
+            anyhow::bail!("heartbeat_interval_secs must be between 2 and 60");
+        }
+        if let Some(m) = self.mss_clamp {
+            if !(1160..=1440).contains(&m) {
+                anyhow::bail!("mss_clamp must be between 1160 and 1440");
+            }
+        }
+        if self.ignored_ports.len() > 64 {
+            anyhow::bail!("at most 64 ignored ports may be configured");
+        }
+        if self.ignored_ports.contains(&0) {
+            anyhow::bail!("ignored_ports must be in 1..=65535");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,8 +101,11 @@ pub enum NodeRemoteAction {
     SelfCheck,
     FetchLogs { source: String, lines: usize },
     ApplyTuning { tuning: KernelTuningConfig },
+    ApplyAgentConfig { config: NodeAgentConfig },
+    RestartAgent,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Message {
     // Node -> Gateway
@@ -91,12 +142,16 @@ pub enum Message {
         error: Option<String>,
         #[serde(default)]
         wg_mtu: Option<u16>,
+        #[serde(default)]
+        agent_config: Option<NodeAgentConfig>,
     },
     HeartbeatAck {
         timestamp_ms: u64,
         assigned_mappings: Vec<AssignedMapping>,
         #[serde(default)]
         wg_mtu: Option<u16>,
+        #[serde(default)]
+        agent_config: Option<NodeAgentConfig>,
     },
     NodeCommand {
         request_id: String,

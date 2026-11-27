@@ -676,18 +676,26 @@ impl Store {
         protocol: &str,
         ignore_mapping_id: Option<&str>,
     ) -> Result<()> {
-        let conflict: Option<(String, String)> = db
-            .query_row(
-                "SELECT id, server_id FROM mappings WHERE public_ip=?1 AND public_port=?2 AND protocol=?3",
-                params![public_ip, public_port, protocol],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((cid, sid)) = conflict {
-            if ignore_mapping_id != Some(cid.as_str()) {
+        let mut s = db.prepare(
+            "SELECT id, server_id, protocol FROM mappings WHERE public_ip=?1 AND public_port=?2",
+        )?;
+        let rows = s
+            .query_map(params![public_ip, public_port], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (cid, sid, existing_proto) in rows {
+            if ignore_mapping_id == Some(cid.as_str()) {
+                continue;
+            }
+            if protocols_conflict(protocol, &existing_proto) {
                 let suggested = next_free_port_in_db(db, public_ip, public_port, protocol)?;
                 bail!(
-                    "{public_ip}:{public_port}/{protocol} is already in use by mapping '{cid}' (server '{sid}'). Assign another Public IP or next free port {suggested}."
+                    "{public_ip}:{public_port}/{protocol} is already in use by mapping '{cid}' ({existing_proto}, server '{sid}'). Assign another Public IP or next free port {suggested}."
                 );
             }
         }
@@ -769,6 +777,20 @@ impl Store {
     pub fn set_setting_json<T: Serialize>(&self, key: &str, val: &T, actor: &str) -> Result<()> {
         let json = serde_json::to_string(val)?;
         self.set_setting(key, &json, actor)
+    }
+
+    pub fn get_node_agent_config(&self, node_id: &str) -> Option<crate::protocol::NodeAgentConfig> {
+        self.get_setting_json(&format!("node_cfg.{node_id}"))
+    }
+
+    pub fn set_node_agent_config(
+        &self,
+        node_id: &str,
+        cfg: &crate::protocol::NodeAgentConfig,
+        actor: &str,
+    ) -> Result<()> {
+        cfg.validate()?;
+        self.set_setting_json(&format!("node_cfg.{node_id}"), cfg, actor)
     }
 
     pub fn get_shield_mode(&self) -> ShieldProfile {
@@ -1277,17 +1299,24 @@ fn audit(
     Ok(())
 }
 
+fn protocols_conflict(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.eq_ignore_ascii_case("both") || b.eq_ignore_ascii_case("both")
+}
+
 fn next_free_port_in_db(
     db: &Connection,
     public_ip: &str,
     start_port: u16,
     protocol: &str,
 ) -> rusqlite::Result<u16> {
-    let mut s =
-        db.prepare("SELECT public_port FROM mappings WHERE public_ip=?1 AND protocol=?2")?;
+    let mut s = db.prepare("SELECT public_port, protocol FROM mappings WHERE public_ip=?1")?;
     let used: std::collections::HashSet<u16> = s
-        .query_map(params![public_ip, protocol], |r| r.get::<_, u16>(0))?
+        .query_map(params![public_ip], |r| {
+            Ok((r.get::<_, u16>(0)?, r.get::<_, String>(1)?))
+        })?
         .filter_map(|x| x.ok())
+        .filter(|(_port, p)| protocols_conflict(protocol, p))
+        .map(|(port, _)| port)
         .collect();
     for p in start_port..=65535 {
         if !used.contains(&p) {
@@ -1341,8 +1370,8 @@ fn normalize_protocol(value: &str) -> Result<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
         "tcp" => Ok("tcp"),
         "udp" => Ok("udp"),
-        "both" => bail!("create one TCP and one UDP mapping; each allocation is protocol-specific"),
-        _ => bail!("protocol must be tcp or udp"),
+        "both" => Ok("both"),
+        _ => bail!("protocol must be tcp, udp, or both"),
     }
 }
 

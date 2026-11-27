@@ -4,6 +4,7 @@ pub mod minecraft;
 
 pub use codec::WireNetCodec;
 pub use messages::{
-    AssignedMapping, Message, NodeRemoteAction, NodeTelemetrySnapshot, PortMapping, ProtocolType,
+    AssignedMapping, Message, NodeAgentConfig, NodeRemoteAction, NodeTelemetrySnapshot,
+    PortMapping, ProtocolType,
 };
 pub use minecraft::{exec_rcon, query_minecraft_status, MinecraftStatus};

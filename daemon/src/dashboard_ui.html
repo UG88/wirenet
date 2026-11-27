@@ -652,10 +652,31 @@ tr:hover td { background: var(--surface-hover); }
               <button class="btn btn-secondary btn-sm" onclick="runNodeCommand('self_check')">Node Diagnostics</button>
               <button class="btn btn-secondary btn-sm" onclick="pushDesiredTuningToNode()">Sync Kernel Tuning</button>
               <button class="btn btn-secondary btn-sm" onclick="openNodeModal(selectedNodeId)">Edit Peer</button>
+              <button class="btn btn-danger btn-sm" onclick="confirmRestartNodeAgent()">Restart Agent</button>
             </div>
           </div>
 
           <div class="inspector-grid" id="inspStatsGrid"></div>
+
+          <div style="border:1px solid var(--border); border-radius:var(--radius-md); padding:12px; background:var(--surface-2); margin-bottom:14px">
+            <div class="card-head" style="margin-bottom:10px">
+              <div>
+                <div class="card-title" style="font-size:13px">Agent Runtime, Firewall &amp; Port Exclusion Config</div>
+                <div class="card-desc">Synced persistently to the selected Node Agent via WireGuard control plane</div>
+              </div>
+              <button class="btn btn-sm" onclick="saveNodeAgentConfig()">Save &amp; Sync Agent Config</button>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label>Docker Scan Interval (1-60s)</label><input id="acScanSecs" class="input mono" type="number" min="1" max="60" value="2"></div>
+              <div class="field"><label>Heartbeat Interval (2-60s)</label><input id="acHbSecs" class="input mono" type="number" min="2" max="60" value="5"></div>
+              <div class="field"><label>Node MSS Clamp (1160-1440 or blank=auto)</label><input id="acMss" class="input mono" type="number" min="1160" max="1440" placeholder="Auto (MTU-60)"></div>
+              <div class="field"><label>Ignored Ports (never blocked/scanned)</label><input id="acIgnoredPorts" class="input mono" placeholder="e.g. 3000, 8081"></div>
+              <div class="field" style="grid-column:span 2; display:flex; gap:18px; flex-wrap:wrap; align-items:center; padding-top:4px">
+                <label style="display:inline-flex; align-items:center; gap:7px; cursor:pointer; font-size:12.5px"><input id="acProtectWan" type="checkbox" checked> Block direct WAN access to game/app ports</label>
+                <label style="display:inline-flex; align-items:center; gap:7px; cursor:pointer; font-size:12.5px"><input id="acBlockIcmp" type="checkbox" checked> Drop external ICMP ping on node</label>
+              </div>
+            </div>
+          </div>
 
           <div class="split-grid" style="margin-bottom:14px">
             <div style="border:1px solid var(--border); border-radius:var(--radius-md); padding:12px; background:var(--surface-2)">
@@ -691,11 +712,12 @@ tr:hover td { background: var(--surface-hover); }
               <div class="card-desc">Fetched live from the connected WireNet Node Agent over WireGuard</div>
             </div>
             <div class="row-actions">
-              <select id="inspLogSource" class="input" style="width:180px">
+              <select id="inspLogSource" class="input" style="width:205px">
                 <option value="agent">wirenet-node Agent</option>
                 <option value="wings">Pterodactyl Wings</option>
                 <option value="firewall">wg0 + nftables</option>
                 <option value="containers">Docker Containers</option>
+                <option value="network">Routing Table 100 &amp; ip rule</option>
               </select>
               <button class="btn btn-sm" onclick="fetchInspNodeLogs()">Fetch Remote Data</button>
             </div>
@@ -726,6 +748,7 @@ tr:hover td { background: var(--surface-hover); }
                 <option value="ALL">Proto</option>
                 <option value="tcp">TCP</option>
                 <option value="udp">UDP</option>
+                <option value="both">BOTH</option>
               </select>
               <select id="mapStateFilter" class="input" style="width:105px;padding:4px 8px;font-size:12px" onchange="renderStateTables(latestSnap.state)">
                 <option value="ALL">All States</option>
@@ -1236,6 +1259,38 @@ tr:hover td { background: var(--surface-hover); }
               <button class="btn btn-secondary" onclick="revokeAllSessions()">Revoke All Sessions</button>
             </div>
           </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="card-head">
+            <div>
+              <div class="card-title">Subdomain Lock &amp; Direct IP Blocking (HTTPS Ready)</div>
+              <div class="card-desc">Bind Dashboard to your admin subdomain and block raw public IP access (`403 Forbidden`)</div>
+            </div>
+            <span id="domLockBadge" class="pill warn">IP Allowed</span>
+          </div>
+          <div class="form-grid" style="grid-template-columns:1fr">
+            <div class="field"><label>Allowed Domain / Subdomain(s) (comma-separated, no https://)</label><input id="domAllowedHosts" class="input mono" placeholder="net.yourdomain.com" oninput="updateNginxProxySnippet()"></div>
+          </div>
+          <div style="margin-top:10px; padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2); display:grid; gap:8px">
+            <label style="display:flex; align-items:center; justify-content:space-between; gap:12px; cursor:pointer; font-size:12.5px">
+              <span><strong>Block Direct Public IP Access</strong><br><span class="muted" style="font-weight:400; font-size:11.5px">Reject HTTP requests hitting the server IP directly (requires at least one domain above)</span></span>
+              <input id="domBlockIp" type="checkbox" style="width:16px; height:16px">
+            </label>
+            <label style="display:flex; align-items:center; justify-content:space-between; gap:12px; cursor:pointer; font-size:12.5px">
+              <span><strong>Allow Loopback (`127.0.0.1` / SSH Tunnel)</strong><br><span class="muted" style="font-weight:400; font-size:11.5px">Keeps local CLI &amp; SSH port-forwarding working while blocking external IP scans</span></span>
+              <input id="domAllowLoopback" type="checkbox" style="width:16px; height:16px" checked>
+            </label>
+            <label style="display:flex; align-items:center; justify-content:space-between; gap:12px; cursor:pointer; font-size:12.5px">
+              <span><strong>Behind HTTPS Reverse Proxy (Nginx / Caddy TLS)</strong><br><span class="muted" style="font-weight:400; font-size:11.5px">Enforces `Secure` cookies and HSTS when forwarded with `X-Forwarded-Proto: https`</span></span>
+              <input id="domBehindProxy" type="checkbox" style="width:16px; height:16px">
+            </label>
+          </div>
+          <div class="row-actions" style="margin-top:12px">
+            <button class="btn" onclick="saveDomainPolicy()">Save Domain Security Policy</button>
+            <button class="btn btn-secondary btn-sm" onclick="copyText('nginxProxySnippet')">Copy Nginx Config</button>
+          </div>
+          <pre id="nginxProxySnippet" class="code-copy" style="margin-top:12px; white-space:pre-wrap"></pre>
         </div>
 
         <div class="card" style="margin-top:16px">
@@ -1815,15 +1870,16 @@ function renderStateTables(state) {
       const hb = hbs[n.id];
       const m = hb && hb.metrics;
       const online = hb && hb.online && n.status !== 'disabled';
-      const stCls = n.status === 'disabled' ? 'err' : (online ? 'ok' : 'warn');
-      const stLabel = n.status === 'disabled' ? 'DISABLED' : (online ? 'ONLINE' : 'OFFLINE');
+      const stCls = n.status === 'disabled' ? 'err' : (n.status === 'draining' ? 'warn' : (online ? 'ok' : 'warn'));
+      const stLabel = n.status === 'disabled' ? 'DISABLED' : (n.status === 'draining' ? 'DRAINING' : (online ? 'ONLINE' : 'OFFLINE'));
       const peer = peerByKey[n.public_key];
       const hs = (m && m.wg_handshake_ago) || (peer && peer.latest_handshake_ago) || '-';
+      const rtt = (m && m.tunnel_rtt_ms != null) ? `${m.tunnel_rtt_ms} ms RTT` : '';
       return `<tr>
         <td><a href="#" style="color:var(--text);font-weight:600;text-decoration:none" onclick="event.preventDefault();switchTab('nodes');inspectNode('${esc(n.id)}')">${esc(n.name)}</a><div class="muted mono" style="font-size:11px">${esc(n.id)} (${esc(n.tunnel_ip)})</div></td>
         <td><span class="pill ${stCls}"><span class="pill-dot"></span>${stLabel}</span></td>
         <td class="mono" style="font-size:12px;line-height:1.35">${m ? `<div>${Number(m.cpu_percent || 0).toFixed(1)}% CPU</div><div class="muted" style="font-size:11px">${m.mem_used_mb}/${m.mem_total_mb}M</div>` : '<span class="muted">No telemetry</span>'}</td>
-        <td class="mono" style="font-size:12px;white-space:nowrap">${esc(hs)}</td>
+        <td class="mono" style="font-size:12px;white-space:nowrap">${esc(hs)}${rtt ? `<div class="muted" style="font-size:11px">${esc(rtt)}</div>` : ''}</td>
       </tr>`;
     }).join('');
   }
@@ -2092,12 +2148,23 @@ function renderNodeInspector(id) {
     <div class="stat-cell"><div class="k">Root Disk</div><div class="v">${m ? `${Number(m.disk_used_gb || 0).toFixed(1)} / ${Number(m.disk_total_gb || 0).toFixed(1)} GB` : '-'}</div></div>
     <div class="stat-cell"><div class="k">Node Uptime</div><div class="v">${m ? fmtTime(m.uptime_secs) : '-'}</div></div>
     <div class="stat-cell"><div class="k">WG Endpoint &amp; Handshake</div><div class="v mono" style="font-size:12px">${esc(ep)} | ${esc(hs)}</div></div>
+    <div class="stat-cell"><div class="k">Tunnel Latency (RTT)</div><div class="v mono">${m && m.tunnel_rtt_ms != null ? `${m.tunnel_rtt_ms} ms` : '-'}</div></div>
     <div class="stat-cell"><div class="k">WG Tunnel RX / TX</div><div class="v mono">${fmtBytes(rx)} / ${fmtBytes(tx)}</div></div>
     <div class="stat-cell"><div class="k">Node Kernel DNAT</div><div class="v">${m ? `${m.nft_accept_pkts} accept / ${m.nft_drop_direct_pkts} blocked` : '-'}</div></div>
     <div class="stat-cell"><div class="k">Conntrack / TCP Stack</div><div class="v" style="font-size:12px">${m ? `${m.conntrack_count}/${m.conntrack_max} | ${esc(m.kernel_tuning?.tcp_congestion_control || '-')} / ${esc(m.kernel_tuning?.default_qdisc || '-')}` : '-'}</div></div>
     <div class="stat-cell"><div class="k">Host SYN Cookies &amp; Backlog</div><div class="v" style="font-size:12px">${m ? `SYN=${m.kernel_tuning?.tcp_syncookies ? 'ON' : 'OFF'} | somaxconn=${m.kernel_tuning?.somaxconn || '-'}` : '-'}</div></div>
     <div class="stat-cell"><div class="k">Public Key</div><div class="v mono" style="font-size:11px;word-break:break-all">${esc(n.public_key)}</div></div>
   `;
+
+  const ac = (latestSnap.node_agent_configs && latestSnap.node_agent_configs[n.id]) || {};
+  if (document.activeElement?.closest('#nodeInspectorCard') == null) {
+    document.getElementById('acScanSecs').value = ac.docker_scan_interval_secs ?? 2;
+    document.getElementById('acHbSecs').value = ac.heartbeat_interval_secs ?? 5;
+    document.getElementById('acMss').value = ac.mss_clamp ?? '';
+    document.getElementById('acIgnoredPorts').value = (ac.ignored_ports || []).join(', ');
+    document.getElementById('acProtectWan').checked = ac.protect_direct_wan !== false;
+    document.getElementById('acBlockIcmp').checked = ac.block_icmp_ping !== false;
+  }
 
   const srvs = (latestSnap.state.servers || []).filter(s => s.node_id === n.id);
   const maps = (latestSnap.state.mappings || []).filter(mp => mp.node_id === n.id);
@@ -2184,6 +2251,45 @@ async function pushDesiredTuningToNode() {
   showToast(data.ok ? `Synced kernel tuning to ${selectedNodeId}` : data.output, data.ok);
 }
 
+async function saveNodeAgentConfig() {
+  if (!selectedNodeId) return;
+  const mssRaw = document.getElementById('acMss').value.trim();
+  const ignored = document.getElementById('acIgnoredPorts').value
+    .split(/[\s,]+/)
+    .map(s => parseInt(s.trim(), 10))
+    .filter(n => Number.isInteger(n) && n >= 1 && n <= 65535);
+  const cfg = {
+    docker_scan_interval_secs: parseInt(document.getElementById('acScanSecs').value || '2', 10),
+    heartbeat_interval_secs: parseInt(document.getElementById('acHbSecs').value || '5', 10),
+    block_icmp_ping: document.getElementById('acBlockIcmp').checked,
+    protect_direct_wan: document.getElementById('acProtectWan').checked,
+    mss_clamp: mssRaw ? parseInt(mssRaw, 10) : null,
+    ignored_ports: ignored
+  };
+  const res = await apiFetch(`/api/nodes/${encodeURIComponent(selectedNodeId)}/command`, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'apply_agent_config', agent_config: cfg })
+  });
+  const data = await res.json().catch(() => ({ ok: false, output: 'Request failed' }));
+  document.getElementById('inspOutputBox').textContent = data.output || 'Saved';
+  showToast(data.ok ? `Synced agent config to ${selectedNodeId}` : (data.output || 'Update failed'), data.ok);
+  refreshSnapshot();
+}
+
+function confirmRestartNodeAgent() {
+  if (!selectedNodeId) return;
+  confirmActionCard({
+    title: `Restart Node Agent: ${selectedNodeId}`,
+    message: `Restart wirenet-node.service on ${selectedNodeId}? Active game flows in kernel nftables stay online during the ~1s systemd restart.`,
+    details: [{ k: 'Node ID', v: selectedNodeId }, { k: 'Action', v: 'Graceful systemd restart' }],
+    confirmText: 'Restart Agent',
+    danger: false,
+    onConfirm: async () => {
+      await runNodeCommand('restart_agent');
+    }
+  });
+}
+
 async function reconcileAllNodes() {
   const nodes = latestSnap.state.nodes || [];
   let okCount = 0;
@@ -2255,9 +2361,9 @@ function openNodeModal(editId = null) {
       <div class="field"><label>WireGuard Tunnel IPv4</label><input id="mn_ip" class="input mono" value="${esc(existing ? existing.tunnel_ip : '10.200.0.')}" placeholder="10.200.0.4"></div>
       <div class="field"><label>WireGuard Public Key</label><input id="mn_key" class="input mono" value="${esc(existing ? existing.public_key : '')}" placeholder="44-char base64 public key"></div>
       ${existing ? `<div class="field"><label>Operational Status</label><select id="mn_status" class="input">
-        <option value="active" ${existing.status==='active'?'selected':''}>active</option>
-        <option value="draining" ${existing.status==='draining'?'selected':''}>draining</option>
-        <option value="disabled" ${existing.status==='disabled'?'selected':''}>disabled (pauses traffic)</option>
+        <option value="active" ${existing.status==='active'?'selected':''}>active (forwards new + existing connections)</option>
+        <option value="draining" ${existing.status==='draining'?'selected':''}>draining (keeps active players, stops new connections)</option>
+        <option value="disabled" ${existing.status==='disabled'?'selected':''}>disabled (removes WireGuard peer &amp; cuts all traffic)</option>
       </select></div>` : ''}
     </div>`,
     `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
@@ -2405,8 +2511,13 @@ function deleteServer(id) {
 }
 
 function calcNextFreePort(publicIp, preferred = 25565, proto = 'tcp') {
+  const reqProto = (proto || 'tcp').toLowerCase();
   const used = new Set((latestSnap.state.mappings || [])
-    .filter(m => m.public_ip === publicIp && (m.protocol || '').toLowerCase() === proto.toLowerCase())
+    .filter(m => {
+      if (m.public_ip !== publicIp) return false;
+      const mp = (m.protocol || '').toLowerCase();
+      return mp === reqProto || mp === 'both' || reqProto === 'both';
+    })
     .map(m => Number(m.public_port)));
   const start = Math.max(1024, Number(preferred) || 25565);
   for (let p = start; p <= 65535; p++) if (!used.has(p)) return p;
@@ -2573,8 +2684,9 @@ function openMappingModal(editId = null, prefill = null) {
       <div class="field"><label>Public Port</label><input id="mm_pport" class="input mono" type="number" value="${defaultPublicPort}" oninput="mmUserEditedPort=true"></div>
       <div class="field"><label>Backend Port</label><input id="mm_bport" class="input mono" type="number" value="${defaultBackend}" ${existing ? '' : 'oninput="refreshSuggestedPort()"'}></div>
       <div class="field"><label>Protocol</label><select id="mm_proto" class="input" ${existing ? '' : 'onchange="refreshSuggestedPort()"'}>
-        <option value="tcp" ${defaultProto==='tcp'?'selected':''}>TCP (Java / RCON / Votifier)</option>
+        <option value="tcp" ${defaultProto==='tcp'?'selected':''}>TCP (Java / Websites / Webhooks / RCON)</option>
         <option value="udp" ${defaultProto==='udp'?'selected':''}>UDP (Bedrock / Voice Chat)</option>
+        <option value="both" ${defaultProto==='both'?'selected':''}>TCP + UDP (Both / Game+Query / Geyser)</option>
       </select></div>
       ${existing ? `<div class="field"><label>Enabled</label><select id="mm_en" class="input">
         <option value="true" ${existing.enabled?'selected':''}>Enabled</option>
@@ -3041,13 +3153,13 @@ async function refreshMinecraftCards() {
   const maps = (latestSnap.state.mappings || []).filter(m => m.enabled);
   const nodeIpById = Object.fromEntries((latestSnap.state.nodes || []).map(n => [n.id, n.tunnel_ip]));
   if (maps.length === 0) { grid.innerHTML = '<div class="muted">No enabled mappings configured.</div>'; return; }
+  grid.innerHTML = '<div class="muted">Probing mapped endpoints concurrently...</div>';
 
-  let html = '';
-  for (const m of maps) {
+  const cards = await Promise.all(maps.map(async m => {
     const target = nodeIpById[m.node_id] || '127.0.0.1';
-    const r = await apiFetch(`/api/minecraft/status?host=${encodeURIComponent(target)}&port=${Number(m.backend_port)}`);
+    const r = await apiFetch(`/api/minecraft/status?host=${encodeURIComponent(target)}&port=${Number(m.backend_port)}&proto=${encodeURIComponent(m.protocol)}`);
     const st = r.ok ? await r.json() : { online: false };
-    html += `<div class="card" style="margin-bottom:0">
+    return `<div class="card" style="margin-bottom:0">
       <div class="card-head">
         <div>
           <div class="card-title">${esc(m.server_id)} (${esc(m.id)})</div>
@@ -3069,8 +3181,8 @@ async function refreshMinecraftCards() {
       </div>
       <div id="ro_${esc(m.id)}" class="terminal-box hidden" style="margin-top:8px;max-height:110px"></div>
     </div>`;
-  }
-  grid.innerHTML = html;
+  }));
+  grid.innerHTML = cards.join('');
 }
 
 async function sendRcon(id) {
@@ -3183,9 +3295,63 @@ async function runSniff() {
 let latestSessions = [];
 async function loadAccessSessions() {
   const r = await apiFetch('/api/auth/sessions');
+  if (r.ok) {
+    latestSessions = await r.json();
+    renderSessionsTable();
+  }
+  loadDomainPolicy();
+}
+
+async function loadDomainPolicy() {
+  const r = await apiFetch('/api/auth/domain');
   if (!r.ok) return;
-  latestSessions = await r.json();
-  renderSessionsTable();
+  const p = await r.json();
+  document.getElementById('domAllowedHosts').value = (p.allowed_hosts || []).join(', ');
+  document.getElementById('domBlockIp').checked = !!p.block_ip_access;
+  document.getElementById('domAllowLoopback').checked = p.allow_loopback !== false;
+  document.getElementById('domBehindProxy').checked = !!p.behind_tls_proxy;
+  const badge = document.getElementById('domLockBadge');
+  if (badge) {
+    badge.className = p.block_ip_access ? 'pill ok' : 'pill warn';
+    badge.textContent = p.block_ip_access ? `Locked to ${(p.allowed_hosts || [])[0] || 'Domain'}` : 'IP Allowed';
+  }
+  updateNginxProxySnippet();
+}
+
+function updateNginxProxySnippet() {
+  const el = document.getElementById('nginxProxySnippet');
+  if (!el) return;
+  const firstDomain = (document.getElementById('domAllowedHosts')?.value || '').split(',')[0].trim() || 'net.yourdomain.com';
+  el.textContent = `# 1. Bind WireNet Dashboard to loopback & disable port 8080 in UFW:\n` +
+    `#    sudo wirenet dashboard install --listen 127.0.0.1:8080 && sudo systemctl restart wirenet-dashboard\n` +
+    `#    sudo ufw delete allow 8080/tcp\n` +
+    `# 2. Nginx reverse proxy (/etc/nginx/sites-available/wirenet-dash.conf) + certbot --nginx -d ${firstDomain}:\n` +
+    `server {\n` +
+    `    listen 80;\n` +
+    `    server_name ${firstDomain};\n` +
+    `    location / {\n` +
+    `        proxy_pass http://127.0.0.1:8080;\n` +
+    `        proxy_set_header Host $host;\n` +
+    `        proxy_set_header X-Forwarded-Proto $scheme;\n` +
+    `        proxy_set_header X-Forwarded-For $remote_addr;\n` +
+    `        proxy_buffering off;\n` +
+    `    }\n` +
+    `}`;
+}
+
+async function saveDomainPolicy() {
+  const hosts = (document.getElementById('domAllowedHosts').value || '')
+    .split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  const payload = {
+    allowed_hosts: hosts,
+    block_ip_access: document.getElementById('domBlockIp').checked,
+    allow_loopback: document.getElementById('domAllowLoopback').checked,
+    behind_tls_proxy: document.getElementById('domBehindProxy').checked
+  };
+  const r = await apiFetch('/api/auth/domain', { method: 'POST', body: JSON.stringify(payload) });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  await loadDomainPolicy();
+  showToast('Domain security policy updated', true);
 }
 
 function renderSessionsTable() {

@@ -110,7 +110,7 @@ impl GatewayReconciler {
             if let Some(node) = state
                 .nodes
                 .iter()
-                .find(|n| n.id == mapping.node_id && !n.status.eq_ignore_ascii_case("disabled"))
+                .find(|n| n.id == mapping.node_id && n.status.eq_ignore_ascii_case("active"))
             {
                 rules.push(GatewayMappingRule {
                     public_ip: mapping.public_ip.clone(),
@@ -297,6 +297,7 @@ impl GatewayServer {
                                                 assigned_mappings: Vec::new(),
                                                 error: Some("invalid control token".to_string()),
                                                 wg_mtu: None,
+                                                agent_config: None,
                                             })
                                             .await;
                                         break;
@@ -314,6 +315,7 @@ impl GatewayServer {
                                             assigned_mappings: assigned,
                                             error: None,
                                             wg_mtu: store.get_wg_mtu(),
+                                            agent_config: node_agent_cfg_for(&store, &node_id),
                                         })
                                         .await;
                                 }
@@ -367,6 +369,7 @@ impl GatewayServer {
                                             timestamp_ms,
                                             assigned_mappings: assigned,
                                             wg_mtu: store.get_wg_mtu(),
+                                            agent_config: node_agent_cfg_for(&store, &node_id),
                                         })
                                         .await;
                                 }
@@ -393,6 +396,10 @@ impl GatewayServer {
             });
         }
     }
+}
+
+fn node_agent_cfg_for(store: &Store, node_id: &str) -> Option<crate::protocol::NodeAgentConfig> {
+    store.get_node_agent_config(node_id)
 }
 
 fn assigned_mappings_for_node(store: &Store, node_id: &str) -> Vec<AssignedMapping> {

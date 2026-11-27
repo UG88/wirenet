@@ -1,6 +1,6 @@
 use super::docker_watcher::DockerWatcher;
 use crate::config::NodeConfig;
-use crate::net::firewall::{FirewallEngine, NodeMappingRule};
+use crate::net::firewall::{FirewallEngine, NodeFirewallOptions, NodeMappingRule};
 use crate::net::routing::PolicyRoutingManager;
 use crate::net::sys::{
     apply_kernel_tuning, compute_cpu_percent, ensure_token, iface_mtu, os_release_pretty,
@@ -11,17 +11,19 @@ use crate::net::telemetry::{read_interface_stats, read_protection_status, read_w
 use crate::net::wireguard::{WireGuardInterface, WireGuardPeer};
 use crate::ops::doctor::DoctorManager;
 use crate::protocol::{
-    AssignedMapping, Message, NodeRemoteAction, NodeTelemetrySnapshot, PortMapping, ProtocolType,
-    WireNetCodec,
+    AssignedMapping, Message, NodeAgentConfig, NodeRemoteAction, NodeTelemetrySnapshot,
+    PortMapping, ProtocolType, WireNetCodec,
 };
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 use tracing::{debug, info, warn};
+
+const NODE_AGENT_CFG_PATH: &str = "/etc/wirenet/node_agent_cfg.json";
 
 pub struct NodeReconciler;
 
@@ -108,10 +110,31 @@ impl NodeReconciler {
         assigned_mappings: &[AssignedMapping],
         last_nft: Option<&Mutex<Option<String>>>,
     ) -> Result<()> {
+        Self::reconcile_with_opts(
+            node_tunnel_ip,
+            wg_iface,
+            active_ports,
+            assigned_mappings,
+            &NodeAgentConfig::default(),
+            last_nft,
+        )
+    }
+
+    pub fn reconcile_with_opts(
+        node_tunnel_ip: &str,
+        wg_iface: &str,
+        active_ports: &[PortMapping],
+        assigned_mappings: &[AssignedMapping],
+        agent_cfg: &NodeAgentConfig,
+        last_nft: Option<&Mutex<Option<String>>>,
+    ) -> Result<()> {
         validate_ipv4(node_tunnel_ip)?;
         let mut rules = Vec::new();
 
         for p in active_ports {
+            if agent_cfg.ignored_ports.contains(&p.port) {
+                continue;
+            }
             let container_ip = p.container_ip.clone().unwrap_or_else(|| "127.0.0.1".into());
             let target_port = if p.container_port > 0 {
                 p.container_port
@@ -145,24 +168,43 @@ impl NodeReconciler {
         // Include any Gateway-assigned backend ports that don't yet have a discovered container,
         // so direct WAN ingress to those ports remains blocked on the node even while starting.
         for a in assigned_mappings {
-            let proto = a.protocol.to_ascii_lowercase();
-            if !rules
-                .iter()
-                .any(|r| r.backend_port == a.backend_port && r.protocol == proto)
-            {
-                rules.push(NodeMappingRule {
-                    node_tunnel_ip: node_tunnel_ip.to_string(),
-                    backend_port: a.backend_port,
-                    protocol: proto,
-                    container_ip: "127.0.0.1".to_string(),
-                    container_port: a.backend_port,
-                });
+            if agent_cfg.ignored_ports.contains(&a.backend_port) {
+                continue;
+            }
+            let expanded: Vec<String> = if a.protocol.eq_ignore_ascii_case("both") {
+                vec!["tcp".to_string(), "udp".to_string()]
+            } else {
+                vec![a.protocol.to_ascii_lowercase()]
+            };
+            for proto in expanded {
+                if !rules
+                    .iter()
+                    .any(|r| r.backend_port == a.backend_port && r.protocol == proto)
+                {
+                    rules.push(NodeMappingRule {
+                        node_tunnel_ip: node_tunnel_ip.to_string(),
+                        backend_port: a.backend_port,
+                        protocol: proto,
+                        container_ip: "127.0.0.1".to_string(),
+                        container_port: a.backend_port,
+                    });
+                }
             }
         }
 
         let eff_mtu = iface_mtu(wg_iface).unwrap_or(1420);
-        let mss_clamp = Some(eff_mtu.saturating_sub(60).clamp(1160, 1440));
-        let nft = FirewallEngine::render_node_nftables_with_mss(&rules, wg_iface, mss_clamp)?;
+        let mss_clamp = Some(
+            agent_cfg
+                .mss_clamp
+                .unwrap_or_else(|| eff_mtu.saturating_sub(60))
+                .clamp(1160, 1440),
+        );
+        let nft_opts = NodeFirewallOptions {
+            mss_clamp,
+            block_icmp_ping: agent_cfg.block_icmp_ping,
+            protect_direct_wan: agent_cfg.protect_direct_wan,
+        };
+        let nft = FirewallEngine::render_node_nftables_with_opts(&rules, wg_iface, &nft_opts)?;
         if let Some(cache) = last_nft {
             if let Ok(guard) = cache.lock() {
                 if guard.as_deref() == Some(nft.as_str()) {
@@ -192,6 +234,25 @@ pub struct NodeAgent {
     last_nft: Mutex<Option<String>>,
     assigned_mappings: Mutex<Vec<AssignedMapping>>,
     last_cpu: Mutex<Option<CpuSample>>,
+    agent_config: Mutex<NodeAgentConfig>,
+    last_rtt_ms: Mutex<Option<u32>>,
+}
+
+fn load_persisted_agent_config() -> NodeAgentConfig {
+    std::fs::read_to_string(NODE_AGENT_CFG_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<NodeAgentConfig>(&s).ok())
+        .filter(|c| c.validate().is_ok())
+        .unwrap_or_default()
+}
+
+fn persist_agent_config(cfg: &NodeAgentConfig) {
+    if let Some(parent) = Path::new(NODE_AGENT_CFG_PATH).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(NODE_AGENT_CFG_PATH, json);
+    }
 }
 
 impl NodeAgent {
@@ -203,6 +264,8 @@ impl NodeAgent {
             last_nft: Mutex::new(None),
             assigned_mappings: Mutex::new(Vec::new()),
             last_cpu: Mutex::new(read_cpu_sample()),
+            agent_config: Mutex::new(load_persisted_agent_config()),
+            last_rtt_ms: Mutex::new(None),
         }
     }
 
@@ -265,11 +328,46 @@ impl NodeAgent {
         Ok(())
     }
 
+    fn current_agent_config(&self) -> NodeAgentConfig {
+        self.agent_config
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn apply_synced_agent_config(&self, next_opt: Option<NodeAgentConfig>) -> bool {
+        let Some(cfg) = next_opt.filter(|c| c.validate().is_ok()) else {
+            return false;
+        };
+        if let Ok(mut g) = self.agent_config.lock() {
+            if *g == cfg {
+                return false;
+            }
+            *g = cfg.clone();
+        }
+        persist_agent_config(&cfg);
+        true
+    }
+
+    fn filter_ignored_ports(&self, ports: Vec<PortMapping>) -> Vec<PortMapping> {
+        let ignored = self.current_agent_config().ignored_ports;
+        if ignored.is_empty() {
+            ports
+        } else {
+            ports
+                .into_iter()
+                .filter(|p| !ignored.contains(&p.port))
+                .collect()
+        }
+    }
+
     async fn local_reconcile_loop(&self) {
         let mut last_ports = Vec::new();
         loop {
+            let acfg = self.current_agent_config();
             match self.docker_watcher.scan_active_ports().await {
-                Ok(current_ports) => {
+                Ok(raw_ports) => {
+                    let current_ports = self.filter_ignored_ports(raw_ports);
                     if current_ports != last_ports {
                         info!(
                             "[Docker Watcher] Discovered {} active game port(s); reconciling kernel DNAT",
@@ -282,11 +380,12 @@ impl NodeAgent {
                         .lock()
                         .map(|g| g.clone())
                         .unwrap_or_default();
-                    if let Err(e) = NodeReconciler::reconcile_with_cache(
+                    if let Err(e) = NodeReconciler::reconcile_with_opts(
                         &self.config.virtual_ip,
                         &self.config.wg_iface,
                         &current_ports,
                         &assigned,
+                        &acfg,
                         Some(&self.last_nft),
                     ) {
                         warn!("[Node Agent] Kernel route reconciliation failed: {e:#}");
@@ -294,7 +393,8 @@ impl NodeAgent {
                 }
                 Err(e) => debug!("Docker scan notice: {e:#}"),
             }
-            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let delay_secs = acfg.docker_scan_interval_secs.clamp(1, 60);
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
         }
     }
 
@@ -331,6 +431,7 @@ impl NodeAgent {
                 assigned_mappings,
                 error,
                 wg_mtu,
+                agent_config,
             })) => {
                 if !success {
                     bail!("gateway rejected registration: {:?}", error);
@@ -341,6 +442,7 @@ impl NodeAgent {
                 if let Ok(mut g) = self.assigned_mappings.lock() {
                     *g = assigned_mappings;
                 }
+                let _ = self.apply_synced_agent_config(agent_config);
                 info!("[Node Agent] Registered with Gateway v{gateway_version}");
             }
             Some(Ok(other)) => bail!("unexpected handshake response: {other:?}"),
@@ -348,18 +450,30 @@ impl NodeAgent {
             None => bail!("gateway closed stream during registration"),
         }
 
-        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        let mut hb_secs = self
+            .current_agent_config()
+            .heartbeat_interval_secs
+            .clamp(2, 60);
+        let mut ticker = tokio::time::interval(Duration::from_secs(hb_secs));
         let mut last_reported_ports: Vec<PortMapping> = Vec::new();
+        let mut pending_hb_sent: Option<Instant> = None;
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
+                    let cur_hb = self.current_agent_config().heartbeat_interval_secs.clamp(2, 60);
+                    if cur_hb != hb_secs {
+                        hb_secs = cur_hb;
+                        ticker = tokio::time::interval(Duration::from_secs(hb_secs));
+                        ticker.tick().await;
+                    }
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as u64;
 
                     let metrics = self.collect_snapshot();
+                    pending_hb_sent = Some(Instant::now());
                     framed.send(Message::Heartbeat {
                         node_id: self.config.node_id.clone(),
                         timestamp_ms: now_ms,
@@ -367,7 +481,8 @@ impl NodeAgent {
                         metrics: Some(metrics),
                     }).await?;
 
-                    if let Ok(active_ports) = self.docker_watcher.scan_active_ports().await {
+                    if let Ok(raw_ports) = self.docker_watcher.scan_active_ports().await {
+                        let active_ports = self.filter_ignored_ports(raw_ports);
                         if active_ports != last_reported_ports {
                             framed.send(Message::PortSync {
                                 node_id: self.config.node_id.clone(),
@@ -380,16 +495,23 @@ impl NodeAgent {
                 }
                 msg = framed.next() => {
                     match msg {
-                        Some(Ok(Message::HeartbeatAck { assigned_mappings, wg_mtu, .. })) => {
+                        Some(Ok(Message::HeartbeatAck { assigned_mappings, wg_mtu, agent_config, .. })) => {
+                            if let Some(sent_at) = pending_hb_sent.take() {
+                                if let Ok(mut r) = self.last_rtt_ms.lock() {
+                                    *r = Some(sent_at.elapsed().as_millis().min(60_000) as u32);
+                                }
+                            }
                             if let Some(mtu) = wg_mtu.filter(|m| (1280..=1500).contains(m)) {
                                 self.sync_wg_mtu(mtu);
                             }
                             if let Ok(mut g) = self.assigned_mappings.lock() {
                                 *g = assigned_mappings;
                             }
+                            let _ = self.apply_synced_agent_config(agent_config);
                         }
                         Some(Ok(Message::NodeCommand { request_id, action })) => {
-                            let is_reconcile = matches!(action, NodeRemoteAction::Reconcile);
+                            let is_reconcile = matches!(action, NodeRemoteAction::Reconcile | NodeRemoteAction::ApplyAgentConfig { .. });
+                            let should_restart = matches!(action, NodeRemoteAction::RestartAgent);
                             let (success, output) = self.handle_remote_command(action).await;
                             framed.send(Message::NodeCommandResult {
                                 request_id,
@@ -397,8 +519,15 @@ impl NodeAgent {
                                 success,
                                 output,
                             }).await?;
+                            if should_restart {
+                                tokio::spawn(async {
+                                    tokio::time::sleep(Duration::from_millis(350)).await;
+                                    std::process::exit(0);
+                                });
+                            }
                             if is_reconcile {
-                                if let Ok(active_ports) = self.docker_watcher.scan_active_ports().await {
+                                if let Ok(raw_ports) = self.docker_watcher.scan_active_ports().await {
+                                    let active_ports = self.filter_ignored_ports(raw_ports);
                                     framed.send(Message::PortSync {
                                         node_id: self.config.node_id.clone(),
                                         virtual_ip: self.config.virtual_ip.clone(),
@@ -475,6 +604,7 @@ impl NodeAgent {
             conntrack_count: prot.conntrack_count,
             conntrack_max: prot.conntrack_max,
             kernel_tuning: read_kernel_tuning(),
+            tunnel_rtt_ms: self.last_rtt_ms.lock().ok().and_then(|g| *g),
         }
     }
 
@@ -488,21 +618,24 @@ impl NodeAgent {
                     &self.config.wg_iface,
                     Some(&self.config.gateway_tunnel_ip),
                 );
-                let ports = self
-                    .docker_watcher
-                    .scan_active_ports()
-                    .await
-                    .unwrap_or_default();
+                let ports = self.filter_ignored_ports(
+                    self.docker_watcher
+                        .scan_active_ports()
+                        .await
+                        .unwrap_or_default(),
+                );
                 let assigned = self
                     .assigned_mappings
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
-                match NodeReconciler::reconcile_with_cache(
+                let acfg = self.current_agent_config();
+                match NodeReconciler::reconcile_with_opts(
                     &self.config.virtual_ip,
                     &self.config.wg_iface,
                     &ports,
                     &assigned,
+                    &acfg,
                     None,
                 ) {
                     Ok(()) => {
@@ -599,6 +732,17 @@ impl NodeAgent {
                         }
                     })
                     .unwrap_or_else(|| "Unable to query Docker daemon on node.".to_string()),
+                    "network" => {
+                        let rules = run_output("ip", &["rule", "show"])
+                            .ok()
+                            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                            .unwrap_or_default();
+                        let t100 = run_output("ip", &["route", "show", "table", "100"])
+                            .ok()
+                            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                            .unwrap_or_default();
+                        format!("=== ip rule ===\n{rules}\n=== ip route table 100 ===\n{t100}")
+                    }
                     _ => {
                         let data = tail_file_lines(Path::new("/var/log/wirenet-node.log"), n);
                         if data.is_empty() {
@@ -634,6 +778,53 @@ impl NodeAgent {
                 ),
                 Err(e) => (false, format!("Node kernel tuning error: {e:#}")),
             },
+            NodeRemoteAction::ApplyAgentConfig { config } => {
+                if let Err(e) = config.validate() {
+                    return (false, format!("Invalid agent config: {e:#}"));
+                }
+                let _ = self.apply_synced_agent_config(Some(config.clone()));
+                let ports = self.filter_ignored_ports(
+                    self.docker_watcher
+                        .scan_active_ports()
+                        .await
+                        .unwrap_or_default(),
+                );
+                let assigned = self
+                    .assigned_mappings
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                match NodeReconciler::reconcile_with_opts(
+                    &self.config.virtual_ip,
+                    &self.config.wg_iface,
+                    &ports,
+                    &assigned,
+                    &config,
+                    None,
+                ) {
+                    Ok(()) => (
+                        true,
+                        format!(
+                            "Node {} config applied: scan={}s, hb={}s, icmp_block={}, direct_wan_block={}, mss={:?}, ignored={:?}",
+                            self.config.node_id,
+                            config.docker_scan_interval_secs,
+                            config.heartbeat_interval_secs,
+                            config.block_icmp_ping,
+                            config.protect_direct_wan,
+                            config.mss_clamp,
+                            config.ignored_ports
+                        ),
+                    ),
+                    Err(e) => (false, format!("Config saved but nft apply failed: {e:#}")),
+                }
+            }
+            NodeRemoteAction::RestartAgent => (
+                true,
+                format!(
+                    "Node {} restarting wirenet-node agent...",
+                    self.config.node_id
+                ),
+            ),
         }
     }
 }

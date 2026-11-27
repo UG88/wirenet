@@ -344,11 +344,12 @@ impl FirewallEngine {
         for r in rules {
             validate_ipv4(&r.public_ip)?;
             validate_ipv4(&r.node_tunnel_ip)?;
-            let proto = normalize_proto(&r.protocol)?;
             if r.public_port == 0 || r.backend_port == 0 {
                 bail!("mapping ports must be 1..=65535");
             }
-            validated_rules.push((r, proto));
+            for proto in expand_protos(&r.protocol)? {
+                validated_rules.push((r, proto));
+            }
         }
 
         let mut ban_elements = Vec::new();
@@ -587,15 +588,30 @@ impl FirewallEngine {
         Ok(s)
     }
 
-    /// Renders an atomic, portable nftables ruleset for Node (conntrack reply mark, direct container DNAT, private backend drop).
+    /// Options controlling node firewall behavior (direct WAN blocking, ping stealth, and TCP MSS clamp).
     pub fn render_node_nftables(rules: &[NodeMappingRule], wg_iface: &str) -> Result<String> {
-        Self::render_node_nftables_with_mss(rules, wg_iface, Some(1360))
+        Self::render_node_nftables_with_opts(rules, wg_iface, &NodeFirewallOptions::default())
     }
 
     pub fn render_node_nftables_with_mss(
         rules: &[NodeMappingRule],
         wg_iface: &str,
         mss_clamp: Option<u16>,
+    ) -> Result<String> {
+        Self::render_node_nftables_with_opts(
+            rules,
+            wg_iface,
+            &NodeFirewallOptions {
+                mss_clamp,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn render_node_nftables_with_opts(
+        rules: &[NodeMappingRule],
+        wg_iface: &str,
+        opts: &NodeFirewallOptions,
     ) -> Result<String> {
         validate_iface(wg_iface)?;
 
@@ -604,13 +620,14 @@ impl FirewallEngine {
         for r in rules {
             validate_ipv4(&r.node_tunnel_ip)?;
             validate_ipv4(&r.container_ip)?;
-            let proto = normalize_proto(&r.protocol)?;
             if r.backend_port == 0 || r.container_port == 0 {
                 bail!("node mapping ports must be 1..=65535");
             }
-            protected_ports.insert((proto, r.backend_port));
-            protected_ports.insert((proto, r.container_port));
-            validated_rules.push((r, proto));
+            for proto in expand_protos(&r.protocol)? {
+                protected_ports.insert((proto, r.backend_port));
+                protected_ports.insert((proto, r.container_port));
+                validated_rules.push((r, proto));
+            }
         }
 
         let mut s = String::new();
@@ -656,7 +673,7 @@ impl FirewallEngine {
         // plugin traffic (HTTPS/APIs/DB/external 25565 or 19132) stays unrestricted.
         s.push_str("    chain forward {\n");
         s.push_str("        type filter hook forward priority -10; policy accept;\n");
-        if let Some(mss) = mss_clamp {
+        if let Some(mss) = opts.mss_clamp {
             let safe_mss = mss.clamp(1160, 1440);
             s.push_str(&format!(
                 "        iifname \"{wg_iface}\" tcp flags syn / syn,rst tcp option maxseg size set {safe_mss}\n"
@@ -669,17 +686,19 @@ impl FirewallEngine {
             "        iifname \"{wg_iface}\" oifname \"{wg_iface}\" counter name \"wirenet_node_drop_direct\" drop\n"
         ));
         s.push_str("        ct state established,related accept\n");
-        let mut forward_targets: BTreeSet<(String, &'static str, u16)> = BTreeSet::new();
-        for (r, proto) in &validated_rules {
-            if r.container_ip != "127.0.0.1" {
-                forward_targets.insert((r.container_ip.clone(), *proto, r.container_port));
-                forward_targets.insert((r.container_ip.clone(), *proto, r.backend_port));
+        if opts.protect_direct_wan {
+            let mut forward_targets: BTreeSet<(String, &'static str, u16)> = BTreeSet::new();
+            for (r, proto) in &validated_rules {
+                if r.container_ip != "127.0.0.1" {
+                    forward_targets.insert((r.container_ip.clone(), *proto, r.container_port));
+                    forward_targets.insert((r.container_ip.clone(), *proto, r.backend_port));
+                }
             }
-        }
-        for (cip, proto, port) in &forward_targets {
-            s.push_str(&format!(
-                "        iifname != \"{wg_iface}\" ip daddr {cip} {proto} dport {port} ct state new counter name \"wirenet_node_drop_direct\" drop\n"
-            ));
+            for (cip, proto, port) in &forward_targets {
+                s.push_str(&format!(
+                    "        iifname != \"{wg_iface}\" ip daddr {cip} {proto} dport {port} ct state new counter name \"wirenet_node_drop_direct\" drop\n"
+                ));
+            }
         }
         s.push_str("    }\n\n");
 
@@ -692,13 +711,17 @@ impl FirewallEngine {
         s.push_str("        iifname \"pterodactyl*\" accept\n");
         s.push_str("        iifname \"br-*\" accept\n");
         s.push_str("        ct state established,related accept\n");
-        s.push_str(&format!(
-            "        iifname != \"{wg_iface}\" icmp type echo-request counter name \"wirenet_node_drop_direct\" drop\n"
-        ));
-        for (proto, port) in &protected_ports {
+        if opts.block_icmp_ping {
             s.push_str(&format!(
-                "        iifname != \"{wg_iface}\" {proto} dport {port} counter name \"wirenet_node_drop_direct\" drop\n"
+                "        iifname != \"{wg_iface}\" icmp type echo-request counter name \"wirenet_node_drop_direct\" drop\n"
             ));
+        }
+        if opts.protect_direct_wan {
+            for (proto, port) in &protected_ports {
+                s.push_str(&format!(
+                    "        iifname != \"{wg_iface}\" {proto} dport {port} counter name \"wirenet_node_drop_direct\" drop\n"
+                ));
+            }
         }
         s.push_str("    }\n");
         s.push_str("}\n");
@@ -744,11 +767,29 @@ impl FirewallEngine {
     }
 }
 
-fn normalize_proto(proto: &str) -> Result<&'static str> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeFirewallOptions {
+    pub mss_clamp: Option<u16>,
+    pub block_icmp_ping: bool,
+    pub protect_direct_wan: bool,
+}
+
+impl Default for NodeFirewallOptions {
+    fn default() -> Self {
+        Self {
+            mss_clamp: Some(1360),
+            block_icmp_ping: true,
+            protect_direct_wan: true,
+        }
+    }
+}
+
+fn expand_protos(proto: &str) -> Result<Vec<&'static str>> {
     match proto.trim().to_ascii_lowercase().as_str() {
-        "tcp" => Ok("tcp"),
-        "udp" => Ok("udp"),
-        other => bail!("unsupported protocol {other:?}; expected tcp or udp"),
+        "tcp" => Ok(vec!["tcp"]),
+        "udp" => Ok(vec!["udp"]),
+        "both" => Ok(vec!["tcp", "udp"]),
+        other => bail!("unsupported protocol {other:?}; expected tcp, udp, or both"),
     }
 }
 
@@ -1023,5 +1064,43 @@ table inet wirenet_gateway {
         parse_nft_counters_text(cnt_text, &mut parsed);
         assert_eq!(parsed.dropped_custom_rule_packets, 9);
         assert_eq!(parsed.node_accepted_packets, 88);
+
+        let both_nft = FirewallEngine::render_gateway_nftables(
+            &[GatewayMappingRule {
+                public_ip: "198.51.100.10".into(),
+                public_port: 19132,
+                protocol: "both".into(),
+                node_tunnel_ip: "10.200.0.2".into(),
+                backend_port: 19132,
+            }],
+            &[],
+            Some("eth0"),
+            "wg0",
+            ShieldProfile::Standard,
+        )
+        .unwrap();
+        assert!(both_nft.contains("tcp dport 19132"));
+        assert!(both_nft.contains("udp dport 19132"));
+
+        let node_open = FirewallEngine::render_node_nftables_with_opts(
+            &[NodeMappingRule {
+                node_tunnel_ip: "10.200.0.2".into(),
+                backend_port: 19132,
+                protocol: "both".into(),
+                container_ip: "172.18.0.2".into(),
+                container_port: 19132,
+            }],
+            "wg0",
+            &NodeFirewallOptions {
+                mss_clamp: Some(1320),
+                block_icmp_ping: false,
+                protect_direct_wan: false,
+            },
+        )
+        .unwrap();
+        assert!(node_open.contains("tcp dport 19132"));
+        assert!(node_open.contains("udp dport 19132"));
+        assert!(!node_open.contains("echo-request"));
+        assert!(!node_open.contains("ct state new counter name \"wirenet_node_drop_direct\" drop"));
     }
 }

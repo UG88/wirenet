@@ -17,7 +17,7 @@ use crate::net::telemetry::{
 };
 use crate::net::ShieldProfile;
 use crate::ops::doctor::{DoctorManager, DoctorReport};
-use crate::protocol::{NodeRemoteAction, NodeTelemetrySnapshot};
+use crate::protocol::{NodeAgentConfig, NodeRemoteAction, NodeTelemetrySnapshot};
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{ConnectInfo, Path as AxumPath, Query, Request, State},
@@ -72,6 +72,26 @@ struct StoredAdminPassword {
     enabled: bool,
     #[serde(default = "default_true")]
     allow_token_web_login: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct DashboardDomainPolicy {
+    allowed_hosts: Vec<String>,
+    block_ip_access: bool,
+    allow_loopback: bool,
+    behind_tls_proxy: bool,
+}
+
+impl Default for DashboardDomainPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_hosts: Vec::new(),
+            block_ip_access: false,
+            allow_loopback: true,
+            behind_tls_proxy: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -155,6 +175,7 @@ struct FirewallRuleToggleInput {
 pub struct McStatusQuery {
     pub host: Option<String>,
     pub port: Option<u16>,
+    pub proto: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -222,6 +243,7 @@ struct NodeCommandApiInput {
     source: Option<String>,
     lines: Option<usize>,
     tuning: Option<KernelTuningConfig>,
+    agent_config: Option<NodeAgentConfig>,
 }
 
 #[derive(Serialize)]
@@ -255,6 +277,7 @@ struct DashboardSnapshot {
     logs: Vec<SystemLogEntry>,
     shield_logs: Vec<SystemLogEntry>,
     optimizations: OptimizationsView,
+    node_agent_configs: HashMap<String, NodeAgentConfig>,
 }
 
 enum AuthActor {
@@ -346,6 +369,10 @@ fn router_from_state(app: AppState) -> Router {
         .route("/api/auth/sessions", get(auth_sessions_list_handler))
         .route("/api/auth/password", post(auth_password_handler))
         .route("/api/auth/rotate-token", post(auth_rotate_token_handler))
+        .route(
+            "/api/auth/domain",
+            get(get_domain_policy_handler).post(set_domain_policy_handler),
+        )
         .route("/api/stream", get(stream_handler))
         .route("/api/snapshot", get(snapshot_handler))
         .route("/api/telemetry", get(telemetry_handler))
@@ -394,7 +421,10 @@ fn router_from_state(app: AppState) -> Router {
         .route("/api/minecraft/status", get(minecraft_status_handler))
         .route("/api/minecraft/rcon", post(minecraft_rcon_handler))
         .route("/api/packets/sniff", get(sniff_packets_handler))
-        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            host_and_security_middleware,
+        ))
         .with_state(app)
 }
 
@@ -434,9 +464,89 @@ pub async fn serve_with_token_file(
     .context("running dashboard")
 }
 
-async fn security_headers_middleware(req: Request, next: Next) -> Response {
+fn current_domain_policy(app: &AppState) -> DashboardDomainPolicy {
+    app.store
+        .get_setting_json::<DashboardDomainPolicy>("dashboard_domain_policy")
+        .unwrap_or_default()
+}
+
+fn extract_host_only(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_string()
+    } else {
+        raw.split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn is_https_request(headers: &HeaderMap, policy: &DashboardDomainPolicy) -> bool {
+    policy.behind_tls_proxy
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                v.split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("https")
+            })
+            .unwrap_or(false)
+}
+
+fn host_allowed_by_policy(host: &str, policy: &DashboardDomainPolicy) -> bool {
+    if !policy.block_ip_access || policy.allowed_hosts.is_empty() {
+        return true;
+    }
+    if policy.allow_loopback && matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    policy
+        .allowed_hosts
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(host))
+}
+
+async fn host_and_security_middleware(
+    State(app): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let policy = current_domain_policy(&app);
+    let host = extract_host_only(req.headers());
+    let is_https = is_https_request(req.headers(), &policy);
     let is_sse = req.uri().path() == "/api/stream";
-    let mut resp = next.run(req).await;
+
+    let mut resp = if !host_allowed_by_policy(&host, &policy) {
+        (
+            StatusCode::FORBIDDEN,
+            "Direct IP or unconfigured host access is disabled. Open this dashboard via its configured domain.",
+        )
+            .into_response()
+    } else {
+        next.run(req).await
+    };
+
     let headers = resp.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -451,6 +561,12 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, max-age=0"),
+        );
+    }
+    if is_https {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         );
     }
     headers.insert(
@@ -592,9 +708,10 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn session_cookie_header(sid: &str, max_age: i64) -> HeaderValue {
+fn session_cookie_header(sid: &str, max_age: i64, secure: bool) -> HeaderValue {
+    let sec_flag = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+        "{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{sec_flag}"
     ))
     .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
@@ -838,6 +955,7 @@ async fn auth_login_handler(
     )
     .await;
 
+    let secure_cookie = is_https_request(&headers, &current_domain_policy(&app));
     let mut resp = Json(serde_json::json!({
         "ok": true,
         "username": username,
@@ -847,7 +965,7 @@ async fn auth_login_handler(
     .into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        session_cookie_header(&sid, SESSION_TTL_SECS),
+        session_cookie_header(&sid, SESSION_TTL_SECS, secure_cookie),
     );
     resp
 }
@@ -867,9 +985,12 @@ async fn auth_logout_handler(
         &format!("{} signed out", actor.label()),
     )
     .await;
+    let secure_cookie = is_https_request(&headers, &current_domain_policy(&app));
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
-    resp.headers_mut()
-        .insert(header::SET_COOKIE, session_cookie_header("", 0));
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie_header("", 0, secure_cookie),
+    );
     Ok(resp)
 }
 
@@ -1072,6 +1193,88 @@ async fn auth_rotate_token_handler(
     ))
 }
 
+async fn get_domain_policy_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<DashboardDomainPolicy>> {
+    authorize_request(&headers, &app, false).await?;
+    Ok(Json(current_domain_policy(&app)))
+}
+
+async fn set_domain_policy_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<DashboardDomainPolicy>,
+) -> ApiResult<Json<DashboardDomainPolicy>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let mut clean_hosts = Vec::new();
+    for raw in &input.allowed_hosts {
+        let h = raw
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if h.is_empty() {
+            continue;
+        }
+        if h.parse::<IpAddr>().is_ok() {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("allowed_hosts must contain domains/subdomains, not raw IP {h:?}"),
+            ));
+        }
+        if h.len() > 253
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid domain/subdomain hostname: {h:?}"),
+            ));
+        }
+        if !clean_hosts.contains(&h) {
+            clean_hosts.push(h);
+        }
+    }
+    if input.block_ip_access && clean_hosts.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "add at least one allowed subdomain or domain before blocking direct IP access".into(),
+        ));
+    }
+    let saved = DashboardDomainPolicy {
+        allowed_hosts: clean_hosts,
+        block_ip_access: input.block_ip_access,
+        allow_loopback: input.allow_loopback,
+        behind_tls_proxy: input.behind_tls_proxy,
+    };
+    app.store
+        .set_setting_json("dashboard_domain_policy", &saved, &actor.label())
+        .map_err(ApiError::from)?;
+    log_event(
+        &app,
+        "SECURITY",
+        "AUTH",
+        &format!(
+            "{} updated domain lock (hosts={:?}, block_ip={}, tls_proxy={})",
+            actor.label(),
+            saved.allowed_hosts,
+            saved.block_ip_access,
+            saved.behind_tls_proxy
+        ),
+    )
+    .await;
+    Ok(Json(saved))
+}
+
 async fn collect_gateway_host_snapshot(app: &AppState) -> NodeTelemetrySnapshot {
     let cpu_percent = if let Some(curr) = read_cpu_sample() {
         let mut prev_g = app.gateway_cpu.lock().await;
@@ -1105,6 +1308,7 @@ async fn collect_gateway_host_snapshot(app: &AppState) -> NodeTelemetrySnapshot 
         conntrack_count: prot.conntrack_count,
         conntrack_max: prot.conntrack_max,
         kernel_tuning: read_kernel_tuning(),
+        tunnel_rtt_ms: None,
     }
 }
 
@@ -1160,6 +1364,11 @@ async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
     };
     let gateway_host = collect_gateway_host_snapshot(app).await;
     let optimizations = current_optimizations(app);
+    let mut node_agent_configs = HashMap::new();
+    for n in &st.nodes {
+        let cfg = app.store.get_node_agent_config(&n.id).unwrap_or_default();
+        node_agent_configs.insert(n.id.clone(), cfg);
+    }
     Ok(DashboardSnapshot {
         telemetry: tele,
         state: st,
@@ -1167,6 +1376,7 @@ async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
         logs,
         shield_logs,
         optimizations,
+        node_agent_configs,
     })
 }
 
@@ -1687,6 +1897,19 @@ async fn node_command_handler(
             tuning.validate().map_err(ApiError::from)?;
             NodeRemoteAction::ApplyTuning { tuning }
         }
+        "apply_agent_config" => {
+            let cfg = input.agent_config.ok_or_else(|| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "agent_config payload required".into(),
+                )
+            })?;
+            app.store
+                .set_node_agent_config(&id, &cfg, &actor.label())
+                .map_err(ApiError::from)?;
+            NodeRemoteAction::ApplyAgentConfig { config: cfg }
+        }
+        "restart_agent" => NodeRemoteAction::RestartAgent,
         other => {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
@@ -2592,9 +2815,40 @@ async fn minecraft_status_handler(
     Query(query): Query<McStatusQuery>,
 ) -> ApiResult<Json<crate::protocol::minecraft::MinecraftStatus>> {
     authorize_request(&headers, &app, false).await?;
-    let host = query.host.unwrap_or_else(|| "127.0.0.1".to_string());
-    let port = query.port.unwrap_or(25565);
-    let status = crate::protocol::minecraft::query_minecraft_status(&host, port).await;
+    let mut host = query.host.unwrap_or_else(|| "127.0.0.1".to_string());
+    let mut port = query.port.unwrap_or(25565);
+    let mut proto = query.proto;
+    // Resolve local Gateway public mapping probes to the active node tunnel IP (Linux OUTPUT bypasses prerouting DNAT).
+    if let Ok(st) = app.store.state() {
+        if let Some(m) = st
+            .mappings
+            .iter()
+            .find(|m| m.enabled && m.public_ip == host && m.public_port == port)
+        {
+            let srv_suspended = st
+                .servers
+                .iter()
+                .find(|s| s.id == m.server_id)
+                .map(|s| s.state.eq_ignore_ascii_case("suspended"))
+                .unwrap_or(false);
+            if !srv_suspended {
+                if let Some(node) = st
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == m.node_id && n.status.eq_ignore_ascii_case("active"))
+                {
+                    host = node.tunnel_ip.clone();
+                    port = m.backend_port;
+                    if proto.is_none() {
+                        proto = Some(m.protocol.clone());
+                    }
+                }
+            }
+        }
+    }
+    let status =
+        crate::protocol::minecraft::query_minecraft_status_for_proto(&host, port, proto.as_deref())
+            .await;
     Ok(Json(status))
 }
 
@@ -3264,6 +3518,154 @@ mod tests {
         srv.abort();
     }
 
+    #[tokio::test]
+    async fn test_domain_lock_node_config_and_both_proto() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let token = "c".repeat(64);
+        let app = build_router(
+            store,
+            PathBuf::from(":memory:"),
+            PathBuf::from("/nonexistent/wg0.conf"),
+            token.clone(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let bh = format!("Authorization: Bearer {token}");
+
+        // Cannot block IP access without setting an allowed domain first
+        let bad_dom = raw_http(
+            addr,
+            "POST",
+            "/api/auth/domain",
+            &[&bh],
+            Some(r#"{"allowed_hosts":[],"block_ip_access":true,"allow_loopback":true,"behind_tls_proxy":false}"#),
+        )
+        .await;
+        assert!(bad_dom.starts_with("HTTP/1.1 400"));
+
+        // Save subdomain + block IP + TLS proxy mode
+        let ok_dom = raw_http(
+            addr,
+            "POST",
+            "/api/auth/domain",
+            &[&bh],
+            Some(r#"{"allowed_hosts":["panel.wirenet.example"],"block_ip_access":true,"allow_loopback":false,"behind_tls_proxy":true}"#),
+        )
+        .await;
+        assert!(ok_dom.starts_with("HTTP/1.1 200"));
+
+        // Raw IP Host header must now be rejected with 403 Forbidden
+        let ip_hit =
+            raw_http_with_host(addr, "203.0.113.10:8080", "GET", "/api/health", &[], None).await;
+        assert!(ip_hit.starts_with("HTTP/1.1 403"));
+
+        // Loopback Host header also rejected when allow_loopback=false
+        let lo_hit =
+            raw_http_with_host(addr, "127.0.0.1:8080", "GET", "/api/health", &[], None).await;
+        assert!(lo_hit.starts_with("HTTP/1.1 403"));
+
+        // Allowed domain succeeds & X-Forwarded-Proto: https emits HSTS + Secure cookie
+        let dom_hit = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "GET",
+            "/api/health",
+            &["X-Forwarded-Proto: https"],
+            None,
+        )
+        .await;
+        assert!(dom_hit.starts_with("HTTP/1.1 200"));
+        assert!(dom_hit
+            .to_ascii_lowercase()
+            .contains("strict-transport-security:"));
+
+        let login_body = format!(r#"{{"token":"{token}"}}"#);
+        let tls_login = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "POST",
+            "/api/auth/login",
+            &["X-Forwarded-Proto: https"],
+            Some(&login_body),
+        )
+        .await;
+        assert!(tls_login.starts_with("HTTP/1.1 200"));
+        let sc = tls_login
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(sc.contains("secure"));
+
+        // Enroll node + server + both-protocol mapping over allowed domain
+        let nr = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "POST",
+            "/api/nodes",
+            &[&bh],
+            Some(&format!(
+                r#"{{"id":"n1","name":"N1","tunnel_ip":"10.200.0.2","public_key":"{}="}}"#,
+                "e".repeat(43)
+            )),
+        )
+        .await;
+        assert!(nr.starts_with("HTTP/1.1 201"));
+
+        let assign_both = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "POST",
+            "/api/ports/assign",
+            &[&bh],
+            Some(r#"{"node_id":"n1","container_name":"geyser","backend_port":19132,"protocol":"both","public_ip":"198.51.100.10","public_port":19132}"#),
+        )
+        .await;
+        assert!(assign_both.starts_with("HTTP/1.1 201"));
+        assert!(assign_both.contains("\"protocol\":\"both\""));
+
+        // UDP or TCP on same IP:19132 must report conflict with 'both'
+        let clash_udp = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "POST",
+            "/api/mappings",
+            &[&bh],
+            Some(r#"{"id":"clash","server_id":"srv-n1-geyser","public_ip":"198.51.100.10","public_port":19132,"backend_port":19132,"protocol":"udp"}"#),
+        )
+        .await;
+        assert!(!clash_udp.starts_with("HTTP/1.1 2"));
+        assert!(clash_udp.contains("already in use"));
+
+        // Persist NodeAgentConfig via command endpoint (valid setting key format)
+        let cfg_resp = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "POST",
+            "/api/nodes/n1/command",
+            &[&bh],
+            Some(r#"{"action":"apply_agent_config","agent_config":{"docker_scan_interval_secs":3,"heartbeat_interval_secs":5,"block_icmp_ping":true,"protect_direct_wan":true,"mss_clamp":1360,"ignored_ports":[8080,2022]}}"#),
+        )
+        .await;
+        assert!(cfg_resp.starts_with("HTTP/1.1 200"));
+        let snap_cfg = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "GET",
+            "/api/snapshot",
+            &[&bh],
+            None,
+        )
+        .await;
+        assert!(snap_cfg.contains("\"ignored_ports\":[8080,2022]"));
+
+        srv.abort();
+    }
+
     async fn raw_http(
         addr: SocketAddr,
         method: &str,
@@ -3271,9 +3673,21 @@ mod tests {
         extra_headers: &[&str],
         body: Option<&str>,
     ) -> String {
+        raw_http_with_host(addr, &addr.to_string(), method, path, extra_headers, body).await
+    }
+
+    async fn raw_http_with_host(
+        addr: SocketAddr,
+        host_hdr: &str,
+        method: &str,
+        path: &str,
+        extra_headers: &[&str],
+        body: Option<&str>,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n");
         for h in extra_headers {
             req.push_str(h);
             req.push_str("\r\n");
