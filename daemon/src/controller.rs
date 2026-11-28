@@ -171,6 +171,146 @@ pub struct AuditEvent {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoyalWhitelistConfig {
+    pub enabled: bool,
+    pub lockdown_active: bool,
+    pub auto_lockdown_on_attack: bool,
+    pub auto_lockdown_trigger_pps: u64,
+    pub auto_lockdown_cooldown_secs: u64,
+    pub min_continuous_secs: u64,
+    pub retention_secs: u64,
+    pub post_expiry_offline_grace_secs: u64,
+}
+
+impl Default for LoyalWhitelistConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lockdown_active: false,
+            auto_lockdown_on_attack: false,
+            auto_lockdown_trigger_pps: 300,
+            auto_lockdown_cooldown_secs: 180,
+            min_continuous_secs: 3600,           // 1 hour continuous
+            retention_secs: 86_400,              // 24 hours saved
+            post_expiry_offline_grace_secs: 600, // 10 min offline after 24h clears IP
+        }
+    }
+}
+
+impl LoyalWhitelistConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(10..=86_400).contains(&self.min_continuous_secs) {
+            bail!("min_continuous_secs must be between 10 and 86400 seconds");
+        }
+        if !(60..=2_592_000).contains(&self.retention_secs) {
+            bail!("retention_secs must be between 60 and 2592000 seconds");
+        }
+        if !(30..=86_400).contains(&self.post_expiry_offline_grace_secs) {
+            bail!("post_expiry_offline_grace_secs must be between 30 and 86400 seconds");
+        }
+        if !(10..=1_000_000).contains(&self.auto_lockdown_trigger_pps) {
+            bail!("auto_lockdown_trigger_pps must be between 10 and 1000000");
+        }
+        if !(10..=3600).contains(&self.auto_lockdown_cooldown_secs) {
+            bail!("auto_lockdown_cooldown_secs must be between 10 and 3600 seconds");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoyalClientEntry {
+    pub ip: String,
+    pub first_connected_at: i64,
+    pub last_seen_at: i64,
+    pub whitelisted_at: Option<i64>,
+    pub total_established_secs: u64,
+    #[serde(default)]
+    pub last_port: u16,
+    #[serde(default)]
+    pub last_protocol: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoyalTickOutcome {
+    pub newly_whitelisted: Vec<String>,
+    pub evicted_ips: Vec<String>,
+    pub set_changed: bool,
+}
+
+/// Deterministic state machine tracking continuous established players:
+/// promotes after `min_continuous_secs` (1h), preserves for `retention_secs` (24h),
+/// and clears after 24h only once offline for >= `post_expiry_offline_grace_secs` (10m).
+pub fn advance_loyal_tracker(
+    entries: &mut Vec<LoyalClientEntry>,
+    active_ips: &[(String, u16, String)],
+    now_ts: i64,
+    cfg: &LoyalWhitelistConfig,
+) -> LoyalTickOutcome {
+    use std::collections::HashMap;
+    let mut active_map: HashMap<String, (u16, String)> = HashMap::new();
+    for (ip, port, proto) in active_ips {
+        active_map
+            .entry(ip.clone())
+            .or_insert_with(|| (*port, proto.clone()));
+    }
+
+    let mut outcome = LoyalTickOutcome::default();
+    let mut kept = Vec::with_capacity(entries.len() + active_map.len());
+
+    for mut e in entries.drain(..) {
+        if let Some((port, proto)) = active_map.remove(&e.ip) {
+            let gap = now_ts - e.last_seen_at;
+            if e.whitelisted_at.is_none() && gap > 30 {
+                e.first_connected_at = now_ts;
+                e.total_established_secs = 0;
+            } else if gap > 0 {
+                e.total_established_secs = e.total_established_secs.saturating_add(gap as u64);
+            }
+            e.last_seen_at = now_ts;
+            e.last_port = port;
+            e.last_protocol = proto;
+            if e.whitelisted_at.is_none() && e.total_established_secs >= cfg.min_continuous_secs {
+                e.whitelisted_at = Some(now_ts);
+                outcome.newly_whitelisted.push(e.ip.clone());
+                outcome.set_changed = true;
+            }
+            kept.push(e);
+        } else if let Some(wl_at) = e.whitelisted_at {
+            let age = (now_ts - wl_at).max(0) as u64;
+            let offline_for = (now_ts - e.last_seen_at).max(0) as u64;
+            if age >= cfg.retention_secs && offline_for >= cfg.post_expiry_offline_grace_secs {
+                outcome.evicted_ips.push(e.ip);
+                outcome.set_changed = true;
+            } else {
+                kept.push(e);
+            }
+        } else if (now_ts - e.last_seen_at) <= 30 {
+            kept.push(e);
+        }
+    }
+
+    for (ip, (port, proto)) in active_map {
+        if kept.len() >= 4096 {
+            break;
+        }
+        kept.push(LoyalClientEntry {
+            ip,
+            first_connected_at: now_ts,
+            last_seen_at: now_ts,
+            whitelisted_at: None,
+            total_established_secs: 0,
+            last_port: port,
+            last_protocol: proto,
+        });
+    }
+
+    *entries = kept;
+    outcome
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct StateView {
     pub shield_mode: String,
@@ -196,6 +336,8 @@ impl Store {
         connection.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
              PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS nodes (
                  id TEXT PRIMARY KEY, name TEXT NOT NULL, tunnel_ip TEXT NOT NULL UNIQUE,
@@ -819,6 +961,108 @@ impl Store {
             self.get_setting_json("firewall_rules").unwrap_or_default();
         rules.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.id.cmp(&b.id)));
         rules
+    }
+
+    pub fn get_loyal_config(&self) -> LoyalWhitelistConfig {
+        self.get_setting_json("loyal_wl_cfg").unwrap_or_default()
+    }
+
+    pub fn set_loyal_config(&self, cfg: &LoyalWhitelistConfig, actor: &str) -> Result<()> {
+        cfg.validate()?;
+        self.set_setting_json("loyal_wl_cfg", cfg, actor)
+    }
+
+    pub fn get_loyal_clients(&self) -> Vec<LoyalClientEntry> {
+        let mut entries: Vec<LoyalClientEntry> =
+            self.get_setting_json("loyal_clients").unwrap_or_default();
+        entries.sort_by(|a, b| {
+            b.whitelisted_at
+                .is_some()
+                .cmp(&a.whitelisted_at.is_some())
+                .then(b.total_established_secs.cmp(&a.total_established_secs))
+                .then(a.ip.cmp(&b.ip))
+        });
+        entries
+    }
+
+    pub fn save_loyal_clients_silent(&self, entries: &[LoyalClientEntry]) -> Result<()> {
+        let json = serde_json::to_string(entries)?;
+        let db = self.db()?;
+        db.execute(
+            "INSERT INTO settings (key,value,updated_at) VALUES ('loyal_clients',?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            params![json, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically reads, advances, and persists loyal client streaks under the Store lock
+    /// so manual promote/remove actions can never be overwritten by stale snapshots.
+    pub fn tick_loyal_clients(
+        &self,
+        active_ips: &[(String, u16, String)],
+        now_ts: i64,
+        cfg: &LoyalWhitelistConfig,
+    ) -> Result<(LoyalTickOutcome, Vec<LoyalClientEntry>)> {
+        let db = self.db()?;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT value FROM settings WHERE key='loyal_clients'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut entries: Vec<LoyalClientEntry> = raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let outcome = advance_loyal_tracker(&mut entries, active_ips, now_ts, cfg);
+        let json = serde_json::to_string(&entries)?;
+        db.execute(
+            "INSERT INTO settings (key,value,updated_at) VALUES ('loyal_clients',?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            params![json, now()],
+        )?;
+        Ok((outcome, entries))
+    }
+
+    pub fn active_loyal_ips(&self) -> Vec<String> {
+        let cfg = self.get_loyal_config();
+        if !cfg.enabled {
+            return Vec::new();
+        }
+        self.get_loyal_clients()
+            .into_iter()
+            .filter(|e| e.whitelisted_at.is_some())
+            .map(|e| e.ip)
+            .collect()
+    }
+
+    pub fn promote_loyal_ip(&self, ip: &str, actor: &str) -> Result<()> {
+        let norm = validate_ipv4(ip)?.to_string();
+        let ts = now();
+        let mut entries = self.get_loyal_clients();
+        if let Some(e) = entries.iter_mut().find(|e| e.ip == norm) {
+            e.whitelisted_at.get_or_insert(ts);
+            e.last_seen_at = ts;
+        } else {
+            entries.push(LoyalClientEntry {
+                ip: norm.clone(),
+                first_connected_at: ts,
+                last_seen_at: ts,
+                whitelisted_at: Some(ts),
+                total_established_secs: 0,
+                last_port: 0,
+                last_protocol: "TCP".to_string(),
+            });
+        }
+        self.set_setting_json("loyal_clients", &entries, actor)
+    }
+
+    pub fn remove_loyal_ip(&self, ip: &str, actor: &str) -> Result<()> {
+        let norm = validate_ipv4(ip)?.to_string();
+        let mut entries = self.get_loyal_clients();
+        entries.retain(|e| e.ip != norm);
+        self.set_setting_json("loyal_clients", &entries, actor)
     }
 
     pub fn upsert_firewall_rule(&self, mut rule: CustomFirewallRule, actor: &str) -> Result<()> {
@@ -1714,5 +1958,70 @@ mod tests {
             .remove_firewall_rule("block-bad-cidr", "admin")
             .unwrap();
         assert!(store.get_firewall_rules().is_empty());
+    }
+
+    #[test]
+    fn test_loyal_player_whitelist_1h_24h_10m_lifecycle() {
+        let cfg = LoyalWhitelistConfig {
+            enabled: true,
+            lockdown_active: false,
+            auto_lockdown_on_attack: false,
+            auto_lockdown_trigger_pps: 300,
+            auto_lockdown_cooldown_secs: 180,
+            min_continuous_secs: 3600,
+            retention_secs: 86_400,
+            post_expiry_offline_grace_secs: 600,
+        };
+        let mut entries = Vec::new();
+        let active = vec![("198.51.100.77".to_string(), 25565, "TCP".to_string())];
+
+        // 1. Player joins at t=1000
+        let o0 = advance_loyal_tracker(&mut entries, &active, 1000, &cfg);
+        assert!(!o0.set_changed);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].whitelisted_at.is_none());
+
+        // 2. Drops for >30s at t=1500 -> streak resets cleanly
+        let o1 = advance_loyal_tracker(&mut entries, &[], 1020, &cfg);
+        assert!(!o1.set_changed);
+        assert_eq!(entries.len(), 1); // still within 30s tolerance
+        advance_loyal_tracker(&mut entries, &[], 1060, &cfg);
+        assert!(entries.is_empty()); // >30s before 1h clears candidate
+
+        // 3. Rejoins and plays continuously every 20s for a full 1 hour (3600s)
+        let mut t = 2000;
+        advance_loyal_tracker(&mut entries, &active, t, &cfg);
+        let mut promoted = false;
+        while t < 2000 + 3600 {
+            t += 20;
+            let o = advance_loyal_tracker(&mut entries, &active, t, &cfg);
+            if o.newly_whitelisted == vec!["198.51.100.77".to_string()] {
+                promoted = true;
+            }
+        }
+        assert!(promoted, "IP should promote after 1h continuous traffic");
+        assert_eq!(entries[0].whitelisted_at, Some(5600));
+
+        // 4. Player logs off for 12 hours (< 24h saved window): remains whitelisted!
+        let o_off = advance_loyal_tracker(&mut entries, &[], 5600 + 43_200, &cfg);
+        assert!(!o_off.set_changed);
+        assert_eq!(entries.len(), 1);
+
+        // 5. At 24h while still active recently (< 10m offline grace): remains whitelisted!
+        advance_loyal_tracker(&mut entries, &active, 5600 + 86_300, &cfg);
+        let o_24_active = advance_loyal_tracker(&mut entries, &active, 5600 + 86_500, &cfg);
+        assert!(!o_24_active.set_changed);
+        assert_eq!(entries.len(), 1);
+
+        // 6. Disconnects after 24h and stays offline 9 min (< 600s): still kept
+        let o_9m = advance_loyal_tracker(&mut entries, &[], 5600 + 86_500 + 540, &cfg);
+        assert!(!o_9m.set_changed);
+        assert_eq!(entries.len(), 1);
+
+        // 7. Crosses 10m offline (>= 600s) after 24h -> cleared cleanly!
+        let o_evict = advance_loyal_tracker(&mut entries, &[], 5600 + 86_500 + 601, &cfg);
+        assert!(o_evict.set_changed);
+        assert_eq!(o_evict.evicted_ips, vec!["198.51.100.77".to_string()]);
+        assert!(entries.is_empty());
     }
 }

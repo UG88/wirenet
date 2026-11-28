@@ -245,11 +245,19 @@ impl TelemetryCollector {
         }
     }
 
-    fn push_event(&mut self, event: PacketEvent) {
+    pub fn push_event(&mut self, event: PacketEvent) {
         if self.packet_events.len() >= 50 {
             self.packet_events.pop_front();
         }
         self.packet_events.push_back(event);
+    }
+
+    pub fn record_firewall_sample(&mut self, raw_fw: &FirewallCounters) -> FirewallCounters {
+        merge_firewall_counters(
+            &mut self.last_raw_firewall,
+            &mut self.firewall_offset,
+            raw_fw,
+        )
     }
 }
 
@@ -311,6 +319,26 @@ fn merge_firewall_counters(
             curr.node_accepted_packets,
             &mut prev_raw.node_accepted_packets,
             &mut offset.node_accepted_packets,
+        ),
+        dropped_tcp_packets: acc_u64(
+            curr.dropped_tcp_packets,
+            &mut prev_raw.dropped_tcp_packets,
+            &mut offset.dropped_tcp_packets,
+        ),
+        dropped_udp_packets: acc_u64(
+            curr.dropped_udp_packets,
+            &mut prev_raw.dropped_udp_packets,
+            &mut offset.dropped_udp_packets,
+        ),
+        dropped_http_packets: acc_u64(
+            curr.dropped_http_packets,
+            &mut prev_raw.dropped_http_packets,
+            &mut offset.dropped_http_packets,
+        ),
+        dropped_lockdown_packets: acc_u64(
+            curr.dropped_lockdown_packets,
+            &mut prev_raw.dropped_lockdown_packets,
+            &mut offset.dropped_lockdown_packets,
         ),
     }
 }

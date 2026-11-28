@@ -230,32 +230,44 @@ Direct health probing across the encrypted tunnel + isolated admin RCON console.
 ---
 
 ### Page 5: `Shield & Firewall`
-Kernel-level packet filtering applied in `table inet wirenet_gateway` before DNAT.
+Kernel-level packet filtering applied in `table inet wirenet_gateway` before DNAT, combined with 3-vector attack diagnostics (**HTTP**, **TCP**, **UDP**) and the **Under-Attack Lockdown Gate**.
 
 - **Packet Evaluation Order in `wirenet_gateway` `prerouting`:**
   1. Loopback (`lo`) & `wg0` internal packets accepted cleanly.
-  2. **Trusted IPv4 Whitelist** (`wirenet_whitelist_v4`) -> early `accept` (bypasses auto-ban and rate limits).
-  3. **Active Kernel IP Bans** (`wirenet_ban_v4`, optional TTL timeout) -> `drop` + counter.
-  4. **Custom Ingress Firewall Rules** (sorted ascending by `priority`) -> matching `drop`, `ratelimit` (per-source meter), or `accept`.
-  5. **Anti-DDoS Shield & Protocol Hardening:**
-     - Drops invalid TCP state packets (`ct state invalid`) if enabled.
-     - Drops fragmented packets (`ip frag-off & 0x1fff != 0`) if enabled.
-     - Blocks or rate-limits ICMP echo requests if enabled.
-     - Applies **TCP SYN meter** (`syn_rate_per_sec`, `syn_burst`), **Concurrent Connections per IP limit** (`max_conns_per_ip`, optionally adding violators into dynamic `wirenet_ban_v4` for `auto_ban_ttl_secs` when `auto_ban_enabled = true` and threshold is reached), and **UDP packet-rate meter** (`udp_rate_per_sec`, `udp_burst`) across mapped ports!
+  2. **Active Kernel IP Bans** (`banned_ipv4`, optional TTL timeout) -> `drop` (`wirenet_gw_drop_ban`).
+  3. **Trusted IPv4 Whitelist** (`whitelist_ipv4`) -> early `accept` (bypasses rate limits, auto-ban, and Lockdown).
+  4. **Loyal Player Whitelist** (`loyal_ipv4`) -> early `accept` (players who stayed connected continuously for 1h+ can disconnect & reconnect freely even during Under-Attack Lockdown!).
+  5. Fragment & ICMP rules, followed by **Custom Ingress Firewall Rules** (sorted ascending by `priority`) and invalid TCP scrubs (`wirenet_gw_drop_invalid`).
+  6. **Under-Attack Lockdown Gate (when enabled manually or by auto-attack threshold):**
+     - Existing **TCP** players have `ct state established,related` and existing **UDP** players (Bedrock / Voice) match `ct status assured` -> they remain **100% online and uninterrupted**.
+     - **Loyal** (`loyal_ipv4`) & **Whitelisted** (`whitelist_ipv4`) players already matched early `accept` at steps 3–4, so they can also **disconnect and reconnect immediately** while Lockdown is ON.
+     - Brand-new unknown IPs (`ct state new` for TCP / non-assured UDP) are **dropped immediately** (`wirenet_gw_drop_lockdown`) before Shield meters or DNAT.
+  7. **3-Vector Anti-DDoS Shield Meters:**
+     - **HTTP Vector (`wirenet_gw_drop_http`):** Protects Gateway web/proxy ports `{ 80, 443 }` and mapped HTTP ports (`80, 443, 3000, 8000, 8080, 8443`) using `http_rate_per_sec` & `http_max_conns_per_ip`.
+     - **TCP / SYN Vector (`wirenet_gw_drop_tcp`):** Protects mapped TCP ports using `syn_rate_per_sec` (`syn_burst`) & `max_conns_per_ip`.
+     - **UDP Flood Vector (`wirenet_gw_drop_udp`):** Protects mapped UDP ports (`19132`, `24454`, etc.) using `udp_rate_per_sec` (`udp_burst`).
+
+- **Loyal Player Continuous Whitelist (`1h -> 24h -> 10m Grace`) & Lockdown Gate:**
+  - **Enable Loyal Auto-Whitelist:** Tracks established client IPv4 sessions continuously via `nf_conntrack`.
+  - **Promotion Rule (`min_continuous_secs`, default `3600s` = 1h):** Any player IP that maintains continuous established traffic for 1 hour (tolerating brief <= 30s micro-glitches) is promoted to `loyal_ipv4`.
+  - **24-Hour Retention + 10-Minute Offline Clear (`retention_secs = 86400s`, `post_expiry_offline_grace_secs = 600s`):** Once whitelisted, the IP stays trusted for **24 hours** regardless of disconnects. After 24 hours have passed, it is NOT cleared while the player is actively online—only once **>= 24h has elapsed AND the IP has been disconnected for >= 10 minutes** is it evicted cleanly.
+  - **Manual Lockdown & Auto-Lockdown:** Toggle **Activate Lockdown** anytime with one click (`POST /api/firewall/loyal/lockdown`), or enable **Auto-Engage Lockdown On Massive Attack** (triggers when flood `drop/s` hits `auto_lockdown_trigger_pps`, holding for `auto_lockdown_cooldown_secs`). You can also promote or clear any IPv4 manually.
+
 - **Built-in Shield Presets:**
 
-| Preset | SYN Rate / Burst | Max Conns / IP | UDP Rate / Burst | ICMP Limit | Auto-Ban Default |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`off`** | Disabled (`0` / `0`) | Disabled (`0`) | Disabled (`0` / `0`) | Allowed | Disabled (keeps invalid TCP check unless overridden) |
-| **`standard`** | `15/s`, burst `30` | `25` | `150/s`, burst `300` | Allowed | Disabled (`threshold=45`, `ttl=600s` ready if toggled) |
-| **`strict`** | `5/s`, burst `12` | `10` | `60/s`, burst `120` | `5/s` | **Enabled** (`threshold=25`, `ttl=900s`) |
+| Preset | SYN Rate / Burst | Max Conns / IP | UDP Rate / Burst | HTTP Rate / Conns | ICMP Limit | Auto-Ban Default |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`off`** | Disabled (`0` / `0`) | Disabled (`0`) | Disabled (`0` / `0`) | Disabled (`0` / `0`) | Allowed | Disabled |
+| **`standard`** | `15/s`, burst `30` | `25` | `150/s`, burst `300` | `60/s`, `60` conns | Allowed | Disabled (`threshold=45`, `ttl=600s`) |
+| **`strict`** | `5/s`, burst `12` | `10` | `60/s`, burst `120` | `25/s`, `25` conns | `5/s` | **Enabled** (`threshold=25`, `ttl=900s`) |
 
-- **6 Firewall KPI Cards:** `Shield Mode`, `Accepted Traffic`, `Banned Drops`, `Rate-Limit Drops`, `Custom Rule Drops`, `Invalid & Direct Drops`.
+- **6 Firewall KPI Cards:** `Accepted Ingress`, `HTTP Shield Drops`, `TCP / SYN Drops`, `UDP Flood Drops`, `Lockdown Gate Drops`, `Banned / Custom / Direct`.
+- **3-Vector Attack Intelligence Card:** Shows live `NORMAL` / `ELEVATED` / `UNDER_ATTACK` / `LOCKDOWN` overall badge, plain-English diagnosis, and independent live `pps` / active-conn / suspect counters for **HTTP**, **TCP**, and **UDP**.
 - **Custom Ingress Firewall Rules Card (`Add & Enforce Firewall Rule`):** Priority (`-1000..=1000`), Action (`drop`, `ratelimit`, `accept`), Source IPv4/CIDR, Protocol (`any`, `tcp`, `udp`, `icmp`), Optional Public Port, Optional Rate Limit/s, Comment; toggle Enabled/Disabled or Delete individually.
 - **Live Top Source IPs & Flood Suspects Card:** Aggregates live `conntrack` sessions per external source IP, letting operators click **`Drop All`** (`POST /api/connections/drop-ip`), **`Ban`**, or **`Allow`** (adds to Trusted IPv4 Whitelist).
 - **Trusted IPv4 Whitelist Card (`Update Kernel Whitelist`):** Comma/newline IPv4 list that bypasses rate meters & bans.
 - **Ban Source IPv4 Card (`Apply IP Ban`) & Active Kernel IP Bans Card:** Permanent or TTL-expiring bans scoped globally or documented to a mapping.
-- **Shield & Firewall Live Security Log Card:** Tracks rate-limit/drop deltas, auto-bans, manual bans, rule edits, and session drops.
+- **Shield & Firewall Live Security Log Card:** Filterable by **Vector** (`All`, `HTTP`, `TCP`, `UDP`, `LOCKDOWN`, `LOYAL`, `AUTO-BAN`) and Level (`ALL`, `SECURITY`, `WARN`, `INFO`).
 
 ---
 

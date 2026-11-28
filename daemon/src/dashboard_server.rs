@@ -1,10 +1,10 @@
 use crate::config::{DEFAULT_WG_CONF_PATH, DEFAULT_WG_IFACE};
 use crate::controller::{
-    AuditEvent, BanInput, MappingInput, MappingUpdateInput, NodeInput, NodeUpdateInput,
-    ServerInput, ServerUpdateInput, StateView, Store,
+    AuditEvent, BanInput, LoyalClientEntry, LoyalWhitelistConfig, MappingInput, MappingUpdateInput,
+    NodeInput, NodeUpdateInput, ServerInput, ServerUpdateInput, StateView, Store,
 };
 use crate::gateway::GatewayReconciler;
-use crate::net::firewall::{CustomFirewallRule, FirewallEngine, ShieldCustomConfig};
+use crate::net::firewall::{is_http_port, CustomFirewallRule, FirewallEngine, ShieldCustomConfig};
 use crate::net::sys::{
     apply_kernel_tuning, compute_cpu_percent, list_wan_ipv4s, os_release_pretty,
     pbkdf2_hmac_sha256, primary_src_ip, random_hex, read_cpu_sample, read_host_uptime_secs,
@@ -12,7 +12,7 @@ use crate::net::sys::{
     sha256_hex, tail_file_lines, validate_ipv4, write_secret_file, CpuSample, KernelTuningConfig,
 };
 use crate::net::telemetry::{
-    read_protection_status, scan_real_connections, scan_source_ip_stats, SystemTelemetry,
+    aggregate_source_ip_stats, read_protection_status, scan_real_connections, SystemTelemetry,
     TelemetryCollector,
 };
 use crate::net::ShieldProfile;
@@ -112,6 +112,7 @@ struct AppState {
     shield_events: Arc<Mutex<VecDeque<SystemLogEntry>>>,
     login_limiter: Arc<Mutex<HashMap<IpAddr, LoginAttemptBucket>>>,
     gateway_cpu: Arc<Mutex<Option<CpuSample>>>,
+    attack_diag: Arc<Mutex<AttackDiagnostics>>,
 }
 
 #[derive(Deserialize)]
@@ -269,6 +270,69 @@ struct WhitelistInput {
     ips: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct VectorAttackStats {
+    pub dropped_total: u64,
+    pub drop_pps: u64,
+    pub active_conns: u32,
+    pub suspect_count: u32,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AttackDiagnostics {
+    pub overall_status: String,
+    pub dominant_vector: String,
+    pub total_drop_pps: u64,
+    pub diagnosis: String,
+    pub lockdown_active: bool,
+    pub auto_lockdown_engaged: bool,
+    pub http: VectorAttackStats,
+    pub tcp: VectorAttackStats,
+    pub udp: VectorAttackStats,
+    pub lockdown_drops: u64,
+    pub top_offenders: Vec<String>,
+}
+
+impl Default for AttackDiagnostics {
+    fn default() -> Self {
+        let calm = || VectorAttackStats {
+            status: "CALM".to_string(),
+            ..Default::default()
+        };
+        Self {
+            overall_status: "NORMAL".to_string(),
+            dominant_vector: "NONE".to_string(),
+            total_drop_pps: 0,
+            diagnosis: "All ingress vectors (HTTP, TCP, UDP) operating normally.".to_string(),
+            lockdown_active: false,
+            auto_lockdown_engaged: false,
+            http: calm(),
+            tcp: calm(),
+            udp: calm(),
+            lockdown_drops: 0,
+            top_offenders: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct LoyalView {
+    config: LoyalWhitelistConfig,
+    clients: Vec<LoyalClientEntry>,
+    active_loyal_ips: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LockdownToggleInput {
+    active: bool,
+}
+
+#[derive(Deserialize)]
+struct LoyalIpInput {
+    ip: String,
+}
+
 #[derive(Serialize)]
 struct DashboardSnapshot {
     telemetry: SystemTelemetry,
@@ -278,6 +342,8 @@ struct DashboardSnapshot {
     shield_logs: Vec<SystemLogEntry>,
     optimizations: OptimizationsView,
     node_agent_configs: HashMap<String, NodeAgentConfig>,
+    attack_status: AttackDiagnostics,
+    loyal_whitelist: LoyalView,
 }
 
 enum AuthActor {
@@ -355,6 +421,7 @@ fn create_app_state(
         shield_events: Arc::new(Mutex::new(initial_shield)),
         login_limiter: Arc::new(Mutex::new(HashMap::new())),
         gateway_cpu: Arc::new(Mutex::new(read_cpu_sample())),
+        attack_diag: Arc::new(Mutex::new(AttackDiagnostics::default())),
     }
 }
 
@@ -386,6 +453,14 @@ fn router_from_state(app: AppState) -> Router {
         .route("/api/firewall/rules/:id/toggle", post(toggle_firewall_rule))
         .route("/api/firewall/rules/:id/delete", post(delete_firewall_rule))
         .route("/api/firewall/logs", get(firewall_logs_handler))
+        .route("/api/firewall/loyal", get(get_loyal_handler))
+        .route("/api/firewall/loyal/config", post(set_loyal_config_handler))
+        .route(
+            "/api/firewall/loyal/lockdown",
+            post(toggle_lockdown_handler),
+        )
+        .route("/api/firewall/loyal/promote", post(promote_loyal_handler))
+        .route("/api/firewall/loyal/remove", post(remove_loyal_handler))
         .route("/api/optimizations", get(get_optimizations_handler))
         .route(
             "/api/optimizations/apply",
@@ -1369,6 +1444,12 @@ async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
         let cfg = app.store.get_node_agent_config(&n.id).unwrap_or_default();
         node_agent_configs.insert(n.id.clone(), cfg);
     }
+    let attack_status = app.attack_diag.lock().await.clone();
+    let loyal_whitelist = LoyalView {
+        config: app.store.get_loyal_config(),
+        clients: app.store.get_loyal_clients(),
+        active_loyal_ips: app.store.active_loyal_ips(),
+    };
     Ok(DashboardSnapshot {
         telemetry: tele,
         state: st,
@@ -1377,6 +1458,8 @@ async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
         shield_logs,
         optimizations,
         node_agent_configs,
+        attack_status,
+        loyal_whitelist,
     })
 }
 
@@ -1643,6 +1726,141 @@ async fn firewall_logs_handler(
         .collect();
     out.reverse();
     Ok(Json(out))
+}
+
+async fn get_loyal_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<LoyalView>> {
+    authorize_request(&headers, &app, false).await?;
+    Ok(Json(LoyalView {
+        config: app.store.get_loyal_config(),
+        clients: app.store.get_loyal_clients(),
+        active_loyal_ips: app.store.active_loyal_ips(),
+    }))
+}
+
+async fn set_loyal_config_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<LoyalWhitelistConfig>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    app.store
+        .set_loyal_config(&input, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "SECURITY",
+        "LOYAL",
+        &format!(
+            "Updated Loyal Whitelist policy (enabled={}, lockdown={}, min={}s, keep={}s, grace={}s) — {detail}",
+            input.enabled,
+            input.lockdown_active,
+            input.min_continuous_secs,
+            input.retention_secs,
+            input.post_expiry_offline_grace_secs
+        ),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn toggle_lockdown_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<LockdownToggleInput>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let mut cfg = app.store.get_loyal_config();
+    cfg.lockdown_active = input.active;
+    app.store
+        .set_loyal_config(&cfg, &actor.label())
+        .map_err(ApiError::from)?;
+    {
+        let mut diag = app.attack_diag.lock().await;
+        diag.lockdown_active = input.active;
+        if input.active {
+            diag.overall_status = "LOCKDOWN".to_string();
+        }
+    }
+    let (reconciled, detail) = try_reconcile(&app).await;
+    let active_cnt = app.store.active_loyal_ips().len();
+    log_event(
+        &app,
+        "SECURITY",
+        "LOCKDOWN",
+        &format!(
+            "{} Under-Attack Gate (existing ESTABLISHED/ASSURED flows + {active_cnt} loyal IPs remain permitted; {})",
+            if input.active { "ACTIVATED" } else { "DEACTIVATED" },
+            detail
+        ),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn promote_loyal_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<LoyalIpInput>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let ip = validate_ipv4(input.ip.trim())
+        .map_err(ApiError::from)?
+        .to_string();
+    app.store
+        .promote_loyal_ip(&ip, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "SECURITY",
+        "LOYAL",
+        &format!("Manually promoted {ip} to Trusted Loyal Whitelist ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
+}
+
+async fn remove_loyal_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<LoyalIpInput>,
+) -> ApiResult<Json<MutationResult>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let ip = validate_ipv4(input.ip.trim())
+        .map_err(ApiError::from)?
+        .to_string();
+    app.store
+        .remove_loyal_ip(&ip, &actor.label())
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(&app).await;
+    log_event(
+        &app,
+        "INFO",
+        "LOYAL",
+        &format!("Removed {ip} from Loyal Whitelist ({detail})"),
+    )
+    .await;
+    Ok(Json(MutationResult {
+        ok: true,
+        reconciled,
+        detail,
+    }))
 }
 
 async fn set_whitelist_handler(
@@ -2897,7 +3115,20 @@ async fn log_event(app: &AppState, level: &str, source: &str, msg: &str) {
         }
         logs.push_back(entry.clone());
     }
-    if level == "SECURITY" || matches!(source, "SHIELD" | "FIREWALL" | "AUTO-BAN" | "KERNEL") {
+    if level == "SECURITY"
+        || matches!(
+            source,
+            "SHIELD"
+                | "FIREWALL"
+                | "AUTO-BAN"
+                | "KERNEL"
+                | "HTTP"
+                | "TCP"
+                | "UDP"
+                | "LOCKDOWN"
+                | "LOYAL"
+        )
+    {
         let mut shield = app.shield_events.lock().await;
         if shield.len() >= 300 {
             shield.pop_front();
@@ -2907,12 +3138,16 @@ async fn log_event(app: &AppState, level: &str, source: &str, msg: &str) {
 }
 
 async fn run_shield_monitor(app: AppState) {
-    let mut prev = FirewallEngine::read_counters();
+    let raw0 = FirewallEngine::read_counters();
+    let mut prev = { app.telemetry.lock().await.record_firewall_sample(&raw0) };
+    let mut auto_lockdown_until: Option<i64> = None;
+
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let curr = tokio::task::spawn_blocking(FirewallEngine::read_counters)
+        let raw_curr = tokio::task::spawn_blocking(FirewallEngine::read_counters)
             .await
             .unwrap_or_default();
+        let curr = { app.telemetry.lock().await.record_firewall_sample(&raw_curr) };
 
         let ban_d = curr
             .dropped_banned_packets
@@ -2920,6 +3155,18 @@ async fn run_shield_monitor(app: AppState) {
         let inv_d = curr
             .dropped_invalid_packets
             .saturating_sub(prev.dropped_invalid_packets);
+        let tcp_d = curr
+            .dropped_tcp_packets
+            .saturating_sub(prev.dropped_tcp_packets);
+        let udp_d = curr
+            .dropped_udp_packets
+            .saturating_sub(prev.dropped_udp_packets);
+        let http_d = curr
+            .dropped_http_packets
+            .saturating_sub(prev.dropped_http_packets);
+        let lock_d = curr
+            .dropped_lockdown_packets
+            .saturating_sub(prev.dropped_lockdown_packets);
         let rl_d = curr
             .dropped_ratelimit_packets
             .saturating_sub(prev.dropped_ratelimit_packets);
@@ -2932,8 +3179,8 @@ async fn run_shield_monitor(app: AppState) {
         let node_d = curr
             .dropped_direct_node_packets
             .saturating_sub(prev.dropped_direct_node_packets);
-        let total_d = ban_d + inv_d + rl_d + cust_d + unmap_d + node_d;
-        prev = curr;
+        let total_d = ban_d + inv_d + rl_d + cust_d + unmap_d + node_d + lock_d;
+        prev = curr.clone();
 
         let Ok(st) = app.store.state() else {
             continue;
@@ -2944,60 +3191,301 @@ async fn run_shield_monitor(app: AppState) {
             .filter(|m| m.enabled)
             .map(|m| m.public_port)
             .collect();
-        let src_stats = tokio::task::spawn_blocking(move || scan_source_ip_stats(&tracked_ports))
+        let conns = tokio::task::spawn_blocking(move || scan_real_connections(&tracked_ports))
             .await
             .unwrap_or_default();
+        let src_stats = aggregate_source_ip_stats(&conns);
 
-        if total_d > 0 {
-            let mut vecs = Vec::new();
-            if rl_d > 0 {
-                vecs.push(format!("RateLimit=+{rl_d}"));
-            }
-            if inv_d > 0 {
-                vecs.push(format!("Malformed/Frag=+{inv_d}"));
-            }
-            if cust_d > 0 {
-                vecs.push(format!("CustomRule=+{cust_d}"));
-            }
-            if ban_d > 0 {
-                vecs.push(format!("BannedIP=+{ban_d}"));
-            }
-            if unmap_d > 0 {
-                vecs.push(format!("Unmapped=+{unmap_d}"));
-            }
-            if node_d > 0 {
-                vecs.push(format!("DirectBypass=+{node_d}"));
-            }
-            let top_hint = src_stats
-                .iter()
-                .take(2)
-                .map(|s| format!("{}({}c)", s.ip, s.total_conns))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let msg = if top_hint.is_empty() {
-                format!(
-                    "Kernel Shield blocked +{total_d} pkt(s) [{}]",
-                    vecs.join(", ")
-                )
+        let tcp_pps = if tcp_d > 0 { (tcp_d / 2).max(1) } else { 0 };
+        let udp_pps = if udp_d > 0 { (udp_d / 2).max(1) } else { 0 };
+        let http_pps = if http_d > 0 { (http_d / 2).max(1) } else { 0 };
+        let rate_pps = tcp_pps + udp_pps + http_pps;
+
+        let mut http_conns = 0u32;
+        let mut tcp_conns = 0u32;
+        let mut syn_recv = 0u32;
+        let mut udp_conns = 0u32;
+        for c in &conns {
+            if is_http_port(c.game_port) {
+                http_conns += 1;
+            } else if c.protocol == "UDP" {
+                udp_conns += 1;
             } else {
-                format!(
-                    "Kernel Shield blocked +{total_d} pkt(s) [{}] | Active sources: {top_hint}",
-                    vecs.join(", ")
-                )
+                tcp_conns += 1;
+            }
+            if c.state == "SYN_RECV" || c.state == "SYN_SENT" {
+                syn_recv += 1;
+            }
+        }
+        let tcp_suspects = src_stats
+            .iter()
+            .filter(|s| s.syn_recv_conns >= 3 || s.total_conns >= 20)
+            .count() as u32;
+        let http_suspects = src_stats
+            .iter()
+            .filter(|s| s.ports.iter().any(|p| is_http_port(*p)) && s.total_conns >= 20)
+            .count() as u32;
+        let udp_suspects = src_stats.iter().filter(|s| s.udp_flows >= 8).count() as u32;
+
+        let vec_status = |pps: u64, suspects: u32, extra_elev: bool| -> String {
+            if pps >= 20 || (pps > 0 && suspects >= 2) {
+                "UNDER_ATTACK".to_string()
+            } else if pps > 0 || suspects > 0 || extra_elev {
+                "ELEVATED".to_string()
+            } else {
+                "CALM".to_string()
+            }
+        };
+        let http_st = vec_status(http_pps, http_suspects, false);
+        let tcp_st = vec_status(tcp_pps, tcp_suspects, syn_recv >= 10);
+        let udp_st = vec_status(udp_pps, udp_suspects, false);
+
+        let top_offenders: Vec<String> = src_stats
+            .iter()
+            .take(3)
+            .map(|s| format!("{} ({}c/{}syn)", s.ip, s.total_conns, s.syn_recv_conns))
+            .collect();
+        let top_hint = top_offenders.join(", ");
+
+        let active_vectors: Vec<&str> = [
+            (http_st != "CALM", "HTTP"),
+            (tcp_st != "CALM", "TCP"),
+            (udp_st != "CALM", "UDP"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        let dominant_vector = if active_vectors.len() > 1 {
+            "MULTI".to_string()
+        } else if let Some(first) = active_vectors.first() {
+            (*first).to_string()
+        } else {
+            "NONE".to_string()
+        };
+
+        let mut loyal_cfg = app.store.get_loyal_config();
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let mut need_reconcile = false;
+
+        // 1. Advance 1h continuous -> 24h TTL -> 10m offline grace Loyal Whitelist atomically
+        let loyal_entries = if loyal_cfg.enabled {
+            let active_established: Vec<(String, u16, String)> = conns
+                .iter()
+                .filter(|c| c.state == "ESTABLISHED" || c.state == "ACTIVE")
+                .map(|c| (c.client_ip.clone(), c.game_port, c.protocol.clone()))
+                .collect();
+            match app
+                .store
+                .tick_loyal_clients(&active_established, now_ts, &loyal_cfg)
+            {
+                Ok((outcome, updated)) => {
+                    for ip in &outcome.newly_whitelisted {
+                        log_event(
+                            &app,
+                            "SECURITY",
+                            "LOYAL",
+                            &format!(
+                                "Whitelisted loyal player IP {ip} after {}s continuous play (saved {}s + {}s offline grace)",
+                                loyal_cfg.min_continuous_secs, loyal_cfg.retention_secs, loyal_cfg.post_expiry_offline_grace_secs
+                            ),
+                        )
+                        .await;
+                    }
+                    for ip in &outcome.evicted_ips {
+                        log_event(
+                            &app,
+                            "INFO",
+                            "LOYAL",
+                            &format!(
+                                "Cleared loyal IP {ip} after retention window & {}s offline grace",
+                                loyal_cfg.post_expiry_offline_grace_secs
+                            ),
+                        )
+                        .await;
+                    }
+                    if outcome.set_changed {
+                        need_reconcile = true;
+                    }
+                    updated
+                }
+                Err(_) => app.store.get_loyal_clients(),
+            }
+        } else {
+            app.store.get_loyal_clients()
+        };
+
+        // 2. Log per-vector Shield activity ([HTTP], [TCP], [UDP], [LOCKDOWN])
+        let off_note = if top_hint.is_empty() {
+            String::new()
+        } else {
+            format!(" | Suspects: {top_hint}")
+        };
+        if http_d > 0 {
+            log_event(
+                &app,
+                "SECURITY",
+                "HTTP",
+                &format!("HTTP Shield blocked +{http_d} pkt(s) ({http_pps}/s) on web/proxy ports{off_note}"),
+            )
+            .await;
+        }
+        if tcp_d > 0 {
+            log_event(
+                &app,
+                "SECURITY",
+                "TCP",
+                &format!("TCP/SYN Shield blocked +{tcp_d} pkt(s) ({tcp_pps}/s, SYN_RECV={syn_recv}){off_note}"),
+            )
+            .await;
+        }
+        if udp_d > 0 {
+            log_event(
+                &app,
+                "SECURITY",
+                "UDP",
+                &format!("UDP Flood Shield blocked +{udp_d} pkt(s) ({udp_pps}/s){off_note}"),
+            )
+            .await;
+        }
+        if lock_d > 0 {
+            log_event(
+                &app,
+                "SECURITY",
+                "LOCKDOWN",
+                &format!(
+                    "Under-Attack Lockdown Gate rejected +{lock_d} new un-whitelisted packet(s)"
+                ),
+            )
+            .await;
+        }
+        if ban_d + cust_d + unmap_d + node_d > 0 {
+            log_event(
+                &app,
+                "SECURITY",
+                "SHIELD",
+                &format!(
+                    "Filter drops: Banned=+{ban_d}, Custom=+{cust_d}, Unmapped=+{unmap_d}, DirectBypass=+{node_d}{off_note}"
+                ),
+            )
+            .await;
+        }
+
+        // 3. Optional Auto-Lockdown Gate on massive attack
+        if loyal_cfg.auto_lockdown_on_attack {
+            if rate_pps >= loyal_cfg.auto_lockdown_trigger_pps {
+                auto_lockdown_until = Some(now_ts + loyal_cfg.auto_lockdown_cooldown_secs as i64);
+                if !loyal_cfg.lockdown_active {
+                    loyal_cfg.lockdown_active = true;
+                    let _ = app
+                        .store
+                        .set_loyal_config(&loyal_cfg, "shield:auto-lockdown");
+                    need_reconcile = true;
+                    let lc = loyal_entries
+                        .iter()
+                        .filter(|e| e.whitelisted_at.is_some())
+                        .count();
+                    log_event(
+                        &app,
+                        "SECURITY",
+                        "LOCKDOWN",
+                        &format!(
+                            "Auto-engaged Under-Attack Gate ({dominant_vector} flood at {rate_pps} drop/s >= {}): existing sessions & {lc} loyal IPs stay online",
+                            loyal_cfg.auto_lockdown_trigger_pps
+                        ),
+                    )
+                    .await;
+                }
+            } else if let Some(until) = auto_lockdown_until {
+                if now_ts >= until && loyal_cfg.lockdown_active {
+                    loyal_cfg.lockdown_active = false;
+                    auto_lockdown_until = None;
+                    let _ = app
+                        .store
+                        .set_loyal_config(&loyal_cfg, "shield:auto-lockdown");
+                    need_reconcile = true;
+                    log_event(
+                        &app,
+                        "SECURITY",
+                        "LOCKDOWN",
+                        "Attack subsided — automatically deactivated Lockdown Gate.",
+                    )
+                    .await;
+                }
+            }
+        }
+
+        let overall_status = if loyal_cfg.lockdown_active {
+            "LOCKDOWN".to_string()
+        } else if http_st == "UNDER_ATTACK" || tcp_st == "UNDER_ATTACK" || udp_st == "UNDER_ATTACK"
+        {
+            "UNDER_ATTACK".to_string()
+        } else if !active_vectors.is_empty() || total_d > 0 {
+            "ELEVATED".to_string()
+        } else {
+            "NORMAL".to_string()
+        };
+
+        let diagnosis = match overall_status.as_str() {
+            "LOCKDOWN" => format!(
+                "UNDER-ATTACK LOCKDOWN ACTIVE (trigger={} drop/s, vector={}). Existing connected players & {} loyal IPs pass normally; all brand-new unknown IPs are dropped in kernel.",
+                rate_pps,
+                dominant_vector,
+                loyal_entries.iter().filter(|e| e.whitelisted_at.is_some()).count()
+            ),
+            "UNDER_ATTACK" => format!(
+                "{dominant_vector} flood detected ({rate_pps} drop/s: HTTP {http_pps}/s, TCP {tcp_pps}/s, UDP {udp_pps}/s). Kernel meters active{}",
+                if top_hint.is_empty() { String::new() } else { format!(" — {top_hint}") }
+            ),
+            "ELEVATED" => format!(
+                "Minor {dominant_vector} pressure ({rate_pps} drop/s, SYN_RECV={syn_recv}). Kernel shield mitigating cleanly."
+            ),
+            _ => "All ingress vectors (HTTP, TCP, UDP) operating normally.".to_string(),
+        };
+
+        {
+            let mut diag = app.attack_diag.lock().await;
+            *diag = AttackDiagnostics {
+                overall_status,
+                dominant_vector,
+                total_drop_pps: rate_pps,
+                diagnosis,
+                lockdown_active: loyal_cfg.lockdown_active,
+                auto_lockdown_engaged: auto_lockdown_until.is_some(),
+                http: VectorAttackStats {
+                    dropped_total: curr.dropped_http_packets,
+                    drop_pps: http_pps,
+                    active_conns: http_conns,
+                    suspect_count: http_suspects,
+                    status: http_st,
+                },
+                tcp: VectorAttackStats {
+                    dropped_total: curr.dropped_tcp_packets,
+                    drop_pps: tcp_pps,
+                    active_conns: tcp_conns,
+                    suspect_count: tcp_suspects,
+                    status: tcp_st,
+                },
+                udp: VectorAttackStats {
+                    dropped_total: curr.dropped_udp_packets,
+                    drop_pps: udp_pps,
+                    active_conns: udp_conns,
+                    suspect_count: udp_suspects,
+                    status: udp_st,
+                },
+                lockdown_drops: curr.dropped_lockdown_packets,
+                top_offenders,
             };
-            log_event(&app, "SECURITY", "SHIELD", &msg).await;
         }
 
         let cfg = app.store.get_shield_custom();
         if cfg.auto_ban_enabled && cfg.auto_ban_conns_threshold > 0 {
             let wl = app.store.get_whitelist_ips();
-            let now_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
+            let loyal_wl = app.store.active_loyal_ips();
             let expires_at =
                 (cfg.auto_ban_ttl_secs > 0).then_some(now_ts + cfg.auto_ban_ttl_secs as i64);
-            let mut need_reconcile = false;
 
             for src in src_stats {
                 let trigger = src.total_conns >= cfg.auto_ban_conns_threshold
@@ -3005,7 +3493,10 @@ async fn run_shield_monitor(app: AppState) {
                 if !trigger {
                     continue;
                 }
-                if wl.iter().any(|w| w == &src.ip) || st.bans.iter().any(|b| b.ip == src.ip) {
+                if wl.iter().any(|w| w == &src.ip)
+                    || loyal_wl.iter().any(|w| w == &src.ip)
+                    || st.bans.iter().any(|b| b.ip == src.ip)
+                {
                     continue;
                 }
                 let reason = format!(
@@ -3038,9 +3529,10 @@ async fn run_shield_monitor(app: AppState) {
                     .await;
                 }
             }
-            if need_reconcile {
-                let _ = try_reconcile(&app).await;
-            }
+        }
+
+        if need_reconcile {
+            let _ = try_reconcile(&app).await;
         }
     }
 }
@@ -3662,6 +4154,65 @@ mod tests {
         )
         .await;
         assert!(snap_cfg.contains("\"ignored_ports\":[8080,2022]"));
+        assert!(snap_cfg.contains("\"attack_status\""));
+        assert!(snap_cfg.contains("\"loyal_whitelist\""));
+
+        // Loyal Auto-Whitelist config, manual promote, Lockdown toggle, and remove
+        let lcfg = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "POST",
+            "/api/firewall/loyal/config",
+            &[&bh],
+            Some(r#"{"enabled":true,"lockdown_active":false,"auto_lockdown_on_attack":true,"auto_lockdown_trigger_pps":250,"auto_lockdown_cooldown_secs":120,"min_continuous_secs":3600,"retention_secs":86400,"post_expiry_offline_grace_secs":600}"#),
+        )
+        .await;
+        assert!(lcfg.starts_with("HTTP/1.1 200"));
+
+        let lprom = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "POST",
+            "/api/firewall/loyal/promote",
+            &[&bh],
+            Some(r#"{"ip":"203.0.113.42"}"#),
+        )
+        .await;
+        assert!(lprom.starts_with("HTTP/1.1 200"));
+
+        let llock = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "POST",
+            "/api/firewall/loyal/lockdown",
+            &[&bh],
+            Some(r#"{"active":true}"#),
+        )
+        .await;
+        assert!(llock.starts_with("HTTP/1.1 200"));
+
+        let lget = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "GET",
+            "/api/firewall/loyal",
+            &[&bh],
+            None,
+        )
+        .await;
+        assert!(lget.contains("203.0.113.42"));
+        assert!(lget.contains("\"lockdown_active\":true"));
+
+        let lrem = raw_http_with_host(
+            addr,
+            "panel.wirenet.example",
+            "POST",
+            "/api/firewall/loyal/remove",
+            &[&bh],
+            Some(r#"{"ip":"203.0.113.42"}"#),
+        )
+        .await;
+        assert!(lrem.starts_with("HTTP/1.1 200"));
 
         srv.abort();
     }

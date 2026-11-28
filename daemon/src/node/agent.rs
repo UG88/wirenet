@@ -413,6 +413,7 @@ impl NodeAgent {
                     self.config.gateway_control_addr
                 )
             })?;
+        let _ = stream.set_nodelay(true);
 
         let mut framed = Framed::new(stream, WireNetCodec::new());
         framed
@@ -472,15 +473,6 @@ impl NodeAgent {
                         .unwrap_or_default()
                         .as_millis() as u64;
 
-                    let metrics = self.collect_snapshot();
-                    pending_hb_sent = Some(Instant::now());
-                    framed.send(Message::Heartbeat {
-                        node_id: self.config.node_id.clone(),
-                        timestamp_ms: now_ms,
-                        active_connections: 0,
-                        metrics: Some(metrics),
-                    }).await?;
-
                     if let Ok(raw_ports) = self.docker_watcher.scan_active_ports().await {
                         let active_ports = self.filter_ignored_ports(raw_ports);
                         if active_ports != last_reported_ports {
@@ -492,6 +484,15 @@ impl NodeAgent {
                             last_reported_ports = active_ports;
                         }
                     }
+
+                    let metrics = self.collect_snapshot();
+                    pending_hb_sent = Some(Instant::now());
+                    framed.send(Message::Heartbeat {
+                        node_id: self.config.node_id.clone(),
+                        timestamp_ms: now_ms,
+                        active_connections: 0,
+                        metrics: Some(metrics),
+                    }).await?;
                 }
                 msg = framed.next() => {
                     match msg {

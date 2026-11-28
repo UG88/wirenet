@@ -79,6 +79,8 @@ pub struct ShieldCustomConfig {
     pub max_conns_per_ip: u32,
     pub udp_rate_per_sec: u32,
     pub udp_burst: u32,
+    pub http_rate_per_sec: u32,
+    pub http_max_conns_per_ip: u32,
     pub block_invalid_tcp: bool,
     pub drop_fragments: bool,
     pub block_icmp: bool,
@@ -102,6 +104,16 @@ impl ShieldCustomConfig {
             max_conns_per_ip: profile.max_conns_per_ip(),
             udp_rate_per_sec: profile.udp_rate_per_sec(),
             udp_burst: profile.udp_burst(),
+            http_rate_per_sec: match profile {
+                ShieldProfile::Strict => 25,
+                ShieldProfile::Standard => 60,
+                ShieldProfile::Off => 0,
+            },
+            http_max_conns_per_ip: match profile {
+                ShieldProfile::Strict => 25,
+                ShieldProfile::Standard => 60,
+                ShieldProfile::Off => 0,
+            },
             block_invalid_tcp: true,
             drop_fragments: profile != ShieldProfile::Off,
             block_icmp: false,
@@ -134,6 +146,11 @@ impl ShieldCustomConfig {
         if self.udp_rate_per_sec > 100_000 || self.udp_burst > 200_000 {
             bail!("udp_rate_per_sec (0..=100000) and udp_burst (0..=200000) out of range");
         }
+        if self.http_rate_per_sec > 100_000 || self.http_max_conns_per_ip > 10_000 {
+            bail!(
+                "http_rate_per_sec (0..=100000) and http_max_conns_per_ip (0..=10000) out of range"
+            );
+        }
         if self.icmp_rate_limit_per_sec > 10_000 {
             bail!("icmp_rate_limit_per_sec must be 0..=10000");
         }
@@ -142,6 +159,12 @@ impl ShieldCustomConfig {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayShieldPolicy {
+    pub lockdown_enabled: bool,
+    pub loyal_ips: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,6 +288,14 @@ pub struct FirewallCounters {
     pub dropped_custom_rule_packets: u64,
     #[serde(default)]
     pub node_accepted_packets: u64,
+    #[serde(default)]
+    pub dropped_tcp_packets: u64,
+    #[serde(default)]
+    pub dropped_udp_packets: u64,
+    #[serde(default)]
+    pub dropped_http_packets: u64,
+    #[serde(default)]
+    pub dropped_lockdown_packets: u64,
 }
 
 pub struct FirewallEngine;
@@ -326,6 +357,33 @@ impl FirewallEngine {
         custom: Option<&ShieldCustomConfig>,
         mss_clamp: Option<u16>,
     ) -> Result<String> {
+        Self::render_gateway_nftables_with_policy(
+            rules,
+            bans,
+            whitelist_ips,
+            custom_rules,
+            wan_iface,
+            wg_iface,
+            shield,
+            custom,
+            mss_clamp,
+            &GatewayShieldPolicy::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_gateway_nftables_with_policy(
+        rules: &[GatewayMappingRule],
+        bans: &[ActiveBanRule],
+        whitelist_ips: &[String],
+        custom_rules: &[CustomFirewallRule],
+        wan_iface: Option<&str>,
+        wg_iface: &str,
+        shield: ShieldProfile,
+        custom: Option<&ShieldCustomConfig>,
+        mss_clamp: Option<u16>,
+        policy: &GatewayShieldPolicy,
+    ) -> Result<String> {
         validate_iface(wg_iface)?;
         if let Some(wan) = wan_iface {
             validate_iface(wan)?;
@@ -371,6 +429,15 @@ impl FirewallEngine {
             }
         }
 
+        let mut loyal_elements = Vec::new();
+        for ip in &policy.loyal_ips {
+            let trimmed = ip.trim();
+            if !trimmed.is_empty() {
+                validate_ipv4(trimmed)?;
+                loyal_elements.push(trimmed.to_string());
+            }
+        }
+
         let eff = custom
             .cloned()
             .unwrap_or_else(|| ShieldCustomConfig::from_profile(shield));
@@ -390,6 +457,10 @@ impl FirewallEngine {
         s.push_str("    counter wirenet_gw_drop_ban {}\n");
         s.push_str("    counter wirenet_gw_drop_invalid {}\n");
         s.push_str("    counter wirenet_gw_drop_ratelimit {}\n");
+        s.push_str("    counter wirenet_gw_drop_tcp {}\n");
+        s.push_str("    counter wirenet_gw_drop_udp {}\n");
+        s.push_str("    counter wirenet_gw_drop_http {}\n");
+        s.push_str("    counter wirenet_gw_drop_lockdown {}\n");
         s.push_str("    counter wirenet_gw_drop_custom {}\n");
         s.push_str("    counter wirenet_gw_drop_unmapped {}\n\n");
 
@@ -399,6 +470,16 @@ impl FirewallEngine {
             s.push_str(&format!(
                 "        elements = {{ {} }}\n",
                 wl_elements.join(", ")
+            ));
+        }
+        s.push_str("    }\n\n");
+
+        s.push_str("    set loyal_ipv4 {\n");
+        s.push_str("        type ipv4_addr\n");
+        if !loyal_elements.is_empty() {
+            s.push_str(&format!(
+                "        elements = {{ {} }}\n",
+                loyal_elements.join(", ")
             ));
         }
         s.push_str("    }\n\n");
@@ -422,7 +503,12 @@ impl FirewallEngine {
                     ));
                 }
             }
-            if !validated_rules.is_empty() {
+            if eff.http_max_conns_per_ip > 0 {
+                s.push_str(
+                    "    set http_connlimit_gw {\n        type ipv4_addr\n        flags dynamic\n    }\n",
+                );
+            }
+            if !validated_rules.is_empty() || eff.http_max_conns_per_ip > 0 {
                 s.push('\n');
             }
         }
@@ -435,6 +521,9 @@ impl FirewallEngine {
         ));
         s.push_str(&format!(
             "        {iface_filter}ip saddr @whitelist_ipv4 accept\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}ip saddr @loyal_ipv4 accept\n"
         ));
         if eff.drop_fragments {
             s.push_str(&format!(
@@ -511,6 +600,28 @@ impl FirewallEngine {
             ));
         }
 
+        // Under-Attack Lockdown Gate: preserve active ESTABLISHED/ASSURED players & allow
+        // whitelisted/loyal players to reconnect freely, while dropping all new unknown IPs.
+        if policy.lockdown_enabled {
+            for (r, proto) in &validated_rules {
+                if *proto == "tcp" {
+                    s.push_str(&format!(
+                        "        {iface_filter}ip daddr {} tcp dport {} ct state new counter name \"wirenet_gw_drop_lockdown\" drop\n",
+                        r.public_ip, r.public_port
+                    ));
+                } else {
+                    s.push_str(&format!(
+                        "        {iface_filter}ip daddr {} udp dport {} ct status assured accept\n",
+                        r.public_ip, r.public_port
+                    ));
+                    s.push_str(&format!(
+                        "        {iface_filter}ip daddr {} udp dport {} counter name \"wirenet_gw_drop_lockdown\" drop\n",
+                        r.public_ip, r.public_port
+                    ));
+                }
+            }
+        }
+
         if shield != ShieldProfile::Off {
             let syn_rate = eff.syn_rate_per_sec;
             let syn_burst = eff.syn_burst.max(syn_rate);
@@ -520,24 +631,59 @@ impl FirewallEngine {
 
             for (idx, (r, proto)) in validated_rules.iter().enumerate() {
                 if *proto == "tcp" {
-                    if syn_rate > 0 {
+                    let is_http = is_http_port(r.public_port);
+                    let rate = if is_http && eff.http_rate_per_sec > 0 {
+                        eff.http_rate_per_sec
+                    } else {
+                        syn_rate
+                    };
+                    let burst = if is_http && eff.http_rate_per_sec > 0 {
+                        rate.saturating_mul(2).max(rate)
+                    } else {
+                        syn_burst
+                    };
+                    let conns = if is_http && eff.http_max_conns_per_ip > 0 {
+                        eff.http_max_conns_per_ip
+                    } else {
+                        max_conns
+                    };
+                    let drop_counter = if is_http {
+                        "wirenet_gw_drop_http"
+                    } else {
+                        "wirenet_gw_drop_tcp"
+                    };
+                    if rate > 0 {
                         s.push_str(&format!(
-                            "        {iface_filter}ip daddr {} tcp dport {} ct state new meter wirenet_syn_{idx} {{ ip saddr limit rate over {syn_rate}/second burst {syn_burst} packets }} counter name \"wirenet_gw_drop_ratelimit\" drop\n",
+                            "        {iface_filter}ip daddr {} tcp dport {} ct state new meter wirenet_syn_{idx} {{ ip saddr limit rate over {rate}/second burst {burst} packets }} counter name \"{drop_counter}\" drop\n",
                             r.public_ip, r.public_port
                         ));
                     }
-                    if max_conns > 0 {
+                    if conns > 0 {
                         s.push_str(&format!(
-                            "        {iface_filter}ip daddr {} tcp dport {} ct state new add @connlimit_{idx} {{ ip saddr ct count over {max_conns} }} counter name \"wirenet_gw_drop_ratelimit\" drop\n",
+                            "        {iface_filter}ip daddr {} tcp dport {} ct state new add @connlimit_{idx} {{ ip saddr ct count over {conns} }} counter name \"{drop_counter}\" drop\n",
                             r.public_ip, r.public_port
                         ));
                     }
                 } else if udp_rate > 0 {
                     s.push_str(&format!(
-                        "        {iface_filter}ip daddr {} udp dport {} meter wirenet_udp_{idx} {{ ip saddr limit rate over {udp_rate}/second burst {udp_burst} packets }} counter name \"wirenet_gw_drop_ratelimit\" drop\n",
+                        "        {iface_filter}ip daddr {} udp dport {} meter wirenet_udp_{idx} {{ ip saddr limit rate over {udp_rate}/second burst {udp_burst} packets }} counter name \"wirenet_gw_drop_udp\" drop\n",
                         r.public_ip, r.public_port
                     ));
                 }
+            }
+
+            if eff.http_rate_per_sec > 0 {
+                let h_rate = eff.http_rate_per_sec;
+                let h_burst = h_rate.saturating_mul(2).max(h_rate);
+                s.push_str(&format!(
+                    "        {iface_filter}tcp dport {{ 80, 443 }} ct state new meter wirenet_http_gw {{ ip saddr limit rate over {h_rate}/second burst {h_burst} packets }} counter name \"wirenet_gw_drop_http\" drop\n"
+                ));
+            }
+            if eff.http_max_conns_per_ip > 0 {
+                let h_conns = eff.http_max_conns_per_ip;
+                s.push_str(&format!(
+                    "        {iface_filter}tcp dport {{ 80, 443 }} ct state new add @http_connlimit_gw {{ ip saddr ct count over {h_conns} }} counter name \"wirenet_gw_drop_http\" drop\n"
+                ));
             }
         }
         s.push_str("    }\n\n");
@@ -784,6 +930,10 @@ impl Default for NodeFirewallOptions {
     }
 }
 
+pub fn is_http_port(port: u16) -> bool {
+    matches!(port, 80 | 443 | 3000 | 8000 | 8080 | 8443)
+}
+
 fn expand_protos(proto: &str) -> Result<Vec<&'static str>> {
     match proto.trim().to_ascii_lowercase().as_str() {
         "tcp" => Ok(vec!["tcp"]),
@@ -810,8 +960,24 @@ fn parse_nft_counters_text(text: &str, out: &mut FirewallCounters) {
                         out.accepted_bytes += bytes;
                     }
                     "wirenet_gw_drop_ban" => out.dropped_banned_packets += pkts,
-                    "wirenet_gw_drop_invalid" => out.dropped_invalid_packets += pkts,
+                    "wirenet_gw_drop_invalid" => {
+                        out.dropped_invalid_packets += pkts;
+                        out.dropped_tcp_packets += pkts;
+                    }
                     "wirenet_gw_drop_ratelimit" => out.dropped_ratelimit_packets += pkts,
+                    "wirenet_gw_drop_tcp" => {
+                        out.dropped_tcp_packets += pkts;
+                        out.dropped_ratelimit_packets += pkts;
+                    }
+                    "wirenet_gw_drop_udp" => {
+                        out.dropped_udp_packets += pkts;
+                        out.dropped_ratelimit_packets += pkts;
+                    }
+                    "wirenet_gw_drop_http" => {
+                        out.dropped_http_packets += pkts;
+                        out.dropped_ratelimit_packets += pkts;
+                    }
+                    "wirenet_gw_drop_lockdown" => out.dropped_lockdown_packets += pkts,
                     "wirenet_gw_drop_custom" => out.dropped_custom_rule_packets += pkts,
                     "wirenet_gw_drop_unmapped" => out.dropped_unmapped_packets += pkts,
                     "wirenet_node_accept" => out.node_accepted_packets += pkts,
@@ -1102,5 +1268,64 @@ table inet wirenet_gateway {
         assert!(node_open.contains("udp dport 19132"));
         assert!(!node_open.contains("echo-request"));
         assert!(!node_open.contains("ct state new counter name \"wirenet_node_drop_direct\" drop"));
+
+        // Verify per-vector HTTP/TCP/UDP counters, @loyal_ipv4, and Under-Attack Lockdown rules
+        let lock_nft = FirewallEngine::render_gateway_nftables_with_policy(
+            &[
+                GatewayMappingRule {
+                    public_ip: "198.51.100.10".into(),
+                    public_port: 25565,
+                    protocol: "tcp".into(),
+                    node_tunnel_ip: "10.200.0.2".into(),
+                    backend_port: 25565,
+                },
+                GatewayMappingRule {
+                    public_ip: "198.51.100.10".into(),
+                    public_port: 19132,
+                    protocol: "udp".into(),
+                    node_tunnel_ip: "10.200.0.2".into(),
+                    backend_port: 19132,
+                },
+                GatewayMappingRule {
+                    public_ip: "198.51.100.10".into(),
+                    public_port: 443,
+                    protocol: "tcp".into(),
+                    node_tunnel_ip: "10.200.0.2".into(),
+                    backend_port: 443,
+                },
+            ],
+            &[],
+            &["198.51.100.5".into()],
+            &[],
+            Some("eth0"),
+            "wg0",
+            ShieldProfile::Standard,
+            None,
+            None,
+            &GatewayShieldPolicy {
+                lockdown_enabled: true,
+                loyal_ips: vec!["203.0.113.88".into()],
+            },
+        )
+        .unwrap();
+        assert!(lock_nft.contains("ip saddr @loyal_ipv4 accept"));
+        assert!(lock_nft.contains("203.0.113.88"));
+        assert!(lock_nft.contains(
+            "tcp dport 25565 ct state new counter name \"wirenet_gw_drop_lockdown\" drop"
+        ));
+        assert!(lock_nft.contains("udp dport 19132 ct status assured accept"));
+        assert!(lock_nft.contains("udp dport 19132 counter name \"wirenet_gw_drop_lockdown\" drop"));
+        assert!(lock_nft.contains("wirenet_gw_drop_tcp"));
+        assert!(lock_nft.contains("wirenet_gw_drop_udp"));
+        assert!(lock_nft.contains("wirenet_gw_drop_http"));
+
+        let vec_cnt = "counter wirenet_gw_drop_tcp { packets 11 bytes 660 }\ncounter wirenet_gw_drop_udp { packets 22 bytes 1320 }\ncounter wirenet_gw_drop_http { packets 33 bytes 1980 }\ncounter wirenet_gw_drop_lockdown { packets 44 bytes 2640 }";
+        let mut vc = FirewallCounters::default();
+        parse_nft_counters_text(vec_cnt, &mut vc);
+        assert_eq!(vc.dropped_tcp_packets, 11);
+        assert_eq!(vc.dropped_udp_packets, 22);
+        assert_eq!(vc.dropped_http_packets, 33);
+        assert_eq!(vc.dropped_lockdown_packets, 44);
+        assert_eq!(vc.dropped_ratelimit_packets, 66);
     }
 }

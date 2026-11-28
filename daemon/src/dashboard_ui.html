@@ -858,11 +858,67 @@ tr:hover td { background: var(--surface-hover); }
       <section id="tab-firewall" class="hidden">
         <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(175px,1fr))">
           <div class="card kpi-card"><div class="card-label">Accepted Ingress</div><div class="kpi-val" id="fwAcceptVal">0</div><div class="kpi-sub" id="fwAcceptBytes">0 B</div></div>
-          <div class="card kpi-card"><div class="card-label">Rate-Limited</div><div class="kpi-val" id="fwRlDrops">0</div><div class="kpi-sub">SYN / Conn / UDP Flood</div></div>
-          <div class="card kpi-card"><div class="card-label">Malformed &amp; Frags</div><div class="kpi-val" id="fwInvDrops">0</div><div class="kpi-sub">XMAS / NULL / IP Frags</div></div>
-          <div class="card kpi-card"><div class="card-label">Custom Rule Drops</div><div class="kpi-val" id="fwCustDrops">0</div><div class="kpi-sub">CIDR &amp; Port Filters</div></div>
-          <div class="card kpi-card"><div class="card-label">Banned IP Drops</div><div class="kpi-val" id="fwBanDrops">0</div><div class="kpi-sub">Blocked Sources</div></div>
-          <div class="card kpi-card"><div class="card-label">Unmapped / Bypass</div><div class="kpi-val" id="fwUnmapDrops">0</div><div class="kpi-sub" id="fwNodeBypassSub">0 direct node drops</div></div>
+          <div class="card kpi-card"><div class="card-label">HTTP Shield Drops</div><div class="kpi-val" id="fwHttpDrops">0</div><div class="kpi-sub" id="fwHttpSub">0/s | 0 active conns</div></div>
+          <div class="card kpi-card"><div class="card-label">TCP / SYN Drops</div><div class="kpi-val" id="fwTcpDrops">0</div><div class="kpi-sub" id="fwTcpSub">0/s | <span id="fwInvDrops">0</span> malformed</div></div>
+          <div class="card kpi-card"><div class="card-label">UDP Flood Drops</div><div class="kpi-val" id="fwUdpDrops">0</div><div class="kpi-sub" id="fwUdpSub">0/s | <span id="fwRlDrops">0</span> total RL</div></div>
+          <div class="card kpi-card"><div class="card-label">Lockdown Gate Drops</div><div class="kpi-val" id="fwLockDrops">0</div><div class="kpi-sub" id="fwLoyalSub">0 loyal IPs trusted</div></div>
+          <div class="card kpi-card"><div class="card-label">Banned / Custom / Direct</div><div class="kpi-val" id="fwBanDrops">0</div><div class="kpi-sub"><span id="fwCustDrops">0</span> custom | <span id="fwUnmapDrops">0</span> unmap | <span id="fwNodeBypassSub">0 direct</span></div></div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div>
+              <div class="card-title">3-Vector Attack Intelligence (HTTP / TCP / UDP) &amp; Under-Attack Gate</div>
+              <div class="card-desc" id="attDiagnosis">All ingress vectors (HTTP, TCP, UDP) operating normally.</div>
+            </div>
+            <div class="row-actions">
+              <span id="attOverallPill" class="pill ok"><span class="pill-dot"></span> NORMAL</span>
+              <button id="btnLockdownGate" class="btn btn-danger btn-sm" onclick="toggleLockdownGate()">Activate Lockdown (Block New IPs)</button>
+            </div>
+          </div>
+          <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-bottom:14px">
+            <div style="padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2)">
+              <div style="display:flex; justify-content:space-between; align-items:center"><strong style="font-size:12.5px">HTTP Vector (:80/:443/:8080)</strong><span id="attHttpSt" class="pill ok">CALM</span></div>
+              <div id="attHttpSub" class="muted mono" style="font-size:11.5px; margin-top:6px">0 drop/s | 0 conns | 0 suspects</div>
+            </div>
+            <div style="padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2)">
+              <div style="display:flex; justify-content:space-between; align-items:center"><strong style="font-size:12.5px">TCP / SYN Vector</strong><span id="attTcpSt" class="pill ok">CALM</span></div>
+              <div id="attTcpSub" class="muted mono" style="font-size:11.5px; margin-top:6px">0 drop/s | 0 conns | 0 suspects</div>
+            </div>
+            <div style="padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2)">
+              <div style="display:flex; justify-content:space-between; align-items:center"><strong style="font-size:12.5px">UDP / Bedrock / Voice</strong><span id="attUdpSt" class="pill ok">CALM</span></div>
+              <div id="attUdpSub" class="muted mono" style="font-size:11.5px; margin-top:6px">0 drop/s | 0 flows | 0 suspects</div>
+            </div>
+          </div>
+          <div style="padding:12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2)">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px">
+              <div>
+                <strong style="font-size:13px">Loyal Player Continuous Whitelist (1h Connected &rarr; 24h Saved &rarr; 10m Offline Clear)</strong>
+                <div class="muted" style="font-size:11.5px">Already-connected sessions always stay online during Lockdown; whitelisted loyal IPs can also reconnect cleanly while brand-new attacker IPs are dropped.</div>
+              </div>
+              <span id="loyalCountBadge" class="pill mono">Tracker Off</span>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label>Enable Loyal Auto-Whitelist</label><select id="loyalEnabled" class="input"><option value="false">Disabled</option><option value="true">Enabled (Auto-Learn Players)</option></select></div>
+              <div class="field"><label>Auto-Engage Lockdown On Massive Attack</label><select id="loyalAutoLock" class="input"><option value="false">Manual Control Only</option><option value="true">Enabled (Auto-Gate Floods)</option></select></div>
+              <div class="field"><label>Auto-Lock Trigger (drop/s)</label><input id="loyalTrigPps" class="input mono" type="number" min="10" max="1000000" value="300"></div>
+              <div class="field"><label>Auto-Lock Cooldown (s)</label><input id="loyalCooldown" class="input mono" type="number" min="10" max="3600" value="180"></div>
+              <div class="field"><label>Continuous Play Needed (s)</label><input id="loyalMinSecs" class="input mono" type="number" min="10" max="86400" value="3600"></div>
+              <div class="field"><label>Saved Whitelist Window (s)</label><input id="loyalRetSecs" class="input mono" type="number" min="60" max="2592000" value="86400"></div>
+              <div class="field"><label>Post-24h Offline Clear Grace (s)</label><input id="loyalGraceSecs" class="input mono" type="number" min="30" max="86400" value="600"></div>
+              <div class="field" style="display:flex; align-items:flex-end"><button class="btn" style="width:100%" onclick="saveLoyalConfig()">Save Auto-Whitelist Policy</button></div>
+            </div>
+            <div style="display:flex; gap:8px; margin:12px 0; flex-wrap:wrap">
+              <input id="loyalAddIp" class="input mono" style="width:200px" placeholder="Trust IPv4 manually (203.0.113.9)">
+              <button class="btn btn-secondary btn-sm" onclick="promoteLoyalIp()">Promote to Trusted Loyal IP</button>
+            </div>
+            <div class="table-wrap" style="max-height:210px; overflow:auto">
+              <table>
+                <thead><tr><th>Client IPv4</th><th>State</th><th>Streak Time</th><th>Last Seen / Offline</th><th>Target</th><th>Actions</th></tr></thead>
+                <tbody id="loyalClientsBody"><tr><td colspan="6" class="muted">Enable Loyal Auto-Whitelist above to start tracking continuous connections.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
         </div>
 
         <div class="card">
@@ -877,8 +933,8 @@ tr:hover td { background: var(--surface-hover); }
             <div class="field">
               <label>Preset Profile</label>
               <select id="fwProfile" class="input" onchange="applyShieldPresetDefaults()">
-                <option value="standard">Standard (15 SYN/s, 25 conns/IP, 150 UDP/s)</option>
-                <option value="strict">Strict (5 SYN/s, 10 conns/IP, 60 UDP/s + Auto-Ban)</option>
+                <option value="standard">Standard (15 SYN/s, 25 conns/IP, 150 UDP/s, 60 HTTP/s)</option>
+                <option value="strict">Strict (5 SYN/s, 10 conns/IP, 60 UDP/s, 25 HTTP/s + Auto-Ban)</option>
                 <option value="off">Off (Custom Rules &amp; IP Bans Only)</option>
               </select>
             </div>
@@ -887,6 +943,8 @@ tr:hover td { background: var(--surface-hover); }
             <div class="field"><label>Max Conns / IP</label><input id="fwMaxConns" class="input mono" type="number" min="0" max="10000"></div>
             <div class="field"><label>UDP Rate / sec</label><input id="fwUdpRate" class="input mono" type="number" min="0" max="100000"></div>
             <div class="field"><label>UDP Burst</label><input id="fwUdpBurst" class="input mono" type="number" min="0" max="200000"></div>
+            <div class="field"><label>HTTP Rate / sec</label><input id="fwHttpRate" class="input mono" type="number" min="0" max="100000"></div>
+            <div class="field"><label>HTTP Max Conns / IP</label><input id="fwHttpConns" class="input mono" type="number" min="0" max="10000"></div>
             <div class="field">
               <label>Malformed TCP Scrub</label>
               <select id="fwBlockInvalid" class="input">
@@ -1053,13 +1111,22 @@ tr:hover td { background: var(--surface-hover); }
               <div class="card-desc">Real-time kernel drop spikes, auto-ban mitigations, custom rules, whitelist updates, and session drops</div>
             </div>
             <div class="row-actions">
-              <select id="fwLogLevel" class="input" style="width:130px" onchange="renderFirewallLogs()">
-                <option value="ALL">All Events</option>
+              <select id="fwLogVector" class="input" style="width:140px" onchange="renderFirewallLogs()">
+                <option value="ALL">All Vectors</option>
+                <option value="HTTP">HTTP Flood</option>
+                <option value="TCP">TCP / SYN</option>
+                <option value="UDP">UDP Flood</option>
+                <option value="LOCKDOWN">Lockdown</option>
+                <option value="LOYAL">Loyal Whitelist</option>
+                <option value="AUTO-BAN">Auto-Ban</option>
+              </select>
+              <select id="fwLogLevel" class="input" style="width:120px" onchange="renderFirewallLogs()">
+                <option value="ALL">All Levels</option>
                 <option value="SECURITY">SECURITY</option>
                 <option value="WARN">WARN</option>
                 <option value="INFO">INFO</option>
               </select>
-              <input id="fwLogSearch" class="input" style="width:170px" placeholder="Filter IP/rule..." oninput="renderFirewallLogs()">
+              <input id="fwLogSearch" class="input" style="width:160px" placeholder="Filter IP/rule..." oninput="renderFirewallLogs()">
               <button class="btn btn-secondary btn-sm" onclick="refreshFirewallLogs()">Refresh</button>
             </div>
           </div>
@@ -1633,6 +1700,9 @@ function applySnapshot(snap) {
   if (snap.optimizations && activeTab !== 'firewall' && activeTab !== 'optimizer') {
     syncOptimizationForms(snap.optimizations, false);
   }
+  if (snap.attack_status || snap.loyal_whitelist) {
+    renderAttackAndLoyal(snap.attack_status, snap.loyal_whitelist, activeTab !== 'firewall');
+  }
   if (Array.isArray(snap.shield_logs)) {
     latestShieldLogs = snap.shield_logs;
     renderFirewallLogs();
@@ -1659,7 +1729,10 @@ function switchTab(tab) {
   if (tab === 'minecraft') refreshMinecraftCards();
   if (tab === 'firewall' || tab === 'optimizer') {
     loadOptimizations(true);
-    if (tab === 'firewall') renderFirewallLogs();
+    if (tab === 'firewall') {
+      renderFirewallLogs();
+      renderAttackAndLoyal(latestSnap.attack_status, latestSnap.loyal_whitelist, true);
+    }
   }
   if (tab === 'logs') loadLogsTab();
   if (tab === 'console') runDoctor();
@@ -1710,24 +1783,28 @@ function renderTelemetry(t, gwHost, state) {
     : 'No active WireGuard handshakes';
 
   const fw = t.firewall || {};
-  const totalDrops = (fw.dropped_banned_packets || 0) + (fw.dropped_invalid_packets || 0) + (fw.dropped_ratelimit_packets || 0) + (fw.dropped_custom_rule_packets || 0) + (fw.dropped_unmapped_packets || 0) + (fw.dropped_direct_node_packets || 0);
+  const totalDrops = (fw.dropped_banned_packets || 0) + (fw.dropped_invalid_packets || 0) + (fw.dropped_ratelimit_packets || 0) + (fw.dropped_custom_rule_packets || 0) + (fw.dropped_unmapped_packets || 0) + (fw.dropped_direct_node_packets || 0) + (fw.dropped_lockdown_packets || 0);
   document.getElementById('ovDrops').textContent = `${totalDrops.toLocaleString()} Drops`;
   const modeStr = (state && state.shield_mode ? state.shield_mode : 'standard').toUpperCase();
   const sb = document.getElementById('ovShieldBadge');
   sb.textContent = modeStr;
   sb.className = 'pill mono ' + (modeStr === 'OFF' ? 'warn' : 'ok');
-  document.getElementById('ovFwSub').textContent = `Accept: ${fw.accepted_packets || 0} | Rate: ${fw.dropped_ratelimit_packets || 0} | Custom: ${fw.dropped_custom_rule_packets || 0} | Inv: ${fw.dropped_invalid_packets || 0} | Ban: ${fw.dropped_banned_packets || 0}`;
+  document.getElementById('ovFwSub').textContent = `HTTP: ${fw.dropped_http_packets || 0} | TCP: ${fw.dropped_tcp_packets || 0} | UDP: ${fw.dropped_udp_packets || 0} | Gate: ${fw.dropped_lockdown_packets || 0}`;
   document.getElementById('fwCountersBadge').textContent = `Accept: ${fw.accepted_packets || 0} (${fmtBytes(fw.accepted_bytes || 0)}) | Drops: ${totalDrops}`;
 
   if (document.getElementById('fwAcceptVal')) {
     document.getElementById('fwAcceptVal').textContent = Number(fw.accepted_packets || 0).toLocaleString();
     document.getElementById('fwAcceptBytes').textContent = fmtBytes(fw.accepted_bytes || 0);
+    document.getElementById('fwHttpDrops').textContent = Number(fw.dropped_http_packets || 0).toLocaleString();
+    document.getElementById('fwTcpDrops').textContent = Number(fw.dropped_tcp_packets || 0).toLocaleString();
+    document.getElementById('fwUdpDrops').textContent = Number(fw.dropped_udp_packets || 0).toLocaleString();
+    document.getElementById('fwLockDrops').textContent = Number(fw.dropped_lockdown_packets || 0).toLocaleString();
     document.getElementById('fwRlDrops').textContent = Number(fw.dropped_ratelimit_packets || 0).toLocaleString();
     document.getElementById('fwInvDrops').textContent = Number(fw.dropped_invalid_packets || 0).toLocaleString();
     document.getElementById('fwCustDrops').textContent = Number(fw.dropped_custom_rule_packets || 0).toLocaleString();
     document.getElementById('fwBanDrops').textContent = Number(fw.dropped_banned_packets || 0).toLocaleString();
     document.getElementById('fwUnmapDrops').textContent = Number(fw.dropped_unmapped_packets || 0).toLocaleString();
-    document.getElementById('fwNodeBypassSub').textContent = `${Number(fw.dropped_direct_node_packets || 0).toLocaleString()} direct node drops`;
+    document.getElementById('fwNodeBypassSub').textContent = `${Number(fw.dropped_direct_node_packets || 0).toLocaleString()} direct`;
   }
 
   renderSourceStatsTable(t.source_stats || [], state);
@@ -2927,9 +3004,9 @@ function deleteBan(id, ip = '') {
 
 /* Shield Custom Limits & Optimizations */
 const PRESET_SHIELD = {
-  standard: { syn_rate_per_sec: 15, syn_burst: 30, max_conns_per_ip: 25, udp_rate_per_sec: 150, udp_burst: 300, block_invalid_tcp: true, drop_fragments: true, block_icmp: false, icmp_rate_limit_per_sec: 0, auto_ban_enabled: false, auto_ban_conns_threshold: 45, auto_ban_ttl_secs: 600 },
-  strict:   { syn_rate_per_sec: 5,  syn_burst: 12, max_conns_per_ip: 10, udp_rate_per_sec: 60,  udp_burst: 120, block_invalid_tcp: true, drop_fragments: true, block_icmp: false, icmp_rate_limit_per_sec: 5, auto_ban_enabled: true,  auto_ban_conns_threshold: 25, auto_ban_ttl_secs: 900 },
-  off:      { syn_rate_per_sec: 0,  syn_burst: 0,  max_conns_per_ip: 0,  udp_rate_per_sec: 0,   udp_burst: 0,   block_invalid_tcp: false, drop_fragments: false, block_icmp: false, icmp_rate_limit_per_sec: 0, auto_ban_enabled: false, auto_ban_conns_threshold: 0, auto_ban_ttl_secs: 600 }
+  standard: { syn_rate_per_sec: 15, syn_burst: 30, max_conns_per_ip: 25, udp_rate_per_sec: 150, udp_burst: 300, http_rate_per_sec: 60, http_max_conns_per_ip: 60, block_invalid_tcp: true, drop_fragments: true, block_icmp: false, icmp_rate_limit_per_sec: 0, auto_ban_enabled: false, auto_ban_conns_threshold: 45, auto_ban_ttl_secs: 600 },
+  strict:   { syn_rate_per_sec: 5,  syn_burst: 12, max_conns_per_ip: 10, udp_rate_per_sec: 60,  udp_burst: 120, http_rate_per_sec: 25, http_max_conns_per_ip: 25, block_invalid_tcp: true, drop_fragments: true, block_icmp: false, icmp_rate_limit_per_sec: 5, auto_ban_enabled: true,  auto_ban_conns_threshold: 25, auto_ban_ttl_secs: 900 },
+  off:      { syn_rate_per_sec: 0,  syn_burst: 0,  max_conns_per_ip: 0,  udp_rate_per_sec: 0,   udp_burst: 0,   http_rate_per_sec: 0,  http_max_conns_per_ip: 0,  block_invalid_tcp: false, drop_fragments: false, block_icmp: false, icmp_rate_limit_per_sec: 0, auto_ban_enabled: false, auto_ban_conns_threshold: 0, auto_ban_ttl_secs: 600 }
 };
 
 function applyShieldPresetDefaults() {
@@ -2939,6 +3016,8 @@ function applyShieldPresetDefaults() {
   document.getElementById('fwMaxConns').value = p.max_conns_per_ip;
   document.getElementById('fwUdpRate').value = p.udp_rate_per_sec;
   document.getElementById('fwUdpBurst').value = p.udp_burst;
+  document.getElementById('fwHttpRate').value = p.http_rate_per_sec;
+  document.getElementById('fwHttpConns').value = p.http_max_conns_per_ip;
   document.getElementById('fwBlockInvalid').value = p.block_invalid_tcp ? 'true' : 'false';
   document.getElementById('fwDropFrags').value = p.drop_fragments ? 'true' : 'false';
   document.getElementById('fwBlockIcmp').value = p.block_icmp ? 'true' : 'false';
@@ -2965,6 +3044,8 @@ function syncOptimizationForms(opt, forceSync) {
     document.getElementById('fwMaxConns').value = sc.max_conns_per_ip ?? 25;
     document.getElementById('fwUdpRate').value = sc.udp_rate_per_sec ?? 150;
     document.getElementById('fwUdpBurst').value = sc.udp_burst ?? 300;
+    document.getElementById('fwHttpRate').value = sc.http_rate_per_sec ?? 60;
+    document.getElementById('fwHttpConns').value = sc.http_max_conns_per_ip ?? 60;
     document.getElementById('fwBlockInvalid').value = sc.block_invalid_tcp === false ? 'false' : 'true';
     document.getElementById('fwDropFrags').value = sc.drop_fragments === false ? 'false' : 'true';
     document.getElementById('fwBlockIcmp').value = sc.block_icmp ? 'true' : 'false';
@@ -2999,6 +3080,8 @@ async function saveShieldCustom() {
       max_conns_per_ip: parseInt(document.getElementById('fwMaxConns').value || '25', 10),
       udp_rate_per_sec: parseInt(document.getElementById('fwUdpRate').value || '150', 10),
       udp_burst: parseInt(document.getElementById('fwUdpBurst').value || '300', 10),
+      http_rate_per_sec: parseInt(document.getElementById('fwHttpRate').value || '60', 10),
+      http_max_conns_per_ip: parseInt(document.getElementById('fwHttpConns').value || '60', 10),
       block_invalid_tcp: document.getElementById('fwBlockInvalid').value === 'true',
       drop_fragments: document.getElementById('fwDropFrags').value === 'true',
       block_icmp: document.getElementById('fwBlockIcmp').value === 'true',
@@ -3064,12 +3147,151 @@ function deleteFirewallRule(id) {
   });
 }
 
+function fmtDur(s) {
+  s = Math.max(0, Number(s || 0));
+  if (s >= 3600) return `${Math.floor(s/3600)}h ${Math.floor((s%3600)/60)}m`;
+  if (s >= 60) return `${Math.floor(s/60)}m ${s%60}s`;
+  return `${s}s`;
+}
+
+function renderAttackAndLoyal(att, loyal, forceFormSync = false) {
+  if (att && document.getElementById('attDiagnosis')) {
+    document.getElementById('attDiagnosis').textContent = att.diagnosis || 'All ingress vectors operating normally.';
+    const st = att.overall_status || 'NORMAL';
+    const cls = st === 'NORMAL' ? 'ok' : (st === 'ELEVATED' ? 'warn' : 'err');
+    const pill = document.getElementById('attOverallPill');
+    pill.className = 'pill ' + cls;
+    pill.innerHTML = `<span class="pill-dot"></span> ${esc(st)}`;
+
+    const applyVec = (idPill, idSub, v, unitLabel) => {
+      if (!v) return;
+      const pEl = document.getElementById(idPill);
+      const vst = v.status || 'CALM';
+      pEl.className = 'pill ' + (vst === 'CALM' ? 'ok' : (vst === 'ELEVATED' ? 'warn' : 'err'));
+      pEl.textContent = vst;
+      document.getElementById(idSub).textContent = `${Number(v.drop_pps || 0)} drop/s | ${Number(v.active_conns || 0)} ${unitLabel} | ${Number(v.suspect_count || 0)} suspects`;
+    };
+    applyVec('attHttpSt', 'attHttpSub', att.http, 'conns');
+    applyVec('attTcpSt', 'attTcpSub', att.tcp, 'conns');
+    applyVec('attUdpSt', 'attUdpSub', att.udp, 'flows');
+
+    if (document.getElementById('fwHttpSub') && att.http && att.tcp && att.udp) {
+      document.getElementById('fwHttpSub').textContent = `${att.http.drop_pps}/s | ${att.http.active_conns} web conns`;
+      document.getElementById('fwTcpSub').textContent = `${att.tcp.drop_pps}/s | ${Number(latestSnap.telemetry?.firewall?.dropped_invalid_packets || 0)} malformed`;
+      document.getElementById('fwUdpSub').textContent = `${att.udp.drop_pps}/s | ${att.udp.active_conns} UDP flows`;
+    }
+  }
+
+  if (loyal && document.getElementById('loyalCountBadge')) {
+    const cfg = loyal.config || {};
+    const clients = loyal.clients || [];
+    const activeSet = new Set(loyal.active_loyal_ips || []);
+    const btn = document.getElementById('btnLockdownGate');
+    if (btn) {
+      btn.className = cfg.lockdown_active ? 'btn btn-secondary btn-sm' : 'btn btn-danger btn-sm';
+      btn.textContent = cfg.lockdown_active ? 'Deactivate Lockdown (Resume Normal Ingress)' : 'Activate Lockdown (Block New IPs)';
+    }
+    if (document.getElementById('fwLoyalSub')) {
+      document.getElementById('fwLoyalSub').textContent = `${activeSet.size} loyal IPs trusted`;
+    }
+    const badge = document.getElementById('loyalCountBadge');
+    badge.className = 'pill mono ' + (cfg.lockdown_active ? 'err' : (cfg.enabled ? 'ok' : 'warn'));
+    badge.textContent = cfg.lockdown_active
+      ? `LOCKDOWN ON | ${activeSet.size} Loyal IPs`
+      : (cfg.enabled ? `Tracking ON | ${activeSet.size} Loyal (${clients.length} total)` : 'Tracker Off');
+
+    if (forceFormSync || document.activeElement.tagName === 'BODY') {
+      document.getElementById('loyalEnabled').value = cfg.enabled ? 'true' : 'false';
+      document.getElementById('loyalAutoLock').value = cfg.auto_lockdown_on_attack ? 'true' : 'false';
+      document.getElementById('loyalTrigPps').value = cfg.auto_lockdown_trigger_pps ?? 300;
+      document.getElementById('loyalCooldown').value = cfg.auto_lockdown_cooldown_secs ?? 180;
+      document.getElementById('loyalMinSecs').value = cfg.min_continuous_secs ?? 3600;
+      document.getElementById('loyalRetSecs').value = cfg.retention_secs ?? 86400;
+      document.getElementById('loyalGraceSecs').value = cfg.post_expiry_offline_grace_secs ?? 600;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const tb = document.getElementById('loyalClientsBody');
+    if (tb) {
+      if (clients.length === 0) {
+        tb.innerHTML = '<tr><td colspan="6" class="muted">No continuous established client IPs tracked yet.</td></tr>';
+      } else {
+        tb.innerHTML = clients.map(c => {
+          const isWl = c.whitelisted_at != null;
+          const off = Math.max(0, nowSec - Number(c.last_seen_at || nowSec));
+          const req = Math.max(10, Number(cfg.min_continuous_secs || 3600));
+          const rem24 = isWl ? Math.max(0, Number(cfg.retention_secs || 86400) - Math.max(0, nowSec - Number(c.whitelisted_at))) : 0;
+          const badgeHtml = isWl
+            ? `<span class="pill ok">LOYAL TRUSTED</span>${rem24 > 0 ? `<div class="muted mono" style="font-size:10.5px">${fmtDur(rem24)} saved</div>` : '<div class="muted mono" style="font-size:10.5px">In 10m grace check</div>'}`
+            : `<span class="pill accent">TRACKING (${Math.min(100, Math.round((Number(c.total_established_secs || 0) / req) * 100))}%)</span>`;
+          return `<tr>
+            <td class="mono">${esc(c.ip)}</td>
+            <td>${badgeHtml}</td>
+            <td class="mono">${fmtDur(c.total_established_secs || 0)}</td>
+            <td class="mono">${off < 15 ? '<span style="color:var(--ok)">Online now</span>' : `${fmtDur(off)} offline`}</td>
+            <td class="mono">${c.last_port ? `${Number(c.last_port)}/${esc(c.last_protocol || 'TCP')}` : 'Manual'}</td>
+            <td class="row-actions">
+              ${isWl ? '' : `<button class="btn btn-secondary btn-sm" onclick="promoteLoyalIp('${esc(c.ip)}')">Trust Now</button>`}
+              <button class="btn btn-danger btn-sm" onclick="removeLoyalIp('${esc(c.ip)}')">Clear</button>
+            </td>
+          </tr>`;
+        }).join('');
+      }
+    }
+  }
+}
+
+async function toggleLockdownGate() {
+  const cur = !!(latestSnap.loyal_whitelist && latestSnap.loyal_whitelist.config && latestSnap.loyal_whitelist.config.lockdown_active);
+  const next = !cur;
+  const r = await apiFetch('/api/firewall/loyal/lockdown', { method: 'POST', body: JSON.stringify({ active: next }) });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  const d = await r.json();
+  showToast(next ? 'Lockdown Gate ACTIVATED — new unknown IPs blocked; active & loyal players safe' : 'Lockdown Gate deactivated — normal ingress restored', true);
+  if (d.detail) refreshSnapshot();
+}
+
+async function saveLoyalConfig() {
+  const curLock = !!(latestSnap.loyal_whitelist && latestSnap.loyal_whitelist.config && latestSnap.loyal_whitelist.config.lockdown_active);
+  const payload = {
+    enabled: document.getElementById('loyalEnabled').value === 'true',
+    lockdown_active: curLock,
+    auto_lockdown_on_attack: document.getElementById('loyalAutoLock').value === 'true',
+    auto_lockdown_trigger_pps: parseInt(document.getElementById('loyalTrigPps').value || '300', 10),
+    auto_lockdown_cooldown_secs: parseInt(document.getElementById('loyalCooldown').value || '180', 10),
+    min_continuous_secs: parseInt(document.getElementById('loyalMinSecs').value || '3600', 10),
+    retention_secs: parseInt(document.getElementById('loyalRetSecs').value || '86400', 10),
+    post_expiry_offline_grace_secs: parseInt(document.getElementById('loyalGraceSecs').value || '600', 10)
+  };
+  const r = await apiFetch('/api/firewall/loyal/config', { method: 'POST', body: JSON.stringify(payload) });
+  showToast(r.ok ? 'Saved Loyal Whitelist & Auto-Lockdown policy' : await errMsg(r), r.ok);
+  refreshSnapshot();
+}
+
+async function promoteLoyalIp(explicitIp = null) {
+  const ip = (explicitIp || document.getElementById('loyalAddIp').value || '').trim();
+  if (!ip) { showToast('Enter a valid IPv4 address', false); return; }
+  const r = await apiFetch('/api/firewall/loyal/promote', { method: 'POST', body: JSON.stringify({ ip }) });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  if (!explicitIp) document.getElementById('loyalAddIp').value = '';
+  showToast(`Trusted loyal IP ${ip}`, true);
+  refreshSnapshot();
+}
+
+async function removeLoyalIp(ip) {
+  const r = await apiFetch('/api/firewall/loyal/remove', { method: 'POST', body: JSON.stringify({ ip }) });
+  showToast(r.ok ? `Removed ${ip} from Loyal Whitelist` : await errMsg(r), r.ok);
+  refreshSnapshot();
+}
+
 function renderFirewallLogs() {
   const box = document.getElementById('fwEventLog');
   if (!box) return;
+  const vec = (document.getElementById('fwLogVector')?.value || 'ALL').toUpperCase();
   const lvl = (document.getElementById('fwLogLevel')?.value || 'ALL').toUpperCase();
   const q = (document.getElementById('fwLogSearch')?.value || '').toLowerCase().trim();
   const filtered = latestShieldLogs.filter(e => {
+    if (vec !== 'ALL' && String(e.source || '').toUpperCase() !== vec) return false;
     if (lvl !== 'ALL' && String(e.level || '').toUpperCase() !== lvl) return false;
     if (q && !`${e.source} ${e.level} ${e.message}`.toLowerCase().includes(q)) return false;
     return true;

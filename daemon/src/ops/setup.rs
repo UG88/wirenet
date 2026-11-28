@@ -219,6 +219,10 @@ impl SetupManager {
 
         Self::install_gateway_systemd(&gw_ip.to_string(), detected_wan.as_deref())?;
         configure_gateway_ufw_if_active(detected_wan.as_deref(), DEFAULT_WG_IFACE, wg_port);
+        if let Ok(low_lat) = crate::net::sys::KernelTuningConfig::from_preset("low_latency") {
+            let _ = store.set_setting_json("kernel_tuning", &low_lat, "setup");
+            let _ = crate::net::sys::apply_kernel_tuning(&low_lat);
+        }
 
         println!(" [✓] Role             : Gateway");
         println!(" [✓] Tunnel Interface : {DEFAULT_WG_IFACE} ({tunnel_cidr}, UDP/{wg_port})");

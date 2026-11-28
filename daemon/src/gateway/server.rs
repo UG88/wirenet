@@ -1,6 +1,8 @@
 use crate::config::GatewayConfig;
 use crate::controller::Store;
-use crate::net::firewall::{FirewallEngine, GatewayMappingRule, ShieldCustomConfig};
+use crate::net::firewall::{
+    FirewallEngine, GatewayMappingRule, GatewayShieldPolicy, ShieldCustomConfig,
+};
 use crate::net::routing::PolicyRoutingManager;
 use crate::net::sys::{default_wan_iface, ensure_token, iface_mtu, validate_ipv4_cidr};
 use crate::net::wireguard::{load_or_generate_keypair, WireGuardInterface, WireGuardPeer};
@@ -125,8 +127,14 @@ impl GatewayReconciler {
         let whitelist_ips = store.get_whitelist_ips();
         let shield_custom = store.get_setting_json::<ShieldCustomConfig>("shield_custom");
         let firewall_rules = store.get_firewall_rules();
+        let loyal_cfg = store.get_loyal_config();
+        let loyal_ips = store.active_loyal_ips();
+        let shield_policy = GatewayShieldPolicy {
+            lockdown_enabled: loyal_cfg.lockdown_active,
+            loyal_ips,
+        };
         let wg_rendered = wg_iface.render_config();
-        let nft_rendered = FirewallEngine::render_gateway_nftables_full(
+        let nft_rendered = FirewallEngine::render_gateway_nftables_with_policy(
             &rules,
             &active_bans,
             &whitelist_ips,
@@ -136,6 +144,7 @@ impl GatewayReconciler {
             shield,
             shield_custom.as_ref(),
             mss_clamp,
+            &shield_policy,
         )?;
 
         let mut should_apply_wg = true;
@@ -252,6 +261,7 @@ impl GatewayServer {
 
         loop {
             let (socket, peer_addr) = listener.accept().await?;
+            let _ = socket.set_nodelay(true);
             let store = store.clone();
             let expected_token = expected_token.clone();
 
