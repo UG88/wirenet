@@ -161,10 +161,26 @@ impl ShieldCustomConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_lockdown_mode() -> String {
+    "smart".to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GatewayShieldPolicy {
     pub lockdown_enabled: bool,
+    pub lockdown_mode: String, // "smart" | "strict"
     pub loyal_ips: Vec<String>,
+}
+
+impl Default for GatewayShieldPolicy {
+    fn default() -> Self {
+        Self {
+            lockdown_enabled: false,
+            lockdown_mode: default_lockdown_mode(),
+            loyal_ips: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -495,20 +511,32 @@ impl FirewallEngine {
         }
         s.push_str("    }\n\n");
 
-        if shield != ShieldProfile::Off {
+        if shield != ShieldProfile::Off
+            || (policy.lockdown_enabled && policy.lockdown_mode.eq_ignore_ascii_case("smart"))
+        {
             for (idx, (_r, proto)) in validated_rules.iter().enumerate() {
                 if *proto == "tcp" {
-                    s.push_str(&format!(
-                        "    set connlimit_{idx} {{\n        type ipv4_addr\n        flags dynamic\n    }}\n"
-                    ));
+                    if shield != ShieldProfile::Off {
+                        s.push_str(&format!(
+                            "    set connlimit_{idx} {{\n        type ipv4_addr\n        flags dynamic\n    }}\n"
+                        ));
+                    }
+                    if policy.lockdown_enabled && policy.lockdown_mode.eq_ignore_ascii_case("smart")
+                    {
+                        s.push_str(&format!(
+                            "    set smart_connlimit_{idx} {{\n        type ipv4_addr\n        flags dynamic\n    }}\n"
+                        ));
+                    }
                 }
             }
-            if eff.http_max_conns_per_ip > 0 {
+            if shield != ShieldProfile::Off && eff.http_max_conns_per_ip > 0 {
                 s.push_str(
                     "    set http_connlimit_gw {\n        type ipv4_addr\n        flags dynamic\n    }\n",
                 );
             }
-            if !validated_rules.is_empty() || eff.http_max_conns_per_ip > 0 {
+            if !validated_rules.is_empty()
+                || (shield != ShieldProfile::Off && eff.http_max_conns_per_ip > 0)
+            {
                 s.push('\n');
             }
         }
@@ -585,7 +613,7 @@ impl FirewallEngine {
         }
 
         if eff.block_invalid_tcp {
-            // Stateless malformed TCP packet scrubbing (XMAS, NULL, SYN+FIN, SYN+RST)
+            // Stateless malformed TCP packet scrubbing (XMAS, NULL, SYN+FIN, SYN+RST, and unsolicited non-SYN floods)
             s.push_str(&format!(
                 "        {iface_filter}tcp flags & (fin|syn) == (fin|syn) counter name \"wirenet_gw_drop_invalid\" drop\n"
             ));
@@ -598,17 +626,73 @@ impl FirewallEngine {
             s.push_str(&format!(
                 "        {iface_filter}tcp flags & (fin|syn|rst|psh|ack|urg) == (fin|psh|urg) counter name \"wirenet_gw_drop_invalid\" drop\n"
             ));
+            s.push_str(&format!(
+                "        {iface_filter}tcp flags & (fin|syn|rst|psh|ack|urg) != syn ct state new counter name \"wirenet_gw_drop_invalid\" drop\n"
+            ));
         }
 
-        // Under-Attack Lockdown Gate: preserve active ESTABLISHED/ASSURED players & allow
-        // whitelisted/loyal players to reconnect freely, while dropping all new unknown IPs.
+        // Under-Attack Lockdown Gate:
+        // - strict: Keep active ESTABLISHED/ASSURED flows & let loyal/whitelisted IPs reconnect; block ALL new unknown IPs.
+        // - smart : Keep active & loyal IPs unrestricted; scrub blind ACK/non-RakNet UDP floods & challenge new unknown IPs tightly so genuine players still connect.
         if policy.lockdown_enabled {
-            for (r, proto) in &validated_rules {
+            let is_smart = policy.lockdown_mode.eq_ignore_ascii_case("smart");
+            for (idx, (r, proto)) in validated_rules.iter().enumerate() {
                 if *proto == "tcp" {
+                    if is_smart {
+                        let s_rate = if is_http_port(r.public_port) { 8 } else { 2 };
+                        let s_burst = s_rate * 2;
+                        let s_conns = if is_http_port(r.public_port) { 15 } else { 3 };
+                        s.push_str(&format!(
+                            "        {iface_filter}ip daddr {} tcp dport {} ct state new tcp flags & (fin|syn|rst|psh|ack|urg) != syn counter name \"wirenet_gw_drop_lockdown\" drop\n",
+                            r.public_ip, r.public_port
+                        ));
+                        s.push_str(&format!(
+                            "        {iface_filter}ip daddr {} tcp dport {} ct state new meter wirenet_smart_syn_{idx} {{ ip saddr limit rate over {s_rate}/second burst {s_burst} packets }} counter name \"wirenet_gw_drop_lockdown\" drop\n",
+                            r.public_ip, r.public_port
+                        ));
+                        s.push_str(&format!(
+                            "        {iface_filter}ip daddr {} tcp dport {} ct state new add @smart_connlimit_{idx} {{ ip saddr ct count over {s_conns} }} counter name \"wirenet_gw_drop_lockdown\" drop\n",
+                            r.public_ip, r.public_port
+                        ));
+                    } else {
+                        s.push_str(&format!(
+                            "        {iface_filter}ip daddr {} tcp dport {} ct state new counter name \"wirenet_gw_drop_lockdown\" drop\n",
+                            r.public_ip, r.public_port
+                        ));
+                    }
+                } else if is_smart {
                     s.push_str(&format!(
-                        "        {iface_filter}ip daddr {} tcp dport {} ct state new counter name \"wirenet_gw_drop_lockdown\" drop\n",
+                        "        {iface_filter}ip daddr {} udp dport {} ct status assured accept\n",
                         r.public_ip, r.public_port
                     ));
+                    if matches!(r.public_port, 19132 | 19133) || r.backend_port == 19132 {
+                        // Allow verified RakNet Unconnected Ping (magic @ offset 9) and OpenConnectionReq1 (magic @ offset 1)
+                        s.push_str(&format!(
+                            "        {iface_filter}ip daddr {} udp dport {} @th,72,64 0x00ffff00fefefefe @th,136,64 0xfdfdfdfd12345678 meter wirenet_rak1_{idx} {{ ip saddr limit rate over 15/second burst 30 packets }} counter name \"wirenet_gw_drop_udp\" drop\n",
+                            r.public_ip, r.public_port
+                        ));
+                        s.push_str(&format!(
+                            "        {iface_filter}ip daddr {} udp dport {} @th,72,64 0x00ffff00fefefefe @th,136,64 0xfdfdfdfd12345678 accept\n",
+                            r.public_ip, r.public_port
+                        ));
+                        s.push_str(&format!(
+                            "        {iface_filter}ip daddr {} udp dport {} @th,136,64 0x00ffff00fefefefe @th,200,64 0xfdfdfdfd12345678 meter wirenet_rak2_{idx} {{ ip saddr limit rate over 15/second burst 30 packets }} counter name \"wirenet_gw_drop_udp\" drop\n",
+                            r.public_ip, r.public_port
+                        ));
+                        s.push_str(&format!(
+                            "        {iface_filter}ip daddr {} udp dport {} @th,136,64 0x00ffff00fefefefe @th,200,64 0xfdfdfdfd12345678 accept\n",
+                            r.public_ip, r.public_port
+                        ));
+                        s.push_str(&format!(
+                            "        {iface_filter}ip daddr {} udp dport {} counter name \"wirenet_gw_drop_lockdown\" drop\n",
+                            r.public_ip, r.public_port
+                        ));
+                    } else {
+                        s.push_str(&format!(
+                            "        {iface_filter}ip daddr {} udp dport {} meter wirenet_smart_udp_{idx} {{ ip saddr limit rate over 10/second burst 20 packets }} counter name \"wirenet_gw_drop_lockdown\" drop\n",
+                            r.public_ip, r.public_port
+                        ));
+                    }
                 } else {
                     s.push_str(&format!(
                         "        {iface_filter}ip daddr {} udp dport {} ct status assured accept\n",
@@ -1304,6 +1388,7 @@ table inet wirenet_gateway {
             None,
             &GatewayShieldPolicy {
                 lockdown_enabled: true,
+                lockdown_mode: "strict".into(),
                 loyal_ips: vec!["203.0.113.88".into()],
             },
         )
@@ -1318,6 +1403,45 @@ table inet wirenet_gateway {
         assert!(lock_nft.contains("wirenet_gw_drop_tcp"));
         assert!(lock_nft.contains("wirenet_gw_drop_udp"));
         assert!(lock_nft.contains("wirenet_gw_drop_http"));
+
+        let smart_nft = FirewallEngine::render_gateway_nftables_with_policy(
+            &[
+                GatewayMappingRule {
+                    public_ip: "198.51.100.10".into(),
+                    public_port: 25565,
+                    protocol: "tcp".into(),
+                    node_tunnel_ip: "10.200.0.2".into(),
+                    backend_port: 25565,
+                },
+                GatewayMappingRule {
+                    public_ip: "198.51.100.10".into(),
+                    public_port: 19132,
+                    protocol: "udp".into(),
+                    node_tunnel_ip: "10.200.0.2".into(),
+                    backend_port: 19132,
+                },
+            ],
+            &[],
+            &[],
+            &[],
+            Some("eth0"),
+            "wg0",
+            ShieldProfile::Standard,
+            None,
+            None,
+            &GatewayShieldPolicy {
+                lockdown_enabled: true,
+                lockdown_mode: "smart".into(),
+                loyal_ips: vec!["203.0.113.88".into()],
+            },
+        )
+        .unwrap();
+        assert!(smart_nft.contains("wirenet_smart_syn_0"));
+        assert!(smart_nft.contains("@th,72,64 0x00ffff00fefefefe"));
+        assert!(smart_nft.contains("@th,136,64 0x00ffff00fefefefe"));
+        assert!(smart_nft.contains(
+            "ip daddr 198.51.100.10 udp dport 19132 counter name \"wirenet_gw_drop_lockdown\" drop"
+        ));
 
         let vec_cnt = "counter wirenet_gw_drop_tcp { packets 11 bytes 660 }\ncounter wirenet_gw_drop_udp { packets 22 bytes 1320 }\ncounter wirenet_gw_drop_http { packets 33 bytes 1980 }\ncounter wirenet_gw_drop_lockdown { packets 44 bytes 2640 }";
         let mut vc = FirewallCounters::default();

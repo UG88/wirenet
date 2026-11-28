@@ -171,11 +171,17 @@ pub struct AuditEvent {
     pub created_at: i64,
 }
 
+fn default_lockdown_mode() -> String {
+    "smart".to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoyalWhitelistConfig {
     pub enabled: bool,
     pub lockdown_active: bool,
+    #[serde(default = "default_lockdown_mode")]
+    pub lockdown_mode: String, // "smart" | "strict"
     pub auto_lockdown_on_attack: bool,
     pub auto_lockdown_trigger_pps: u64,
     pub auto_lockdown_cooldown_secs: u64,
@@ -189,6 +195,7 @@ impl Default for LoyalWhitelistConfig {
         Self {
             enabled: false,
             lockdown_active: false,
+            lockdown_mode: default_lockdown_mode(),
             auto_lockdown_on_attack: false,
             auto_lockdown_trigger_pps: 300,
             auto_lockdown_cooldown_secs: 180,
@@ -201,6 +208,12 @@ impl Default for LoyalWhitelistConfig {
 
 impl LoyalWhitelistConfig {
     pub fn validate(&self) -> Result<()> {
+        if !matches!(
+            self.lockdown_mode.trim().to_ascii_lowercase().as_str(),
+            "smart" | "strict"
+        ) {
+            bail!("lockdown_mode must be 'smart' or 'strict'");
+        }
         if !(10..=86_400).contains(&self.min_continuous_secs) {
             bail!("min_continuous_secs must be between 10 and 86400 seconds");
         }
@@ -1965,6 +1978,7 @@ mod tests {
         let cfg = LoyalWhitelistConfig {
             enabled: true,
             lockdown_active: false,
+            lockdown_mode: "smart".into(),
             auto_lockdown_on_attack: false,
             auto_lockdown_trigger_pps: 300,
             auto_lockdown_cooldown_secs: 180,

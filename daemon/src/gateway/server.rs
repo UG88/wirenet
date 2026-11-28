@@ -4,7 +4,10 @@ use crate::net::firewall::{
     FirewallEngine, GatewayMappingRule, GatewayShieldPolicy, ShieldCustomConfig,
 };
 use crate::net::routing::PolicyRoutingManager;
-use crate::net::sys::{default_wan_iface, ensure_token, iface_mtu, validate_ipv4_cidr};
+use crate::net::sys::{
+    default_wan_iface, ensure_token, iface_mtu, local_ipv4_addrs, primary_src_ip,
+    resolve_gateway_ingress_ip, validate_ipv4_cidr,
+};
 use crate::net::wireguard::{load_or_generate_keypair, WireGuardInterface, WireGuardPeer};
 use crate::protocol::{AssignedMapping, Message, WireNetCodec};
 use anyhow::{Context, Result};
@@ -95,6 +98,8 @@ impl GatewayReconciler {
             });
         }
 
+        let local_ips = local_ipv4_addrs();
+        let nat_fallback = primary_src_ip().map(|ip| ip.to_string());
         let mut rules = Vec::new();
         for mapping in &state.mappings {
             if !mapping.enabled {
@@ -114,8 +119,13 @@ impl GatewayReconciler {
                 .iter()
                 .find(|n| n.id == mapping.node_id && n.status.eq_ignore_ascii_case("active"))
             {
+                let effective_ip = resolve_gateway_ingress_ip(
+                    &mapping.public_ip,
+                    &local_ips,
+                    nat_fallback.as_deref(),
+                );
                 rules.push(GatewayMappingRule {
-                    public_ip: mapping.public_ip.clone(),
+                    public_ip: effective_ip,
                     public_port: mapping.public_port,
                     protocol: mapping.protocol.clone(),
                     node_tunnel_ip: node.tunnel_ip.clone(),
@@ -131,6 +141,7 @@ impl GatewayReconciler {
         let loyal_ips = store.active_loyal_ips();
         let shield_policy = GatewayShieldPolicy {
             lockdown_enabled: loyal_cfg.lockdown_active,
+            lockdown_mode: loyal_cfg.lockdown_mode,
             loyal_ips,
         };
         let wg_rendered = wg_iface.render_config();

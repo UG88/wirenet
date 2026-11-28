@@ -900,6 +900,7 @@ tr:hover td { background: var(--surface-hover); }
             </div>
             <div class="form-grid">
               <div class="field"><label>Enable Loyal Auto-Whitelist</label><select id="loyalEnabled" class="input"><option value="false">Disabled</option><option value="true">Enabled (Auto-Learn Players)</option></select></div>
+              <div class="field"><label>Lockdown Gate Mode</label><select id="loyalLockMode" class="input"><option value="smart">Smart Real-Traffic Gate (Allow Clean Players, Drop Floods)</option><option value="strict">Strict Whitelist-Only (Trusted &amp; Connected Only)</option></select></div>
               <div class="field"><label>Auto-Engage Lockdown On Massive Attack</label><select id="loyalAutoLock" class="input"><option value="false">Manual Control Only</option><option value="true">Enabled (Auto-Gate Floods)</option></select></div>
               <div class="field"><label>Auto-Lock Trigger (drop/s)</label><input id="loyalTrigPps" class="input mono" type="number" min="10" max="1000000" value="300"></div>
               <div class="field"><label>Auto-Lock Cooldown (s)</label><input id="loyalCooldown" class="input mono" type="number" min="10" max="3600" value="180"></div>
@@ -3202,6 +3203,7 @@ function renderAttackAndLoyal(att, loyal, forceFormSync = false) {
 
     if (forceFormSync || document.activeElement.tagName === 'BODY') {
       document.getElementById('loyalEnabled').value = cfg.enabled ? 'true' : 'false';
+      document.getElementById('loyalLockMode').value = cfg.lockdown_mode || 'smart';
       document.getElementById('loyalAutoLock').value = cfg.auto_lockdown_on_attack ? 'true' : 'false';
       document.getElementById('loyalTrigPps').value = cfg.auto_lockdown_trigger_pps ?? 300;
       document.getElementById('loyalCooldown').value = cfg.auto_lockdown_cooldown_secs ?? 180;
@@ -3244,10 +3246,11 @@ function renderAttackAndLoyal(att, loyal, forceFormSync = false) {
 async function toggleLockdownGate() {
   const cur = !!(latestSnap.loyal_whitelist && latestSnap.loyal_whitelist.config && latestSnap.loyal_whitelist.config.lockdown_active);
   const next = !cur;
-  const r = await apiFetch('/api/firewall/loyal/lockdown', { method: 'POST', body: JSON.stringify({ active: next }) });
+  const mode = document.getElementById('loyalLockMode')?.value || 'smart';
+  const r = await apiFetch('/api/firewall/loyal/lockdown', { method: 'POST', body: JSON.stringify({ active: next, mode }) });
   if (!r.ok) { showToast(await errMsg(r), false); return; }
   const d = await r.json();
-  showToast(next ? 'Lockdown Gate ACTIVATED — new unknown IPs blocked; active & loyal players safe' : 'Lockdown Gate deactivated — normal ingress restored', true);
+  showToast(next ? `Lockdown Gate ACTIVATED (${mode.toUpperCase()})` : 'Lockdown Gate deactivated — normal ingress restored', true);
   if (d.detail) refreshSnapshot();
 }
 
@@ -3256,6 +3259,7 @@ async function saveLoyalConfig() {
   const payload = {
     enabled: document.getElementById('loyalEnabled').value === 'true',
     lockdown_active: curLock,
+    lockdown_mode: document.getElementById('loyalLockMode').value || 'smart',
     auto_lockdown_on_attack: document.getElementById('loyalAutoLock').value === 'true',
     auto_lockdown_trigger_pps: parseInt(document.getElementById('loyalTrigPps').value || '300', 10),
     auto_lockdown_cooldown_secs: parseInt(document.getElementById('loyalCooldown').value || '180', 10),

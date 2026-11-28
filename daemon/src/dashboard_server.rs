@@ -326,6 +326,7 @@ struct LoyalView {
 #[derive(Deserialize)]
 struct LockdownToggleInput {
     active: bool,
+    mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1779,6 +1780,16 @@ async fn toggle_lockdown_handler(
     let actor = authorize_request(&headers, &app, true).await?;
     let mut cfg = app.store.get_loyal_config();
     cfg.lockdown_active = input.active;
+    if let Some(m) = input.mode {
+        let norm = m.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "smart" | "strict") {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "lockdown_mode must be 'smart' or 'strict'".into(),
+            ));
+        }
+        cfg.lockdown_mode = norm;
+    }
     app.store
         .set_loyal_config(&cfg, &actor.label())
         .map_err(ApiError::from)?;

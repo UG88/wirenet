@@ -132,6 +132,44 @@ pub fn primary_src_ip() -> Option<Ipv4Addr> {
     parts.get(idx + 1)?.parse::<Ipv4Addr>().ok()
 }
 
+pub fn parse_ip_addr_ipv4s(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            it.find(|&tok| tok == "inet")?;
+            it.next()?.split('/').next().map(str::to_string)
+        })
+        .collect()
+}
+
+pub fn local_ipv4_addrs() -> Vec<String> {
+    let Ok(out) = run_output("ip", &["-4", "-o", "addr", "show"]) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_ip_addr_ipv4s(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Resolves the ingress `ip daddr` nftables should match on this host.
+/// ponytail: cloud 1:1 NAT (AWS/GCP/OCI) delivers packets to `primary_src_ip()` rather than the Elastic IP; assumes a single primary WAN ingress IP when `public_ip` isn't bound locally.
+pub fn resolve_gateway_ingress_ip(
+    public_ip: &str,
+    local_ips: &[String],
+    nat_fallback: Option<&str>,
+) -> String {
+    if local_ips.iter().any(|ip| ip == public_ip) {
+        public_ip.to_string()
+    } else {
+        nat_fallback
+            .filter(|ip| !ip.is_empty())
+            .unwrap_or(public_ip)
+            .to_string()
+    }
+}
+
 pub fn os_release_pretty() -> String {
     if let Ok(content) = std::fs::read_to_string("/etc/os-release") {
         for line in content.lines() {
@@ -758,5 +796,24 @@ mod tests {
             ..Default::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn test_local_ipv4_addrs_and_nat_resolution() {
+        let out = "1: lo inet 127.0.0.1/8 scope host lo\n2: enX0 inet 10.0.1.15/20 brd 10.0.15.255 scope global enX0\n";
+        let addrs = parse_ip_addr_ipv4s(out);
+        assert_eq!(addrs, vec!["127.0.0.1", "10.0.1.15"]);
+        assert_eq!(
+            resolve_gateway_ingress_ip("10.0.1.15", &addrs, Some("10.0.1.15")),
+            "10.0.1.15"
+        );
+        assert_eq!(
+            resolve_gateway_ingress_ip("203.0.113.10", &addrs, Some("10.0.1.15")),
+            "10.0.1.15"
+        );
+        assert_eq!(
+            resolve_gateway_ingress_ip("198.51.100.10", &addrs, None),
+            "198.51.100.10"
+        );
     }
 }

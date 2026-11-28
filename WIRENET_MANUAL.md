@@ -239,9 +239,9 @@ Kernel-level packet filtering applied in `table inet wirenet_gateway` before DNA
   4. **Loyal Player Whitelist** (`loyal_ipv4`) -> early `accept` (players who stayed connected continuously for 1h+ can disconnect & reconnect freely even during Under-Attack Lockdown!).
   5. Fragment & ICMP rules, followed by **Custom Ingress Firewall Rules** (sorted ascending by `priority`) and invalid TCP scrubs (`wirenet_gw_drop_invalid`).
   6. **Under-Attack Lockdown Gate (when enabled manually or by auto-attack threshold):**
-     - Existing **TCP** players have `ct state established,related` and existing **UDP** players (Bedrock / Voice) match `ct status assured` -> they remain **100% online and uninterrupted**.
-     - **Loyal** (`loyal_ipv4`) & **Whitelisted** (`whitelist_ipv4`) players already matched early `accept` at steps 3–4, so they can also **disconnect and reconnect immediately** while Lockdown is ON.
-     - Brand-new unknown IPs (`ct state new` for TCP / non-assured UDP) are **dropped immediately** (`wirenet_gw_drop_lockdown`) before Shield meters or DNAT.
+     - Existing **TCP** players (`ct state established,related`) and existing **UDP** players (`ct status assured`) stay **100% online** in both modes, and **Loyal** (`loyal_ipv4`) + **Whitelisted** (`whitelist_ipv4`) IPs always pass before Lockdown.
+     - **`smart` Mode (`Smart Real-Traffic Gate`):** Drops all unsolicited non-SYN TCP packets (`ACK`/`RST`/`FIN`/`PSH` floods), drops blind non-RakNet UDP flood garbage (allowing genuine RakNet `0x01`/`0x02`/`0x05` payloads capped safely on `19132/19133`), and strictly throttles new unknown IPs (`2 SYN/s` + max `3 conns`, or `8/s` + `15 conns` on HTTP) so genuine real players still join cleanly while floods get blocked (`wirenet_gw_drop_lockdown`).
+     - **`strict` Mode (`Strict Whitelist-Only`):** Drops every brand-new connection (`ct state new` / un-assured UDP) from un-whitelisted IPs immediately (`wirenet_gw_drop_lockdown`).
   7. **3-Vector Anti-DDoS Shield Meters:**
      - **HTTP Vector (`wirenet_gw_drop_http`):** Protects Gateway web/proxy ports `{ 80, 443 }` and mapped HTTP ports (`80, 443, 3000, 8000, 8080, 8443`) using `http_rate_per_sec` & `http_max_conns_per_ip`.
      - **TCP / SYN Vector (`wirenet_gw_drop_tcp`):** Protects mapped TCP ports using `syn_rate_per_sec` (`syn_burst`) & `max_conns_per_ip`.
