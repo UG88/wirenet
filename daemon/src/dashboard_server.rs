@@ -100,6 +100,22 @@ struct LoginAttemptBucket {
     locked_until: Option<Instant>,
 }
 
+struct SlowHostCache {
+    sampled_at: Instant,
+    os_name: String,
+    disk_gb: (f32, f32),
+    wan_iface: Option<String>,
+    gateway_ips: Vec<String>,
+}
+
+type McProbeKey = (String, u16, String);
+type McProbeEntry = (Instant, crate::protocol::minecraft::MinecraftStatus);
+
+struct CachedSnapshot {
+    sampled_at: Instant,
+    json: Arc<String>,
+}
+
 #[derive(Clone)]
 struct AppState {
     store: Store,
@@ -113,6 +129,9 @@ struct AppState {
     login_limiter: Arc<Mutex<HashMap<IpAddr, LoginAttemptBucket>>>,
     gateway_cpu: Arc<Mutex<Option<CpuSample>>>,
     attack_diag: Arc<Mutex<AttackDiagnostics>>,
+    slow_host_cache: Arc<Mutex<SlowHostCache>>,
+    snapshot_cache: Arc<Mutex<Option<CachedSnapshot>>>,
+    mc_cache: Arc<Mutex<HashMap<McProbeKey, McProbeEntry>>>,
 }
 
 #[derive(Deserialize)]
@@ -177,6 +196,24 @@ pub struct McStatusQuery {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub proto: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct StreamQuery {
+    interval: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct MappedMinecraftProbe {
+    mapping_id: String,
+    server_id: String,
+    node_id: String,
+    public_ip: String,
+    public_port: u16,
+    backend_port: u16,
+    tunnel_ip: String,
+    protocol: String,
+    status: crate::protocol::minecraft::MinecraftStatus,
 }
 
 #[derive(Deserialize)]
@@ -411,6 +448,14 @@ fn create_app_state(
         ),
     });
 
+    let slow_host_cache = SlowHostCache {
+        sampled_at: Instant::now() - Duration::from_secs(60),
+        os_name: os_release_pretty(),
+        disk_gb: (0.0, 0.0),
+        wan_iface: None,
+        gateway_ips: Vec::new(),
+    };
+
     AppState {
         store,
         database_path,
@@ -423,6 +468,9 @@ fn create_app_state(
         login_limiter: Arc::new(Mutex::new(HashMap::new())),
         gateway_cpu: Arc::new(Mutex::new(read_cpu_sample())),
         attack_diag: Arc::new(Mutex::new(AttackDiagnostics::default())),
+        slow_host_cache: Arc::new(Mutex::new(slow_host_cache)),
+        snapshot_cache: Arc::new(Mutex::new(None)),
+        mc_cache: Arc::new(Mutex::new(HashMap::new())),
     }
 }
 
@@ -495,6 +543,7 @@ fn router_from_state(app: AppState) -> Router {
             post(drop_ip_connections_handler),
         )
         .route("/api/minecraft/status", get(minecraft_status_handler))
+        .route("/api/minecraft/probes", get(minecraft_probes_handler))
         .route("/api/minecraft/rcon", post(minecraft_rcon_handler))
         .route("/api/packets/sniff", get(sniff_packets_handler))
         .layer(middleware::from_fn_with_state(
@@ -637,6 +686,15 @@ async fn host_and_security_middleware(
         headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, max-age=0"),
+        );
+    } else {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, no-transform"),
+        );
+        headers.insert(
+            header::HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
         );
     }
     if is_https {
@@ -1351,7 +1409,39 @@ async fn set_domain_policy_handler(
     Ok(Json(saved))
 }
 
-async fn collect_gateway_host_snapshot(app: &AppState) -> NodeTelemetrySnapshot {
+async fn cached_slow_host_info(app: &AppState) -> (String, (f32, f32), Vec<String>) {
+    let wan_iface = app.store.get_setting("wan_iface").ok().flatten();
+    {
+        let c = app.slow_host_cache.lock().await;
+        if c.sampled_at.elapsed() < Duration::from_secs(30) && c.wan_iface == wan_iface {
+            return (c.os_name.clone(), c.disk_gb, c.gateway_ips.clone());
+        }
+    }
+    let wan_clone = wan_iface.clone();
+    let (os_name, disk_gb, gateway_ips) = tokio::task::spawn_blocking(move || {
+        (
+            os_release_pretty(),
+            read_root_disk_gb(),
+            list_wan_ipv4s(wan_clone.as_deref()),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| (os_release_pretty(), (0.0, 0.0), Vec::new()));
+
+    let mut c = app.slow_host_cache.lock().await;
+    c.sampled_at = Instant::now();
+    c.os_name = os_name.clone();
+    c.disk_gb = disk_gb;
+    c.wan_iface = wan_iface;
+    c.gateway_ips = gateway_ips.clone();
+    (os_name, disk_gb, gateway_ips)
+}
+
+async fn collect_gateway_host_snapshot(
+    app: &AppState,
+    os_name: String,
+    disk_gb: (f32, f32),
+) -> NodeTelemetrySnapshot {
     let cpu_percent = if let Some(curr) = read_cpu_sample() {
         let mut prev_g = app.gateway_cpu.lock().await;
         let pct = prev_g
@@ -1364,10 +1454,10 @@ async fn collect_gateway_host_snapshot(app: &AppState) -> NodeTelemetrySnapshot 
         0.0
     };
     let (mem_used_mb, mem_total_mb) = read_mem_mb();
-    let (disk_used_gb, disk_total_gb) = read_root_disk_gb();
+    let (disk_used_gb, disk_total_gb) = disk_gb;
     let prot = read_protection_status(None);
     NodeTelemetrySnapshot {
-        os_name: os_release_pretty(),
+        os_name,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
         uptime_secs: read_host_uptime_secs(),
         cpu_percent,
@@ -1388,19 +1478,23 @@ async fn collect_gateway_host_snapshot(app: &AppState) -> NodeTelemetrySnapshot 
     }
 }
 
-fn current_optimizations(app: &AppState) -> OptimizationsView {
-    let wan_iface = app.store.get_setting("wan_iface").ok().flatten();
+fn current_optimizations_with_ips(app: &AppState, gateway_ips: Vec<String>) -> OptimizationsView {
     OptimizationsView {
         shield_mode: app.store.get_shield_mode().as_str().to_string(),
         shield_custom: app.store.get_shield_custom(),
         whitelist_ips: app.store.get_whitelist_ips(),
         wg_mtu: app.store.get_wg_mtu().unwrap_or(1420),
-        gateway_ips: list_wan_ipv4s(wan_iface.as_deref()),
+        gateway_ips,
         kernel_tuning: app
             .store
             .get_kernel_tuning_desired()
             .unwrap_or_else(read_kernel_tuning),
     }
+}
+
+fn current_optimizations(app: &AppState) -> OptimizationsView {
+    let wan_iface = app.store.get_setting("wan_iface").ok().flatten();
+    current_optimizations_with_ips(app, list_wan_ipv4s(wan_iface.as_deref()))
 }
 
 async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
@@ -1438,8 +1532,9 @@ async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
             .rev()
             .collect()
     };
-    let gateway_host = collect_gateway_host_snapshot(app).await;
-    let optimizations = current_optimizations(app);
+    let (os_name, disk_gb, gateway_ips) = cached_slow_host_info(app).await;
+    let gateway_host = collect_gateway_host_snapshot(app, os_name, disk_gb).await;
+    let optimizations = current_optimizations_with_ips(app, gateway_ips);
     let mut node_agent_configs = HashMap::new();
     for n in &st.nodes {
         let cfg = app.store.get_node_agent_config(&n.id).unwrap_or_default();
@@ -1464,6 +1559,28 @@ async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
     })
 }
 
+async fn build_snapshot_cached_json(app: &AppState) -> ApiResult<Arc<String>> {
+    {
+        let guard = app.snapshot_cache.lock().await;
+        if let Some(c) = guard.as_ref() {
+            if c.sampled_at.elapsed() < Duration::from_millis(850) {
+                return Ok(c.json.clone());
+            }
+        }
+    }
+    let snap = build_snapshot(app).await?;
+    let json = Arc::new(
+        serde_json::to_string(&snap)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+    );
+    let mut guard = app.snapshot_cache.lock().await;
+    *guard = Some(CachedSnapshot {
+        sampled_at: Instant::now(),
+        json: json.clone(),
+    });
+    Ok(json)
+}
+
 async fn snapshot_handler(
     headers: HeaderMap,
     State(app): State<AppState>,
@@ -1474,19 +1591,21 @@ async fn snapshot_handler(
 
 async fn stream_handler(
     headers: HeaderMap,
+    Query(query): Query<StreamQuery>,
     State(app): State<AppState>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     authorize_request(&headers, &app, false).await?;
-    let stream = stream::unfold(app, |app| async move {
-        let ev = match build_snapshot(&app).await {
-            Ok(snap) => Event::default()
-                .event("snapshot")
-                .json_data(&snap)
-                .unwrap_or_else(|_| Event::default().event("error").data("encode failed")),
+    let interval_ms = query.interval.unwrap_or(1000).clamp(1000, 10_000);
+    let cadence = Duration::from_millis(interval_ms);
+    let stream = stream::unfold((app, cadence, true), |(app, cadence, first)| async move {
+        if !first {
+            tokio::time::sleep(cadence).await;
+        }
+        let ev = match build_snapshot_cached_json(&app).await {
+            Ok(json) => Event::default().event("snapshot").data(json.as_str()),
             Err(e) => Event::default().event("error").data(e.1),
         };
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        Some((Ok(ev), app))
+        Some((Ok(ev), (app, cadence, false)))
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
@@ -3038,6 +3157,34 @@ async fn drop_ip_connections_handler(
     ))
 }
 
+async fn cached_mc_probe(
+    app: &AppState,
+    host: &str,
+    port: u16,
+    proto: Option<&str>,
+) -> crate::protocol::minecraft::MinecraftStatus {
+    let key = (
+        host.to_string(),
+        port,
+        proto.unwrap_or("").trim().to_ascii_lowercase(),
+    );
+    {
+        let guard = app.mc_cache.lock().await;
+        if let Some((at, st)) = guard.get(&key) {
+            if at.elapsed() < Duration::from_secs(4) {
+                return st.clone();
+            }
+        }
+    }
+    let st = crate::protocol::minecraft::query_minecraft_status_for_proto(host, port, proto).await;
+    let mut guard = app.mc_cache.lock().await;
+    if guard.len() > 256 {
+        guard.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(30));
+    }
+    guard.insert(key, (Instant::now(), st.clone()));
+    st
+}
+
 async fn minecraft_status_handler(
     headers: HeaderMap,
     State(app): State<AppState>,
@@ -3075,10 +3222,73 @@ async fn minecraft_status_handler(
             }
         }
     }
-    let status =
-        crate::protocol::minecraft::query_minecraft_status_for_proto(&host, port, proto.as_deref())
-            .await;
-    Ok(Json(status))
+    Ok(Json(
+        cached_mc_probe(&app, &host, port, proto.as_deref()).await,
+    ))
+}
+
+async fn minecraft_probes_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<Vec<MappedMinecraftProbe>>> {
+    authorize_request(&headers, &app, false).await?;
+    let st = app.store.state().map_err(ApiError::from)?;
+    let node_ip: HashMap<&str, (&str, bool)> = st
+        .nodes
+        .iter()
+        .map(|n| {
+            (
+                n.id.as_str(),
+                (
+                    n.tunnel_ip.as_str(),
+                    n.status.eq_ignore_ascii_case("active"),
+                ),
+            )
+        })
+        .collect();
+    let srv_suspended: HashMap<&str, bool> = st
+        .servers
+        .iter()
+        .map(|s| (s.id.as_str(), s.state.eq_ignore_ascii_case("suspended")))
+        .collect();
+
+    let jobs: Vec<_> = st
+        .mappings
+        .iter()
+        .filter(|m| {
+            m.enabled
+                && !srv_suspended
+                    .get(m.server_id.as_str())
+                    .copied()
+                    .unwrap_or(false)
+        })
+        .filter_map(|m| {
+            let (tip, active) = node_ip.get(m.node_id.as_str()).copied()?;
+            if !active {
+                return None;
+            }
+            let app_c = app.clone();
+            let tip_s = tip.to_string();
+            let proto = m.protocol.clone();
+            let bport = m.backend_port;
+            Some(async move {
+                let status = cached_mc_probe(&app_c, &tip_s, bport, Some(&proto)).await;
+                MappedMinecraftProbe {
+                    mapping_id: m.id.clone(),
+                    server_id: m.server_id.clone(),
+                    node_id: m.node_id.clone(),
+                    public_ip: m.public_ip.clone(),
+                    public_port: m.public_port,
+                    backend_port: m.backend_port,
+                    tunnel_ip: tip_s,
+                    protocol: proto,
+                    status,
+                }
+            })
+        })
+        .collect();
+
+    Ok(Json(futures_util::future::join_all(jobs).await))
 }
 
 async fn minecraft_rcon_handler(
@@ -4224,6 +4434,73 @@ mod tests {
         )
         .await;
         assert!(lrem.starts_with("HTTP/1.1 200"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_stream_headers_and_minecraft_probes_batch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let token = "d".repeat(64);
+        let app = build_router(
+            store,
+            PathBuf::from(":memory:"),
+            PathBuf::from("/nonexistent/wg0.conf"),
+            token.clone(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let bh = format!("Authorization: Bearer {token}");
+
+        // 1. Batched /api/minecraft/probes returns JSON array cleanly (200 OK)
+        let probes = raw_http(addr, "GET", "/api/minecraft/probes", &[&bh], None).await;
+        assert!(probes.starts_with("HTTP/1.1 200"), "probes resp: {probes}");
+        assert!(probes.trim_end().ends_with("[]"));
+
+        // 2. /api/stream emits SSE anti-buffering headers & initial snapshot frame
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /api/stream?interval=1000 HTTP/1.1\r\nHost: {addr}\r\n{bh}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(600), stream.read(&mut tmp)).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    let so_far = String::from_utf8_lossy(&buf);
+                    if so_far.contains("event: snapshot") && so_far.contains("data:") {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+        let sse = String::from_utf8_lossy(&buf);
+        let lower = sse.to_ascii_lowercase();
+        assert!(sse.starts_with("HTTP/1.1 200"), "sse resp: {sse}");
+        assert!(
+            lower.contains("cache-control: no-cache, no-transform"),
+            "missing anti-transform cache header: {sse}"
+        );
+        assert!(
+            lower.contains("x-accel-buffering: no"),
+            "missing proxy anti-buffering header: {sse}"
+        );
+        assert!(
+            sse.contains("event: snapshot"),
+            "missing initial snapshot frame: {sse}"
+        );
 
         srv.abort();
     }

@@ -1,85 +1,175 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script id="theme-init">try{const s=localStorage.getItem('color-scheme')||localStorage.getItem('wirenet_theme');if(s==='light'||s==='dark'){document.querySelector('meta[name="color-scheme"]').content=s;document.documentElement.dataset.theme=s;}}catch(_){}</script>
 <title>WireNet Control Plane</title>
 <style>
 :root {
+  color-scheme: light dark;
+  --in-oklab: ;
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
   --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, Menlo, monospace;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 10px;
-}
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --glass-blur: blur(20px) saturate(165%);
 
-html[data-theme="light"] {
-  --bg: #f4f6f9;
-  --surface: #ffffff;
-  --surface-2: #f8fafc;
-  --surface-hover: #f1f5f9;
-  --border: #e2e8f0;
-  --border-strong: #cbd5e1;
-  --text: #0f172a;
-  --text-2: #334155;
-  --text-muted: #64748b;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
+  --bg: light-dark(#eaf1f9, #060b14);
+  --ambient-a: light-dark(rgba(14, 165, 233, 0.13), rgba(56, 189, 248, 0.14));
+  --ambient-b: light-dark(rgba(99, 102, 241, 0.10), rgba(99, 102, 241, 0.14));
+  --ambient-c: light-dark(rgba(16, 185, 129, 0.08), rgba(20, 184, 166, 0.09));
+
+  --surface: light-dark(rgba(255, 255, 255, 0.76), rgba(16, 23, 38, 0.72));
+  --surface-2: light-dark(rgba(241, 246, 252, 0.84), rgba(24, 34, 54, 0.76));
+  --surface-hover: light-dark(rgba(226, 237, 249, 0.90), rgba(38, 52, 82, 0.74));
+  --border: light-dark(rgba(15, 23, 42, 0.13), rgba(186, 215, 255, 0.16));
+  --border-strong: light-dark(rgba(15, 23, 42, 0.24), rgba(186, 215, 255, 0.28));
+  --glass-highlight: light-dark(inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 0 1px 0 rgba(255, 255, 255, 0.14));
+
+  --text: light-dark(#0f172a, #f1f5f9);
+  --text-2: light-dark(#1e293b, #cbd5e1);
+  --text-muted: light-dark(#475569, #94a3b8);
+
+  --accent: light-dark(#0369a1, #38bdf8);
+  --accent-btn: light-dark(#1d4ed8, #0284c7);
+  --accent-hover: light-dark(#1e40af, #0369a1);
   --accent-ink: #ffffff;
-  --accent-soft: #eff6ff;
-  --ok: #15803d;
-  --ok-bg: #f0fdf4;
-  --ok-border: #bbf7d0;
-  --warn: #b45309;
-  --warn-bg: #fffbeb;
-  --warn-border: #fde68a;
-  --err: #b91c1c;
-  --err-bg: #fef2f2;
-  --err-border: #fecaca;
-  --term-bg: #0f172a;
+  --accent-soft: light-dark(rgba(3, 105, 161, 0.12), rgba(56, 189, 248, 0.16));
+
+  --ok: light-dark(#15803d, #4ade80);
+  --ok-bg: light-dark(rgba(22, 163, 74, 0.12), rgba(34, 197, 94, 0.14));
+  --ok-border: light-dark(rgba(21, 128, 61, 0.30), rgba(74, 222, 128, 0.32));
+  --warn: light-dark(#b45309, #fbbf24);
+  --warn-bg: light-dark(rgba(217, 119, 6, 0.12), rgba(245, 158, 11, 0.14));
+  --warn-border: light-dark(rgba(180, 83, 9, 0.30), rgba(251, 191, 36, 0.32));
+  --err: light-dark(#b91c1c, #f87171);
+  --err-bg: light-dark(rgba(220, 38, 38, 0.12), rgba(239, 68, 68, 0.14));
+  --err-border: light-dark(rgba(185, 28, 28, 0.30), rgba(248, 113, 113, 0.32));
+
+  --term-bg: light-dark(#0d1424, #050811);
   --term-text: #e2e8f0;
   --term-muted: #94a3b8;
-  --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --sb-thumb: light-dark(rgba(15, 23, 42, 0.24), rgba(148, 163, 184, 0.28));
+
+  --shadow: light-dark(
+    0 1px 2px rgba(15, 23, 42, 0.05),
+    0 8px 24px -6px rgba(15, 23, 42, 0.10),
+    0 14px 36px -10px rgba(0, 0, 0, 0.48)
+  );
+  --shadow-sm: light-dark(0 1px 2px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(0, 0, 0, 0.32));
+
+  scrollbar-color: var(--sb-thumb) transparent;
+  scrollbar-width: thin;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+  &:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
 }
 
-html[data-theme="dark"] {
-  --bg: #0c0f14;
-  --surface: #131720;
-  --surface-2: #181d28;
-  --surface-hover: #1e2533;
-  --border: #252c3b;
-  --border-strong: #333c4f;
-  --text: #eef2f6;
-  --text-2: #cbd5e1;
-  --text-muted: #8a95a8;
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
-  --accent-ink: #ffffff;
-  --accent-soft: rgba(59, 130, 246, 0.14);
-  --ok: #22c55e;
-  --ok-bg: rgba(34, 197, 94, 0.12);
-  --ok-border: rgba(34, 197, 94, 0.28);
-  --warn: #f59e0b;
-  --warn-bg: rgba(245, 158, 11, 0.12);
-  --warn-border: rgba(245, 158, 11, 0.28);
-  --err: #ef4444;
-  --err-bg: rgba(239, 68, 68, 0.12);
-  --err-border: rgba(239, 68, 68, 0.28);
-  --term-bg: #080a0e;
-  --term-text: #dce3ed;
-  --term-muted: #6c778b;
-  --shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+@supports (background: linear-gradient(in oklab, white, black)) {
+  :root { --in-oklab: in oklab; }
+}
+
+@supports not (color: light-dark(white, black)) {
+  :root {
+    --bg: #eaf1f9;
+    --ambient-a: rgba(14, 165, 233, 0.13);
+    --ambient-b: rgba(99, 102, 241, 0.10);
+    --ambient-c: rgba(16, 185, 129, 0.08);
+    --surface: rgba(255, 255, 255, 0.80);
+    --surface-2: rgba(241, 246, 252, 0.88);
+    --surface-hover: rgba(226, 237, 249, 0.92);
+    --border: rgba(15, 23, 42, 0.14);
+    --border-strong: rgba(15, 23, 42, 0.25);
+    --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --text: #0f172a;
+    --text-2: #1e293b;
+    --text-muted: #475569;
+    --accent: #0369a1;
+    --accent-btn: #1d4ed8;
+    --accent-hover: #1e40af;
+    --accent-soft: rgba(3, 105, 161, 0.12);
+    --ok: #15803d; --ok-bg: rgba(22, 163, 74, 0.12); --ok-border: rgba(21, 128, 61, 0.30);
+    --warn: #b45309; --warn-bg: rgba(217, 119, 6, 0.12); --warn-border: rgba(180, 83, 9, 0.30);
+    --err: #b91c1c; --err-bg: rgba(220, 38, 38, 0.12); --err-border: rgba(185, 28, 28, 0.30);
+    --term-bg: #0d1424;
+    --sb-thumb: rgba(15, 23, 42, 0.24);
+    --shadow: 0 8px 24px -6px rgba(15, 23, 42, 0.12);
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #060b14;
+      --ambient-a: rgba(56, 189, 248, 0.14);
+      --ambient-b: rgba(99, 102, 241, 0.14);
+      --ambient-c: rgba(20, 184, 166, 0.09);
+      --surface: rgba(16, 23, 38, 0.78);
+      --surface-2: rgba(24, 34, 54, 0.82);
+      --surface-hover: rgba(38, 52, 82, 0.78);
+      --border: rgba(186, 215, 255, 0.16);
+      --border-strong: rgba(186, 215, 255, 0.28);
+      --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      --text: #f1f5f9;
+      --text-2: #cbd5e1;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-btn: #0284c7;
+      --accent-hover: #0369a1;
+      --accent-soft: rgba(56, 189, 248, 0.16);
+      --ok: #4ade80; --ok-bg: rgba(34, 197, 94, 0.14); --ok-border: rgba(74, 222, 128, 0.32);
+      --warn: #fbbf24; --warn-bg: rgba(245, 158, 11, 0.14); --warn-border: rgba(251, 191, 36, 0.32);
+      --err: #f87171; --err-bg: rgba(239, 68, 68, 0.14); --err-border: rgba(248, 113, 113, 0.32);
+      --term-bg: #050811;
+      --sb-thumb: rgba(148, 163, 184, 0.28);
+      --shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.55);
+      --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32);
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #060b14;
+    --surface: rgba(16, 23, 38, 0.78);
+    --surface-2: rgba(24, 34, 54, 0.82);
+    --surface-hover: rgba(38, 52, 82, 0.78);
+    --border: rgba(186, 215, 255, 0.16);
+    --border-strong: rgba(186, 215, 255, 0.28);
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --text-muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-btn: #0284c7;
+    --accent-hover: #0369a1;
+    --accent-soft: rgba(56, 189, 248, 0.16);
+  }
+}
+
+@supports not (scrollbar-color: auto) {
+  :root { scrollbar-width: auto; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--sb-thumb); border-radius: 999px; }
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: 100%; }
 body {
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(ellipse 68% 50% at 12% -6%, var(--ambient-a), transparent 72%),
+    radial-gradient(ellipse 58% 46% at 92% 6%, var(--ambient-b), transparent 70%),
+    radial-gradient(ellipse 52% 48% at 50% 106%, var(--ambient-c), transparent 72%);
+  background-attachment: fixed;
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 13.5px;
-  line-height: 1.45;
+  line-height: 1.48;
   -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
@@ -87,6 +177,31 @@ body {
 .hidden { display: none !important; }
 .muted { color: var(--text-muted); }
 .ico { width: 15px; height: 15px; stroke: currentColor; stroke-width: 1.75; fill: none; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+
+/* Glass Surface Utility */
+.glass, .auth-card, .sidebar, .topbar, .card, dialog.glass-dialog {
+  background: var(--surface);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border);
+  box-shadow: var(--glass-highlight), var(--shadow);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root { --glass-blur: none; }
+  .glass, .auth-card, .sidebar, .topbar, .card, dialog.glass-dialog {
+    background: light-dark(#ffffff, #101726);
+  }
+}
+
+/* Below-the-fold rendering optimization (never applied above the fold) */
+.below-fold-defer {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
+}
+@supports not (content-visibility: auto) {
+  .below-fold-defer { contain: layout style paint; }
+}
 
 /* Login Gate */
 .auth-screen {
@@ -99,22 +214,20 @@ body {
 }
 .auth-card {
   width: 100%;
-  max-width: 410px;
-  background: var(--surface);
-  border: 1px solid var(--border);
+  max-width: 430px;
   border-radius: var(--radius-lg);
   padding: 28px;
-  box-shadow: var(--shadow);
 }
-.auth-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+.auth-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 18px; flex-wrap: wrap; }
 .brand-mark { display: flex; align-items: center; gap: 10px; }
 .brand-box {
-  width: 30px; height: 30px;
-  border-radius: var(--radius-sm);
-  background: var(--accent);
+  width: 32px; height: 32px;
+  border-radius: 9px;
+  background: linear-gradient(135deg var(--in-oklab), var(--accent-btn), var(--accent));
   color: var(--accent-ink);
   display: grid; place-items: center;
   font-weight: 700; font-size: 13px; letter-spacing: -0.02em;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38), 0 4px 12px rgba(2, 132, 199, 0.35);
 }
 .brand-name { font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
 .brand-sub { font-size: 12px; color: var(--text-muted); }
@@ -122,22 +235,23 @@ body {
 /* App Shell */
 .app-shell { display: flex; min-height: 100vh; }
 .sidebar {
-  width: 232px;
-  background: var(--surface);
-  border-right: 1px solid var(--border);
+  width: 240px;
+  border-top: none; border-bottom: none; border-left: none;
+  border-radius: 0;
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
   position: sticky;
   top: 0;
   height: 100vh;
+  z-index: 30;
 }
 .sidebar-brand {
   padding: 16px 16px 14px;
   border-bottom: 1px solid var(--border);
   display: flex; align-items: center; justify-content: space-between;
 }
-.sidebar-nav { padding: 10px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.sidebar-nav { padding: 10px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; }
 .nav-section {
   font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em;
   color: var(--text-muted); padding: 12px 10px 4px;
@@ -148,13 +262,15 @@ body {
   background: transparent; color: var(--text-2);
   border: 1px solid transparent; border-radius: var(--radius-sm);
   padding: 8px 10px; font-size: 13px; font-weight: 500;
-  cursor: pointer; transition: background 0.12s, color 0.12s;
+  cursor: pointer; transition: background 0.14s, color 0.14s, border-color 0.14s;
 }
 .nav-btn:hover { background: var(--surface-hover); color: var(--text); }
 .nav-btn.active {
   background: var(--accent-soft);
   color: var(--accent);
+  border-color: var(--border-strong);
   font-weight: 600;
+  box-shadow: var(--glass-highlight);
 }
 .sidebar-foot {
   padding: 12px 14px;
@@ -166,23 +282,23 @@ body {
 
 .main-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .topbar {
-  height: 54px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  padding: 0 20px;
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  min-height: 56px;
+  border-top: none; border-left: none; border-right: none;
+  border-radius: 0;
+  padding: 8px 20px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   position: sticky; top: 0; z-index: 20;
 }
-.topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.page-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+.topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.page-title { font-size: 15.5px; font-weight: 700; letter-spacing: -0.015em; white-space: nowrap; }
 .topbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.content { padding: 20px; max-width: 1480px; width: 100%; margin: 0 auto; flex: 1; }
+.content { padding: 20px; max-width: 1500px; width: 100%; margin: 0 auto; flex: 1; }
 
 /* Badges / Pills */
 .pill {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: 11.5px; font-weight: 600;
-  padding: 3px 8px; border-radius: 4px;
+  padding: 3px 9px; border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface-2); color: var(--text-2);
   white-space: nowrap;
@@ -191,7 +307,7 @@ body {
 .pill.ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
 .pill.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
 .pill.err { background: var(--err-bg); color: var(--err); border-color: var(--err-border); }
-.pill.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.pill.accent { background: var(--accent-soft); color: var(--accent); border-color: var(--border-strong); }
 
 /* Buttons */
 .btn {
@@ -199,36 +315,47 @@ body {
   border-radius: var(--radius-sm);
   font-family: var(--font-sans); font-size: 12.5px; font-weight: 600;
   padding: 7px 12px; cursor: pointer;
-  border: 1px solid var(--accent);
-  background: var(--accent); color: var(--accent-ink);
-  transition: background 0.12s, border-color 0.12s;
+  border: 1px solid var(--accent-btn);
+  background: var(--accent-btn); color: var(--accent-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), var(--shadow-sm);
+  transition: background 0.14s, border-color 0.14s, transform 0.08s;
   white-space: nowrap;
 }
 .btn:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn:active { transform: translateY(0.5px); }
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn-secondary {
   background: var(--surface-2); color: var(--text); border-color: var(--border-strong);
+  box-shadow: var(--glass-highlight);
 }
 .btn-secondary:hover { background: var(--surface-hover); border-color: var(--border-strong); }
 .btn-danger {
   background: var(--err-bg); color: var(--err); border-color: var(--err-border);
+  box-shadow: var(--glass-highlight);
 }
-.btn-danger:hover { background: var(--err); color: #fff; border-color: var(--err); }
-.btn-sm { padding: 4px 9px; font-size: 12px; }
+.btn-danger:hover { background: var(--err); color: #ffffff; border-color: var(--err); }
+.btn-sm { padding: 4px 10px; font-size: 12px; }
 
-/* Theme segmented switch */
+/* Theme & Cadence segmented switches */
 .seg {
   display: inline-flex;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 2px;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 .seg button {
-  background: transparent; color: var(--text-muted); border: none;
-  font-size: 11.5px; font-weight: 600; padding: 4px 8px; border-radius: 4px; cursor: pointer;
+  background: transparent; color: var(--text-muted); border: 1px solid transparent;
+  font-size: 11.5px; font-weight: 600; padding: 4px 9px; border-radius: 6px; cursor: pointer;
+  transition: background 0.12s, color 0.12s;
 }
-.seg button.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+.seg button:hover { color: var(--text); }
+.seg button.active {
+  background: var(--surface); color: var(--text);
+  border-color: var(--border);
+  box-shadow: var(--glass-highlight), var(--shadow-sm);
+}
 
 /* Inputs */
 .field { display: flex; flex-direction: column; gap: 5px; }
@@ -242,43 +369,72 @@ body {
   padding: 7px 10px;
   font-family: var(--font-sans);
   font-size: 13px;
+  transition: border-color 0.14s, background 0.14s;
 }
 .input.mono { font-family: var(--font-mono); font-size: 12.5px; }
-.input:focus { outline: none; border-color: var(--accent); }
+.input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 12px; }
 
 /* Cards & Grids */
 .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(225px, 1fr)); gap: 14px; margin-bottom: 16px; }
-.split-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
+.split-grid { display: grid; grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
 .split-grid > * { min-width: 0; }
 .card {
-  background: var(--surface);
-  border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 16px;
-  box-shadow: var(--shadow);
   margin-bottom: 16px;
 }
-.kpi-card { margin-bottom: 0; }
+.kpi-card { margin-bottom: 0; contain: layout style paint; }
 .card-head {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
   margin-bottom: 12px;
 }
-.card-label { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
-.card-title { font-size: 14px; font-weight: 600; }
+.card-label { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
+.card-title { font-size: 14px; font-weight: 700; letter-spacing: -0.01em; }
 .card-desc { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; }
 .kpi-val { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; font-family: var(--font-mono); margin-top: 4px; }
 .kpi-sub { font-size: 12px; color: var(--text-muted); font-family: var(--font-mono); margin-top: 4px; }
-.meter-track { height: 6px; border-radius: 3px; background: var(--surface-2); border: 1px solid var(--border); overflow: hidden; margin-top: 10px; }
-.meter-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.25s ease; }
+.meter-track { height: 6px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); overflow: hidden; margin-top: 10px; }
+.meter-fill { height: 100%; background: linear-gradient(90deg var(--in-oklab), var(--accent-btn), var(--accent)); width: 0%; transition: width 0.25s ease; border-radius: 999px; }
 
-/* Tables */
-.table-wrap { width: 100%; overflow-x: auto; }
+/* Live Minecraft Strip in Overview */
+.mc-live-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.mc-live-chip {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 6px;
+  box-shadow: var(--glass-highlight);
+}
+.mc-live-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mc-player-list { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.player-tag {
+  font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+  padding: 2px 7px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); border: 1px solid var(--border-strong);
+}
+
+/* Responsive Scrollable Tables */
+.table-wrap {
+  width: 100%;
+  overflow: auto;
+  container-type: inline-size;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  contain: layout style;
+}
 table { width: 100%; border-collapse: collapse; }
 th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
   text-align: left; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;
-  color: var(--text-muted); background: var(--surface-2);
-  padding: 9px 12px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  color: var(--text-muted); background: var(--surface);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  padding: 9px 12px; border-bottom: 1px solid var(--border);
   white-space: nowrap;
 }
 td { padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: middle; }
@@ -288,7 +444,7 @@ tr:hover td { background: var(--surface-hover); }
 
 /* Inspector & Logs & Terminal */
 .inspector-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }
-.stat-cell { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; }
+.stat-cell { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; box-shadow: var(--glass-highlight); }
 .stat-cell .k { font-size: 11px; color: var(--text-muted); text-transform: uppercase; font-weight: 600; }
 .stat-cell .v { font-size: 14px; font-weight: 600; font-family: var(--font-mono); margin-top: 2px; }
 
@@ -304,16 +460,17 @@ tr:hover td { background: var(--surface-hover); }
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;
+  contain: layout style paint;
 }
 .log-row { display: flex; gap: 8px; margin-bottom: 2px; }
 .log-ts { color: var(--term-muted); flex-shrink: 0; }
-.log-src { color: #93c5fd; font-weight: 600; min-width: 84px; flex-shrink: 0; }
+.log-src { color: #7dd3fc; font-weight: 600; min-width: 84px; flex-shrink: 0; }
 .log-lvl-INFO { color: #60a5fa; font-weight: 600; }
 .log-lvl-WARN { color: #fbbf24; font-weight: 600; }
 .log-lvl-ERROR { color: #f87171; font-weight: 700; }
 .log-lvl-SECURITY { color: #f59e0b; font-weight: 700; }
 
-/* Alert banner & Modal */
+/* Alert banner & Native Dialog Modal */
 .toast {
   padding: 10px 14px; border-radius: var(--radius-sm); border: 1px solid;
   margin-bottom: 14px; font-size: 13px; display: none;
@@ -321,23 +478,49 @@ tr:hover td { background: var(--surface-hover); }
 }
 .toast.ok { display: flex; background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
 .toast.err { display: flex; background: var(--err-bg); color: var(--err); border-color: var(--err-border); }
+.toast.warn { display: flex; background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
 #globalToast {
   position: fixed; right: 20px; bottom: 20px; z-index: 70;
-  max-width: 480px; margin: 0; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  max-width: 480px; margin: 0;
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-highlight), var(--shadow);
 }
 
-.modal-backdrop {
-  position: fixed; inset: 0; z-index: 50;
-  background: rgba(0, 0, 0, 0.55);
-  display: grid; place-items: center; padding: 16px;
+dialog.glass-dialog {
+  color: var(--text);
+  border-radius: var(--radius-lg);
+  padding: 0;
+  width: min(560px, calc(100vw - 32px));
+  max-height: 90dvh;
+  margin: auto;
+  overflow: hidden;
 }
-.modal {
-  width: 100%; max-width: 560px;
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius-lg); padding: 20px; box-shadow: var(--shadow);
-  max-height: 90vh; overflow-y: auto;
+dialog.glass-dialog[open] {
+  display: flex;
+  flex-direction: column;
 }
-.modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
+dialog.glass-dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog.glass-dialog::backdrop {
+  background: rgba(4, 8, 16, 0.56);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.dialog-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 16px 20px; border-bottom: 1px solid var(--border);
+}
+.dialog-body {
+  padding: 18px 20px; overflow-y: auto; flex: 1;
+}
+.modal-foot {
+  display: flex; justify-content: flex-end; gap: 8px;
+  padding: 14px 20px; border-top: 1px solid var(--border);
+}
 
 .mc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
 .mc-motd { background: var(--term-bg); color: var(--term-text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; font-family: var(--font-mono); font-size: 12.5px; min-height: 46px; }
@@ -352,9 +535,19 @@ tr:hover td { background: var(--surface-hover); }
   .split-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 960px) {
-  .sidebar { position: fixed; left: -240px; z-index: 40; transition: left 0.2s; }
+  .sidebar { position: fixed; left: -248px; z-index: 40; transition: left 0.2s; }
   .sidebar.open { left: 0; }
   .mobile-menu-btn { display: inline-flex; }
+}
+
+@media (forced-colors: active) {
+  .card, .auth-card, .sidebar, .topbar, .table-wrap, dialog.glass-dialog, .pill, .btn, .seg {
+    border: 1px solid CanvasText !important;
+  }
+  .nav-btn.active {
+    border: 2px solid Highlight !important;
+  }
+  .meter-fill { background: Highlight !important; }
 }
 </style>
 </head>
@@ -371,9 +564,10 @@ tr:hover td { background: var(--surface-hover); }
           <div class="brand-sub">Kernel Ingress &amp; Node Fleet Manager</div>
         </div>
       </div>
-      <div class="seg" id="authThemeSeg">
-        <button onclick="setTheme('light')" data-th="light">Light</button>
-        <button onclick="setTheme('dark')" data-th="dark">Dark</button>
+      <div class="seg" id="authThemeSeg" role="group" aria-label="Theme">
+        <button type="button" onclick="setTheme('light')" data-th="light">Light</button>
+        <button type="button" onclick="setTheme('dark')" data-th="dark">Dark</button>
+        <button type="button" onclick="setTheme('system')" data-th="system">Auto</button>
       </div>
     </div>
 
@@ -460,13 +654,18 @@ tr:hover td { background: var(--surface-hover); }
         <span id="connPill" class="pill warn"><span class="pill-dot"></span> <span id="connText">Connecting</span></span>
       </div>
       <div class="topbar-right">
-        <div class="seg" id="themeSeg">
-          <button onclick="setTheme('light')" data-th="light">Light</button>
-          <button onclick="setTheme('dark')" data-th="dark">Dark</button>
-          <button onclick="setTheme('system')" data-th="system">Auto</button>
+        <select id="streamCadenceSel" class="input mono" style="width:auto;padding:4px 8px;font-size:11.5px" onchange="setStreamCadence(this.value)" aria-label="Live refresh interval">
+          <option value="1000">1s Live</option>
+          <option value="3000">3s Eco</option>
+          <option value="0">Paused</option>
+        </select>
+        <div class="seg" id="themeSeg" role="group" aria-label="Theme">
+          <button type="button" onclick="setTheme('light')" data-th="light">Light</button>
+          <button type="button" onclick="setTheme('dark')" data-th="dark">Dark</button>
+          <button type="button" onclick="setTheme('system')" data-th="system">Auto</button>
         </div>
-        <button class="btn btn-secondary btn-sm" onclick="applyKernelState()"><span data-ico="refresh"></span> Apply Kernel</button>
-        <button class="btn btn-secondary btn-sm" onclick="logout()">Sign Out</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="applyKernelState()"><span data-ico="refresh"></span> Apply Kernel</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="logout()">Sign Out</button>
       </div>
     </header>
 
@@ -506,8 +705,8 @@ tr:hover td { background: var(--surface-hover); }
           <div class="card kpi-card">
             <div class="card-head">
               <div>
-                <div class="card-label">Connected Fleet &amp; Flows</div>
-                <div id="ovPlayers" class="kpi-val">0 Players</div>
+                <div class="card-label">Connected Fleet &amp; Players</div>
+                <div id="ovPlayers" class="kpi-val">0 Flows</div>
               </div>
               <span id="ovNodesBadge" class="pill mono">0 / 0 Nodes</span>
             </div>
@@ -531,8 +730,8 @@ tr:hover td { background: var(--surface-hover); }
           <div class="card" style="margin-bottom:0">
             <div class="card-head" style="flex-wrap:wrap">
               <div>
-                <div class="card-title">Live Connected Player Endpoints <span id="ovPlayersCountBadge" class="pill mono" style="margin-left:6px">0</span></div>
-                <div class="card-desc">Authentic source IPv4 sessions from kernel conntrack &amp; TCP state matched to Gateway servers</div>
+                <div class="card-title">Live Connected Players &amp; Flows <span id="ovPlayersCountBadge" class="pill mono" style="margin-left:6px">0</span></div>
+                <div class="card-desc">Real-time SLP/RakNet player presence plus kernel conntrack sessions mapped to backend servers</div>
               </div>
               <div class="row-actions">
                 <input id="ovPlayerSearch" class="input mono" style="width:165px;padding:4px 8px;font-size:12px" placeholder="Search IP / port / srv..." oninput="renderPlayersTable()">
@@ -548,13 +747,14 @@ tr:hover td { background: var(--surface-hover); }
                   <option value="ACTIVE">ACTIVE</option>
                   <option value="TIME_WAIT">TIME_WAIT</option>
                 </select>
-                <button class="btn btn-secondary btn-sm" onclick="refreshSnapshot()">Refresh</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="refreshSnapshot();refreshMinecraftProbes(true)">Refresh</button>
               </div>
             </div>
-            <div class="table-wrap">
+            <div id="ovMcPlayersStrip" class="mc-live-strip" aria-live="polite"></div>
+            <div class="table-wrap" tabindex="0" role="region" aria-label="Live connected player sessions">
               <table>
                 <thead>
-                  <tr><th>Source IP</th><th>Src Port</th><th>Gateway Endpoint</th><th>Server / Node</th><th>Proto</th><th>State</th><th>Bytes</th><th>Actions</th></tr>
+                  <tr><th>Source IP</th><th>Src Port</th><th>Gateway Endpoint</th><th>Server / Node</th><th>Proto</th><th>State &amp; Trust</th><th>Traffic / Rate</th><th>Actions</th></tr>
                 </thead>
                 <tbody id="ovPlayersBody">
                   <tr><td colspan="8" class="muted">No active player sessions.</td></tr>
@@ -569,9 +769,9 @@ tr:hover td { background: var(--surface-hover); }
                 <div class="card-title">Connected Node Health</div>
                 <div class="card-desc">Live 5s metrics over WireGuard control plane</div>
               </div>
-              <button class="btn btn-secondary btn-sm" onclick="switchTab('nodes')">Manage Fleet</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="switchTab('nodes')">Manage Fleet</button>
             </div>
-            <div class="table-wrap">
+            <div class="table-wrap" tabindex="0" role="region" aria-label="Connected node health">
               <table>
                 <thead>
                   <tr><th>Node</th><th>State</th><th>CPU / RAM</th><th>Handshake</th></tr>
@@ -584,15 +784,15 @@ tr:hover td { background: var(--surface-hover); }
           </div>
         </div>
 
-        <div class="card" style="margin-top:16px">
+        <div class="card below-fold-defer" style="margin-top:16px">
           <div class="card-head">
             <div>
               <div class="card-title">Live Event Stream</div>
               <div class="card-desc">Real-time connection arrivals, drops, and controller audit feed</div>
             </div>
             <div class="row-actions">
-              <button id="ovPauseBtn" class="btn btn-secondary btn-sm" onclick="toggleStreamPause()">Pause Auto-Scroll</button>
-              <button class="btn btn-secondary btn-sm" onclick="switchTab('logs')">Full Logs</button>
+              <button type="button" id="ovPauseBtn" class="btn btn-secondary btn-sm" onclick="toggleStreamPause()">Pause Auto-Scroll</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="switchTab('logs')">Full Logs</button>
             </div>
           </div>
           <div id="ovEventLog" class="terminal-box" style="height:190px"></div>
@@ -627,7 +827,7 @@ tr:hover td { background: var(--surface-hover); }
               <button class="btn btn-sm" onclick="openNodeModal()">Enroll Node</button>
             </div>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
               <thead>
                 <tr>
@@ -684,7 +884,7 @@ tr:hover td { background: var(--surface-hover); }
                 <div class="card-title" style="font-size:13px">Attached Servers &amp; Ingress Mappings</div>
                 <button class="btn btn-secondary btn-sm" onclick="switchTab('ingress')">Manage Mappings</button>
               </div>
-              <div class="table-wrap">
+              <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
                 <table>
                   <thead><tr><th>Server</th><th>UUID / Customer</th><th>Gateway Endpoints</th><th>State</th></tr></thead>
                   <tbody id="inspServersBody"><tr><td colspan="4" class="muted">No servers assigned to this node.</td></tr></tbody>
@@ -697,7 +897,7 @@ tr:hover td { background: var(--surface-hover); }
                 <div class="card-title" style="font-size:13px">Live Docker / Wings Container Ports</div>
                 <button class="btn btn-secondary btn-sm" onclick="syncDiscoveredPorts()">Sync Ports</button>
               </div>
-              <div class="table-wrap">
+              <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
                 <table>
                   <thead><tr><th>Container</th><th>Internal Socket</th><th>Host Port</th><th>Status</th></tr></thead>
                   <tbody id="inspContainersBody"><tr><td colspan="4" class="muted">No active container ports scanned.</td></tr></tbody>
@@ -758,7 +958,7 @@ tr:hover td { background: var(--surface-hover); }
               <button class="btn btn-sm" onclick="openMappingModal()">New Mapping</button>
             </div>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
               <thead>
                 <tr><th>ID</th><th>Server</th><th>Public Endpoint</th><th>Node Target</th><th>Protocol</th><th>State</th><th>Actions</th></tr>
@@ -787,7 +987,7 @@ tr:hover td { background: var(--surface-hover); }
               <button class="btn btn-secondary btn-sm" onclick="syncDiscoveredPorts()">Sync Nodes Now</button>
             </div>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
               <thead>
                 <tr><th>Node</th><th>Container / Wings Server</th><th>Docker Port &amp; Container IP</th><th>Assigned Gateway Endpoints</th><th>Next Free Port</th><th>Actions</th></tr>
@@ -810,7 +1010,7 @@ tr:hover td { background: var(--surface-hover); }
               <button class="btn btn-sm" onclick="openServerModal()">Register Server</button>
             </div>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
               <thead>
                 <tr><th>Server ID</th><th>Node</th><th>Customer</th><th>Pterodactyl UUID</th><th>State</th><th>Actions</th></tr>
@@ -913,7 +1113,7 @@ tr:hover td { background: var(--surface-hover); }
               <input id="loyalAddIp" class="input mono" style="width:200px" placeholder="Trust IPv4 manually (203.0.113.9)">
               <button class="btn btn-secondary btn-sm" onclick="promoteLoyalIp()">Promote to Trusted Loyal IP</button>
             </div>
-            <div class="table-wrap" style="max-height:210px; overflow:auto">
+            <div class="table-wrap" tabindex="0" role="region" aria-label="Loyal client tracking" style="max-height:210px">
               <table>
                 <thead><tr><th>Client IPv4</th><th>State</th><th>Streak Time</th><th>Last Seen / Offline</th><th>Target</th><th>Actions</th></tr></thead>
                 <tbody id="loyalClientsBody"><tr><td colspan="6" class="muted">Enable Loyal Auto-Whitelist above to start tracking continuous connections.</td></tr></tbody>
@@ -1027,7 +1227,7 @@ tr:hover td { background: var(--surface-hover); }
           <div style="margin-bottom:14px">
             <button class="btn" onclick="addFirewallRule()">Add &amp; Enforce Firewall Rule</button>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
               <thead><tr><th>Prio</th><th>Rule ID</th><th>Action</th><th>Source CIDR</th><th>Proto / Port</th><th>Comment</th><th>State</th><th>Actions</th></tr></thead>
               <tbody id="fwRulesBody"><tr><td colspan="8" class="muted">No custom firewall rules configured.</td></tr></tbody>
@@ -1051,7 +1251,7 @@ tr:hover td { background: var(--surface-hover); }
               </select>
             </div>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
               <thead><tr><th>Source IP</th><th>Conns</th><th>ESTABLISHED</th><th>SYN_RECV</th><th>UDP Flows</th><th>Bytes</th><th>Target Ports</th><th>Status</th><th>Actions</th></tr></thead>
               <tbody id="fwSourcesBody"><tr><td colspan="9" class="muted">No active source traffic on mapped ports.</td></tr></tbody>
@@ -1097,7 +1297,7 @@ tr:hover td { background: var(--surface-hover); }
             <div class="card-title">Active Kernel IP Bans</div>
             <input id="fwBanSearch" class="input mono" style="width:185px;padding:4px 8px;font-size:12px" placeholder="Filter banned IP / reason..." oninput="renderStateTables(latestSnap.state)">
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
               <thead><tr><th>ID</th><th>Banned IP</th><th>Reason</th><th>Mapping Scope</th><th>Expires</th><th>Actions</th></tr></thead>
               <tbody id="bansBody"><tr><td colspan="6" class="muted">No active bans.</td></tr></tbody>
@@ -1248,7 +1448,7 @@ tr:hover td { background: var(--surface-hover); }
             </div>
             <button class="btn btn-sm" onclick="runDoctor()">Run Diagnostics</button>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
               <thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead>
               <tbody id="docBody"><tr><td colspan="3" class="muted">Click Run Diagnostics to inspect host kernel state.</td></tr></tbody>
@@ -1372,7 +1572,7 @@ tr:hover td { background: var(--surface-hover); }
               <button class="btn btn-secondary btn-sm" onclick="loadAccessSessions()">Refresh</button>
             </div>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
               <thead><tr><th>Session Hash</th><th>User</th><th>Client IP</th><th>User-Agent</th><th>Created</th><th>Expires</th></tr></thead>
               <tbody id="sessionsBody"><tr><td colspan="6" class="muted">Loading sessions...</td></tr></tbody>
@@ -1384,17 +1584,15 @@ tr:hover td { background: var(--surface-hover); }
   </div>
 </div>
 
-<!-- MODAL DRAWER -->
-<div id="modalBackdrop" class="modal-backdrop hidden" onclick="if(event.target===this)closeModal()">
-  <div class="modal">
-    <div class="card-head">
-      <div class="card-title" id="modalTitle">Edit</div>
-      <button class="btn btn-secondary btn-sm" onclick="closeModal()">Close</button>
-    </div>
-    <div id="modalBody"></div>
-    <div class="modal-foot" id="modalFoot"></div>
+<!-- NATIVE MODAL DIALOG -->
+<dialog id="modalDialog" class="glass-dialog" closedby="any" aria-labelledby="modalTitle">
+  <div class="dialog-head">
+    <h2 class="card-title" id="modalTitle">Edit</h2>
+    <button type="button" class="btn btn-secondary btn-sm" onclick="closeModal()">Close</button>
   </div>
-</div>
+  <div id="modalBody" class="dialog-body"></div>
+  <div class="modal-foot" id="modalFoot"></div>
+</dialog>
 
 <script>
 const ICONS = {
@@ -1431,14 +1629,42 @@ let csrfToken = '';
 let activeTab = 'overview';
 let sseSource = null;
 let pollTimer = null;
+let sseWatchdog = null;
+let mcProbeTimer = null;
+let lastSseAt = 0;
+let lastFallbackFetchAt = 0;
+let streamCadenceMs = (() => {
+  const saved = Number(localStorage.getItem('wirenet_cadence') ?? 1000);
+  return (saved === 0 || saved === 1000 || saved === 3000) ? saved : 1000;
+})();
 let streamPaused = false;
 let selectedNodeId = null;
 let loginMode = 'token';
 let latestSnap = { telemetry: null, state: { nodes: [], node_heartbeats: [], servers: [], mappings: [], bans: [], shield_mode: 'standard' }, logs: [], gateway_host: null, optimizations: null };
+let latestMcProbes = [];
 let logsBuffer = [];
+const domRenderCache = new Map();
+const flowPrevBytes = new Map();
 
 function esc(v) {
   return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+function setHtmlIfChanged(elOrId, html) {
+  const el = typeof elOrId === 'string' ? document.getElementById(elOrId) : elOrId;
+  if (!el) return false;
+  const key = el.id || el;
+  if (domRenderCache.get(key) === html) return false;
+  domRenderCache.set(key, html);
+  el.innerHTML = html;
+  return true;
+}
+
+function setTextIfChanged(elOrId, txt) {
+  const el = typeof elOrId === 'string' ? document.getElementById(elOrId) : elOrId;
+  if (!el) return;
+  const str = String(txt ?? '');
+  if (el.textContent !== str) el.textContent = str;
 }
 
 function fmtBytes(b) {
@@ -1448,6 +1674,11 @@ function fmtBytes(b) {
   return (b / Math.pow(k, i)).toFixed(i === 0 ? 0 : 1) + ' ' + u[i];
 }
 
+function fmtRate(bps) {
+  if (!bps || bps < 1) return 'idle';
+  return `${fmtBytes(bps)}/s`;
+}
+
 function fmtTime(sec) {
   sec = Math.max(0, Number(sec || 0));
   const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
@@ -1455,22 +1686,51 @@ function fmtTime(sec) {
 }
 
 /* Theme Management (Light / Dark / System) */
-function applyThemePref(pref) {
-  let effective = pref;
-  if (pref === 'system') {
-    effective = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+function getStoredTheme() {
+  try {
+    return localStorage.getItem('color-scheme') || localStorage.getItem('wirenet_theme') || 'system';
+  } catch (_) {
+    return 'system';
   }
-  document.documentElement.setAttribute('data-theme', effective);
-  document.querySelectorAll('[data-th]').forEach(b => b.classList.toggle('active', b.dataset.th === pref));
 }
+
+function applyThemePref(pref) {
+  const p = (pref === 'light' || pref === 'dark') ? pref : 'system';
+  const sysLight = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+  const effective = p === 'system' ? (sysLight ? 'light' : 'dark') : p;
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.setAttribute('content', p === 'system' ? 'light dark' : p);
+  document.documentElement.dataset.theme = effective;
+  const sysLabel = `Auto (${sysLight ? 'Light' : 'Dark'})`;
+  document.querySelectorAll('[data-th]').forEach(b => {
+    b.classList.toggle('active', b.dataset.th === p);
+    if (b.dataset.th === 'system') {
+      b.textContent = sysLabel;
+      b.title = `System (${sysLight ? 'Currently light' : 'Currently dark'})`;
+    }
+  });
+}
+
 function setTheme(pref) {
-  localStorage.setItem('wirenet_theme', pref);
+  try {
+    if (pref === 'system') {
+      localStorage.removeItem('color-scheme');
+      localStorage.removeItem('wirenet_theme');
+    } else if (pref === 'light' || pref === 'dark') {
+      localStorage.setItem('color-scheme', pref);
+      localStorage.removeItem('wirenet_theme');
+    }
+  } catch (_) {}
   applyThemePref(pref);
 }
-setTheme(localStorage.getItem('wirenet_theme') || 'system');
+
+applyThemePref(getStoredTheme());
+window.addEventListener('storage', (e) => {
+  if (e.key === 'color-scheme' || e.key === null) applyThemePref(getStoredTheme());
+});
 if (window.matchMedia) {
   window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
-    if ((localStorage.getItem('wirenet_theme') || 'system') === 'system') applyThemePref('system');
+    if (getStoredTheme() === 'system') applyThemePref('system');
   });
 }
 
@@ -1651,45 +1911,140 @@ async function logout() {
 function enterWorkspace() {
   document.getElementById('authView').classList.add('hidden');
   document.getElementById('appShell').classList.remove('hidden');
+  const sel = document.getElementById('streamCadenceSel');
+  if (sel) sel.value = String(streamCadenceMs);
   refreshSnapshot();
+  refreshMinecraftProbes(true);
   startRealtime();
 }
 
-/* Real-time SSE + Snapshot */
+function setStreamCadence(val) {
+  const n = Number(val);
+  streamCadenceMs = (n === 0 || n === 1000 || n === 3000) ? n : 1000;
+  try { localStorage.setItem('wirenet_cadence', String(streamCadenceMs)); } catch (_) {}
+  startRealtime();
+}
+
+function ensureFallbackPolling() {
+  if (pollTimer || streamCadenceMs <= 0 || document.hidden) return;
+  const interval = Math.max(1500, streamCadenceMs);
+  pollTimer = setInterval(() => {
+    if (!document.hidden) refreshSnapshot();
+  }, interval);
+}
+
+function clearFallbackPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+function scheduleMcProbeLoop() {
+  if (mcProbeTimer) { clearInterval(mcProbeTimer); mcProbeTimer = null; }
+  if (streamCadenceMs <= 0 || document.hidden) return;
+  mcProbeTimer = setInterval(() => {
+    if (!document.hidden && (activeTab === 'overview' || activeTab === 'minecraft')) {
+      refreshMinecraftProbes(true);
+    }
+  }, 5000);
+}
+
+/* Real-time SSE + Stale Watchdog + Snapshot */
 function startRealtime() {
   stopRealtime();
+  if (document.hidden) {
+    setTextIfChanged('streamStateLabel', 'Idle (Tab Hidden)');
+    return;
+  }
+  if (streamCadenceMs <= 0) {
+    setTextIfChanged('streamStateLabel', 'Paused');
+    document.getElementById('connPill').className = 'pill warn';
+    setTextIfChanged('connText', 'Stream Paused');
+    return;
+  }
+
+  lastSseAt = Date.now();
+  const secLabel = `${Math.round(streamCadenceMs / 1000)}s`;
   if (typeof EventSource !== 'undefined') {
-    sseSource = new EventSource('/api/stream');
+    sseSource = new EventSource(`/api/stream?interval=${streamCadenceMs}`);
     sseSource.addEventListener('open', () => {
-      document.getElementById('streamStateLabel').textContent = 'SSE Live (1s)';
+      clearFallbackPolling();
+      setTextIfChanged('streamStateLabel', `SSE Live (${secLabel})`);
       document.getElementById('connPill').className = 'pill ok';
-      document.getElementById('connText').textContent = 'Connected (Live)';
+      setTextIfChanged('connText', `Connected (${secLabel})`);
     });
     sseSource.addEventListener('snapshot', (ev) => {
+      lastSseAt = Date.now();
+      clearFallbackPolling();
       try {
         const snap = JSON.parse(ev.data);
+        setTextIfChanged('streamStateLabel', `SSE Live (${secLabel})`);
+        document.getElementById('connPill').className = 'pill ok';
+        setTextIfChanged('connText', `Connected (${secLabel})`);
         applySnapshot(snap);
       } catch (_) {}
     });
     sseSource.onerror = () => {
-      document.getElementById('streamStateLabel').textContent = 'Reconnecting';
+      setTextIfChanged('streamStateLabel', 'Polling Fallback');
       document.getElementById('connPill').className = 'pill warn';
-      document.getElementById('connText').textContent = 'Reconnecting';
+      setTextIfChanged('connText', 'Reconnecting (Poll)');
+      ensureFallbackPolling();
+      const now = Date.now();
+      if (now - lastFallbackFetchAt > 1200) {
+        lastFallbackFetchAt = now;
+        refreshSnapshot();
+      }
     };
+    const staleLimit = Math.max(4000, streamCadenceMs * 3);
+    sseWatchdog = setInterval(() => {
+      if (document.hidden || streamCadenceMs <= 0) return;
+      if (Date.now() - lastSseAt > staleLimit) {
+        setTextIfChanged('streamStateLabel', 'Polling Fallback');
+        document.getElementById('connPill').className = 'pill warn';
+        setTextIfChanged('connText', 'Fallback Active');
+        ensureFallbackPolling();
+        refreshSnapshot();
+      }
+    }, Math.max(2500, streamCadenceMs * 2));
   } else {
-    pollTimer = setInterval(refreshSnapshot, 1500);
+    ensureFallbackPolling();
+    setTextIfChanged('streamStateLabel', `HTTP Poll (${secLabel})`);
+    document.getElementById('connPill').className = 'pill ok';
+    setTextIfChanged('connText', `Polling (${secLabel})`);
   }
+  scheduleMcProbeLoop();
 }
 
 function stopRealtime() {
   if (sseSource) { sseSource.close(); sseSource = null; }
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  clearFallbackPolling();
+  if (sseWatchdog) { clearInterval(sseWatchdog); sseWatchdog = null; }
+  if (mcProbeTimer) { clearInterval(mcProbeTimer); mcProbeTimer = null; }
 }
 
+document.addEventListener('visibilitychange', () => {
+  const shell = document.getElementById('appShell');
+  if (!shell || shell.classList.contains('hidden')) return;
+  if (document.hidden) {
+    stopRealtime();
+    setTextIfChanged('streamStateLabel', 'Idle (Tab Hidden)');
+  } else {
+    refreshSnapshot();
+    if (activeTab === 'overview' || activeTab === 'minecraft') refreshMinecraftProbes(true);
+    startRealtime();
+  }
+});
+
+let snapshotInFlight = false;
 async function refreshSnapshot() {
-  const res = await apiFetch('/api/snapshot');
-  if (!res.ok) return;
-  applySnapshot(await res.json());
+  if (snapshotInFlight) return;
+  snapshotInFlight = true;
+  try {
+    const res = await apiFetch('/api/snapshot');
+    if (!res.ok) return;
+    applySnapshot(await res.json());
+  } catch (_) {
+  } finally {
+    snapshotInFlight = false;
+  }
 }
 
 let latestShieldLogs = [];
@@ -1701,15 +2056,20 @@ function applySnapshot(snap) {
   if (snap.optimizations && activeTab !== 'firewall' && activeTab !== 'optimizer') {
     syncOptimizationForms(snap.optimizations, false);
   }
-  if (snap.attack_status || snap.loyal_whitelist) {
-    renderAttackAndLoyal(snap.attack_status, snap.loyal_whitelist, activeTab !== 'firewall');
+  if (activeTab === 'firewall' && (snap.attack_status || snap.loyal_whitelist)) {
+    renderAttackAndLoyal(snap.attack_status, snap.loyal_whitelist, false);
+  } else if (snap.loyal_whitelist) {
+    const badge = document.getElementById('loyalCountBadge');
+    const cfg = snap.loyal_whitelist.config || {};
+    const activeSet = snap.loyal_whitelist.active_loyal_ips || [];
+    if (badge) setTextIfChanged(badge, cfg.lockdown_active ? `LOCKDOWN ON | ${activeSet.length} Loyal IPs` : `Tracking | ${activeSet.length} Loyal`);
   }
   if (Array.isArray(snap.shield_logs)) {
     latestShieldLogs = snap.shield_logs;
-    renderFirewallLogs();
+    if (activeTab === 'firewall') renderFirewallLogs();
   }
   if (Array.isArray(snap.logs)) {
-    renderLiveEventsBox(snap.logs);
+    if (activeTab === 'overview') renderLiveEventsBox(snap.logs);
     if (activeTab === 'logs' && document.getElementById('logSource').value === 'events') {
       logsBuffer = snap.logs.map(l => `[${l.timestamp}] [${l.source}] [${l.level}] ${l.message}`);
       renderLogsBuffer();
@@ -1719,7 +2079,7 @@ function applySnapshot(snap) {
 
 function switchTab(tab) {
   activeTab = tab;
-  document.getElementById('pageTitle').textContent = TAB_TITLES[tab] || 'Control Plane';
+  setTextIfChanged('pageTitle', TAB_TITLES[tab] || 'Control Plane');
   document.getElementById('sidebar').classList.remove('open');
   Object.keys(TAB_TITLES).forEach(k => {
     const sec = document.getElementById('tab-' + k);
@@ -1727,10 +2087,18 @@ function switchTab(tab) {
   });
   document.querySelectorAll('#sidebarNav .nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
 
+  if (latestSnap.state) renderStateTables(latestSnap.state);
+  if (tab === 'overview') {
+    if (latestSnap.telemetry) renderPlayersTable();
+    if (Array.isArray(latestSnap.logs)) renderLiveEventsBox(latestSnap.logs);
+    renderMcLiveStrip(latestMcProbes);
+    refreshMinecraftProbes(true);
+  }
   if (tab === 'minecraft') refreshMinecraftCards();
   if (tab === 'firewall' || tab === 'optimizer') {
     loadOptimizations(true);
     if (tab === 'firewall') {
+      if (latestSnap.telemetry) renderSourceStatsTable(latestSnap.telemetry.source_stats || [], latestSnap.state);
       renderFirewallLogs();
       renderAttackAndLoyal(latestSnap.attack_status, latestSnap.loyal_whitelist, true);
     }
@@ -1745,23 +2113,28 @@ function switchTab(tab) {
   }
 }
 
+function updatePlayersKpiHeader(flowCount) {
+  const onlineMcPlayers = (latestMcProbes || []).reduce((sum, p) => sum + (p.status && p.status.online ? Number(p.status.online_players || 0) : 0), 0);
+  const label = onlineMcPlayers > 0 ? `${flowCount} Flows · ${onlineMcPlayers} MC` : `${flowCount} Flows`;
+  setTextIfChanged('ovPlayers', label);
+}
+
 function renderTelemetry(t, gwHost, state) {
-  document.getElementById('sidebarOs').textContent = t.os_name || 'Linux Kernel';
-  document.getElementById('sidebarUptime').textContent = fmtTime(t.uptime_seconds);
-  document.getElementById('ovIface').textContent = t.interface.name + (t.interface.exists ? '' : ' (DOWN)');
+  setTextIfChanged('sidebarOs', t.os_name || 'Linux Kernel');
+  setTextIfChanged('sidebarUptime', fmtTime(t.uptime_seconds));
+  setTextIfChanged('ovIface', t.interface.name + (t.interface.exists ? '' : ' (DOWN)'));
 
   const cls = t.status === 'ONLINE' ? 'ok' : (t.status === 'DEGRADED' ? 'warn' : 'err');
-  const pill = document.getElementById('ovStatusPill');
-  pill.className = 'pill ' + cls;
-  pill.innerHTML = `<span class="pill-dot"></span> ${esc(t.status)}`;
+  setHtmlIfChanged('ovStatusPill', `<span class="pill-dot"></span> ${esc(t.status)}`);
+  document.getElementById('ovStatusPill').className = 'pill ' + cls;
 
   if (gwHost) {
-    document.getElementById('ovGatewayRes').textContent =
-      `CPU: ${Number(gwHost.cpu_percent || 0).toFixed(1)}% | RAM: ${gwHost.mem_used_mb} / ${gwHost.mem_total_mb} MB | Load: ${gwHost.load_avg}`;
+    setTextIfChanged('ovGatewayRes',
+      `CPU: ${Number(gwHost.cpu_percent || 0).toFixed(1)}% | RAM: ${gwHost.mem_used_mb} / ${gwHost.mem_total_mb} MB | Load: ${gwHost.load_avg}`);
   }
-  document.getElementById('ovPps').textContent = `${t.interface.current_pps} pkts/s`;
-  document.getElementById('ovTotalPkts').textContent = `${Number(t.interface.total_packets || 0).toLocaleString()} pkts`;
-  document.getElementById('ovBytes').textContent = `RX: ${fmtBytes(t.interface.rx_bytes)} | TX: ${fmtBytes(t.interface.tx_bytes)}`;
+  setTextIfChanged('ovPps', `${t.interface.current_pps} pkts/s`);
+  setTextIfChanged('ovTotalPkts', `${Number(t.interface.total_packets || 0).toLocaleString()} pkts`);
+  setTextIfChanged('ovBytes', `RX: ${fmtBytes(t.interface.rx_bytes)} | TX: ${fmtBytes(t.interface.tx_bytes)}`);
 
   if (t.traffic_history && t.traffic_history.length > 1) {
     const maxV = Math.max(...t.traffic_history, 10);
@@ -1770,46 +2143,46 @@ function renderTelemetry(t, gwHost, state) {
       const y = 34 - ((v / maxV) * 30);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     }).join(' ');
-    document.getElementById('ovSpark').setAttribute('points', pts);
+    const sp = document.getElementById('ovSpark');
+    if (sp && sp.getAttribute('points') !== pts) sp.setAttribute('points', pts);
   }
 
-  document.getElementById('ovPlayers').textContent = `${(t.active_players || []).length} Flows`;
+  updatePlayersKpiHeader((t.active_players || []).length);
   document.getElementById('ovLoadBar').style.width = `${Math.min(100, t.interface.load_percentage || 0)}%`;
   const nodes = (state && state.nodes) || [];
   const hbs = (state && state.node_heartbeats) || [];
   const onlineN = nodes.filter(n => hbs.some(h => h.node_id === n.id && h.online)).length;
-  document.getElementById('ovNodesBadge').textContent = `${onlineN} / ${nodes.length} Online`;
-  document.getElementById('ovPeerSub').textContent = (t.peers && t.peers.length > 0)
+  setTextIfChanged('ovNodesBadge', `${onlineN} / ${nodes.length} Online`);
+  setTextIfChanged('ovPeerSub', (t.peers && t.peers.length > 0)
     ? `${t.peers.filter(p => p.is_online).length}/${t.peers.length} WG peer(s) | last: ${t.peers[0].latest_handshake_ago}`
-    : 'No active WireGuard handshakes';
+    : 'No active WireGuard handshakes');
 
   const fw = t.firewall || {};
   const totalDrops = (fw.dropped_banned_packets || 0) + (fw.dropped_invalid_packets || 0) + (fw.dropped_ratelimit_packets || 0) + (fw.dropped_custom_rule_packets || 0) + (fw.dropped_unmapped_packets || 0) + (fw.dropped_direct_node_packets || 0) + (fw.dropped_lockdown_packets || 0);
-  document.getElementById('ovDrops').textContent = `${totalDrops.toLocaleString()} Drops`;
+  setTextIfChanged('ovDrops', `${totalDrops.toLocaleString()} Drops`);
   const modeStr = (state && state.shield_mode ? state.shield_mode : 'standard').toUpperCase();
   const sb = document.getElementById('ovShieldBadge');
-  sb.textContent = modeStr;
+  setTextIfChanged(sb, modeStr);
   sb.className = 'pill mono ' + (modeStr === 'OFF' ? 'warn' : 'ok');
-  document.getElementById('ovFwSub').textContent = `HTTP: ${fw.dropped_http_packets || 0} | TCP: ${fw.dropped_tcp_packets || 0} | UDP: ${fw.dropped_udp_packets || 0} | Gate: ${fw.dropped_lockdown_packets || 0}`;
-  document.getElementById('fwCountersBadge').textContent = `Accept: ${fw.accepted_packets || 0} (${fmtBytes(fw.accepted_bytes || 0)}) | Drops: ${totalDrops}`;
+  setTextIfChanged('ovFwSub', `HTTP: ${fw.dropped_http_packets || 0} | TCP: ${fw.dropped_tcp_packets || 0} | UDP: ${fw.dropped_udp_packets || 0} | Gate: ${fw.dropped_lockdown_packets || 0}`);
+  setTextIfChanged('fwCountersBadge', `Accept: ${fw.accepted_packets || 0} (${fmtBytes(fw.accepted_bytes || 0)}) | Drops: ${totalDrops}`);
 
-  if (document.getElementById('fwAcceptVal')) {
-    document.getElementById('fwAcceptVal').textContent = Number(fw.accepted_packets || 0).toLocaleString();
-    document.getElementById('fwAcceptBytes').textContent = fmtBytes(fw.accepted_bytes || 0);
-    document.getElementById('fwHttpDrops').textContent = Number(fw.dropped_http_packets || 0).toLocaleString();
-    document.getElementById('fwTcpDrops').textContent = Number(fw.dropped_tcp_packets || 0).toLocaleString();
-    document.getElementById('fwUdpDrops').textContent = Number(fw.dropped_udp_packets || 0).toLocaleString();
-    document.getElementById('fwLockDrops').textContent = Number(fw.dropped_lockdown_packets || 0).toLocaleString();
-    document.getElementById('fwRlDrops').textContent = Number(fw.dropped_ratelimit_packets || 0).toLocaleString();
-    document.getElementById('fwInvDrops').textContent = Number(fw.dropped_invalid_packets || 0).toLocaleString();
-    document.getElementById('fwCustDrops').textContent = Number(fw.dropped_custom_rule_packets || 0).toLocaleString();
-    document.getElementById('fwBanDrops').textContent = Number(fw.dropped_banned_packets || 0).toLocaleString();
-    document.getElementById('fwUnmapDrops').textContent = Number(fw.dropped_unmapped_packets || 0).toLocaleString();
-    document.getElementById('fwNodeBypassSub').textContent = `${Number(fw.dropped_direct_node_packets || 0).toLocaleString()} direct`;
+  if (activeTab === 'firewall' && document.getElementById('fwAcceptVal')) {
+    setTextIfChanged('fwAcceptVal', Number(fw.accepted_packets || 0).toLocaleString());
+    setTextIfChanged('fwAcceptBytes', fmtBytes(fw.accepted_bytes || 0));
+    setTextIfChanged('fwHttpDrops', Number(fw.dropped_http_packets || 0).toLocaleString());
+    setTextIfChanged('fwTcpDrops', Number(fw.dropped_tcp_packets || 0).toLocaleString());
+    setTextIfChanged('fwUdpDrops', Number(fw.dropped_udp_packets || 0).toLocaleString());
+    setTextIfChanged('fwLockDrops', Number(fw.dropped_lockdown_packets || 0).toLocaleString());
+    setTextIfChanged('fwRlDrops', Number(fw.dropped_ratelimit_packets || 0).toLocaleString());
+    setTextIfChanged('fwInvDrops', Number(fw.dropped_invalid_packets || 0).toLocaleString());
+    setTextIfChanged('fwCustDrops', Number(fw.dropped_custom_rule_packets || 0).toLocaleString());
+    setTextIfChanged('fwBanDrops', Number(fw.dropped_banned_packets || 0).toLocaleString());
+    setTextIfChanged('fwUnmapDrops', Number(fw.dropped_unmapped_packets || 0).toLocaleString());
+    setTextIfChanged('fwNodeBypassSub', `${Number(fw.dropped_direct_node_packets || 0).toLocaleString()} direct`);
+    renderSourceStatsTable(t.source_stats || [], state);
   }
-
-  renderSourceStatsTable(t.source_stats || [], state);
-  renderPlayersTable();
+  if (activeTab === 'overview') renderPlayersTable();
 }
 
 function renderPlayersTable() {
@@ -1818,6 +2191,14 @@ function renderPlayersTable() {
   if (!pb) return;
   const players = (latestSnap.telemetry && latestSnap.telemetry.active_players) || [];
   const maps = (latestSnap.state && latestSnap.state.mappings) || [];
+  const gwIps = new Set((latestSnap.optimizations && latestSnap.optimizations.gateway_ips) || []);
+  const loyalSet = new Set((latestSnap.loyal_whitelist && latestSnap.loyal_whitelist.active_loyal_ips) || []);
+  const wlSet = new Set((latestSnap.optimizations && latestSnap.optimizations.whitelist_ips) || []);
+  const banSet = new Set(((latestSnap.state && latestSnap.state.bans) || []).map(b => b.ip));
+
+  const nowMs = Date.now();
+  const seenKeys = new Set();
+
   const q = (document.getElementById('ovPlayerSearch')?.value || '').trim().toLowerCase();
   const pf = (document.getElementById('ovPlayerProto')?.value || 'ALL').toUpperCase();
   const sf = (document.getElementById('ovPlayerState')?.value || 'ALL').toUpperCase();
@@ -1826,12 +2207,21 @@ function renderPlayersTable() {
     const ep = p.public_ip ? `${p.public_ip}:${Number(p.game_port)}` : `:${Number(p.game_port)}`;
     const matched = maps.find(m =>
       Number(m.public_port) === Number(p.game_port) &&
-      (m.protocol || '').toLowerCase() === (p.protocol || '').toLowerCase() &&
-      (!p.public_ip || m.public_ip === p.public_ip)
-    );
+      ((m.protocol || '').toLowerCase() === (p.protocol || '').toLowerCase() || (m.protocol || '').toLowerCase() === 'both') &&
+      (!p.public_ip || m.public_ip === p.public_ip || gwIps.has(p.public_ip))
+    ) || maps.find(m => Number(m.public_port) === Number(p.game_port) && m.enabled);
     const targetText = matched ? `${matched.server_id} (${matched.node_id})` : 'Gateway Direct';
-    const mapText = matched ? matched.id : '-';
-    return { p, ep, targetText, mapText };
+    const mapText = matched ? `${matched.id} · ${matched.public_ip}:${Number(matched.public_port)}` : '-';
+    const fkey = `${p.client_ip}:${p.client_port}/${p.protocol}:${p.game_port}`;
+    seenKeys.add(fkey);
+    const prev = flowPrevBytes.get(fkey);
+    const curBytes = Number(p.bytes || 0);
+    let rateBps = 0;
+    if (prev && nowMs > prev.ts && curBytes >= prev.bytes) {
+      rateBps = ((curBytes - prev.bytes) * 1000) / (nowMs - prev.ts);
+    }
+    flowPrevBytes.set(fkey, { bytes: curBytes, ts: nowMs });
+    return { p, ep, targetText, mapText, rateBps };
   }).filter(({ p, ep, targetText, mapText }) => {
     if (pf !== 'ALL' && (p.protocol || '').toUpperCase() !== pf) return false;
     if (sf !== 'ALL' && (p.state || '').toUpperCase() !== sf) return false;
@@ -1842,30 +2232,41 @@ function renderPlayersTable() {
     return true;
   });
 
-  if (badge) {
-    badge.textContent = (rows.length === players.length) ? `${players.length}` : `${rows.length} / ${players.length}`;
+  for (const k of flowPrevBytes.keys()) {
+    if (!seenKeys.has(k)) flowPrevBytes.delete(k);
   }
 
-  if (rows.length === 0) {
-    pb.innerHTML = players.length === 0
-      ? '<tr><td colspan="8" class="muted">No active player sessions on gateway.</td></tr>'
-      : '<tr><td colspan="8" class="muted">No sessions match current search/filter.</td></tr>';
-  } else {
-    pb.innerHTML = rows.map(({ p, ep, targetText, mapText }) => `
+  if (badge) {
+    setTextIfChanged(badge, (rows.length === players.length) ? `${players.length}` : `${rows.length} / ${players.length}`);
+  }
+
+  const html = rows.length === 0
+    ? (players.length === 0
+      ? '<tr><td colspan="8" class="muted">No active player socket flows on gateway right now. Live MC query cards above update automatically every 5s.</td></tr>'
+      : '<tr><td colspan="8" class="muted">No sessions match current search/filter.</td></tr>')
+    : rows.map(({ p, ep, targetText, mapText, rateBps }) => {
+      const trustBadge = banSet.has(p.client_ip)
+        ? '<span class="pill err" style="font-size:10px">BANNED</span>'
+        : (loyalSet.has(p.client_ip)
+          ? '<span class="pill ok" style="font-size:10px">LOYAL</span>'
+          : (wlSet.has(p.client_ip) ? '<span class="pill ok" style="font-size:10px">ALLOW</span>' : ''));
+      const stCls = (p.state || '').toUpperCase() === 'ESTABLISHED' || (p.state || '').toUpperCase() === 'ACTIVE' ? 'ok' : 'warn';
+      return `
       <tr>
         <td class="mono">${esc(p.client_ip)}</td>
         <td class="mono">${Number(p.client_port)}</td>
         <td class="mono">${esc(ep)}</td>
         <td style="font-size:12px"><div class="mono">${esc(targetText)}</div><div class="muted mono" style="font-size:11px">${esc(mapText)}</div></td>
         <td><span class="pill accent mono">${esc(p.protocol)}</span></td>
-        <td><span class="pill ok mono">${esc(p.state)}</span></td>
-        <td class="mono">${fmtBytes(p.bytes)}</td>
+        <td><div class="row-actions"><span class="pill ${stCls} mono">${esc(p.state)}</span>${trustBadge}</div></td>
+        <td class="mono"><div>${fmtBytes(p.bytes)}</div><div class="muted" style="font-size:11px">${esc(fmtRate(rateBps))}</div></td>
         <td class="row-actions">
-          <button class="btn btn-danger btn-sm" onclick="dropFlow('${esc(p.client_ip)}',${Number(p.client_port)},'${esc(p.protocol)}','${esc(ep)}')">Drop</button>
-          <button class="btn btn-secondary btn-sm" onclick="quickBan('${esc(p.client_ip)}')">Ban IP</button>
+          <button type="button" class="btn btn-danger btn-sm" onclick="dropFlow('${esc(p.client_ip)}',${Number(p.client_port)},'${esc(p.protocol)}','${esc(ep)}')">Drop</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="quickBan('${esc(p.client_ip)}')">Ban IP</button>
         </td>
-      </tr>`).join('');
-  }
+      </tr>`;
+    }).join('');
+  setHtmlIfChanged(pb, html);
 }
 
 function renderSourceStatsTable(sources, state) {
@@ -1887,11 +2288,9 @@ function renderSourceStatsTable(sources, state) {
     return true;
   });
 
-  if (filtered.length === 0) {
-    tb.innerHTML = '<tr><td colspan="9" class="muted">No source IPs match filter on mapped ports.</td></tr>';
-    return;
-  }
-  tb.innerHTML = filtered.map(s => {
+  const html = filtered.length === 0
+    ? '<tr><td colspan="9" class="muted">No source IPs match filter on mapped ports.</td></tr>'
+    : filtered.map(s => {
     const badge = bans.has(s.ip)
       ? '<span class="pill err">BANNED</span>'
       : (wl.has(s.ip)
@@ -1907,18 +2306,20 @@ function renderSourceStatsTable(sources, state) {
       <td class="mono" style="font-size:12px">${esc((s.ports || []).join(', '))}</td>
       <td>${badge}</td>
       <td class="row-actions">
-        <button class="btn btn-danger btn-sm" onclick="dropIpFlows('${esc(s.ip)}',${Number(s.total_conns)})">Drop All</button>
-        <button class="btn btn-secondary btn-sm" onclick="quickBan('${esc(s.ip)}')">Ban</button>
-        <button class="btn btn-secondary btn-sm" onclick="whitelistAddIp('${esc(s.ip)}')">Allow</button>
+        <button type="button" class="btn btn-danger btn-sm" onclick="dropIpFlows('${esc(s.ip)}',${Number(s.total_conns)})">Drop All</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="quickBan('${esc(s.ip)}')">Ban</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="whitelistAddIp('${esc(s.ip)}')">Allow</button>
       </td>
     </tr>`;
   }).join('');
+  setHtmlIfChanged(tb, html);
 }
 
 function renderLiveEventsBox(logs) {
   if (streamPaused) return;
   const box = document.getElementById('ovEventLog');
-  box.innerHTML = logs.slice(-60).map(l => `
+  if (!box) return;
+  const html = logs.slice(-60).map(l => `
     <div class="log-row">
       <span class="log-ts">[${esc(l.timestamp)}]</span>
       <span class="log-src">[${esc(l.source)}]</span>
@@ -1926,7 +2327,7 @@ function renderLiveEventsBox(logs) {
       <span>${esc(l.message)}</span>
     </div>
   `).join('');
-  box.scrollTop = box.scrollHeight;
+  if (setHtmlIfChanged(box, html)) box.scrollTop = box.scrollHeight;
 }
 
 function toggleStreamPause() {
@@ -1940,242 +2341,260 @@ function renderStateTables(state) {
   const wgPeers = (latestSnap.telemetry && latestSnap.telemetry.peers) || [];
   const peerByKey = Object.fromEntries(wgPeers.map(p => [p.public_key, p]));
 
-  const ovFleet = document.getElementById('ovFleetBody');
-  if (nodes.length === 0) {
-    ovFleet.innerHTML = '<tr><td colspan="4" class="muted">No nodes enrolled.</td></tr>';
-  } else {
-    ovFleet.innerHTML = nodes.map(n => {
-      const hb = hbs[n.id];
-      const m = hb && hb.metrics;
-      const online = hb && hb.online && n.status !== 'disabled';
-      const stCls = n.status === 'disabled' ? 'err' : (n.status === 'draining' ? 'warn' : (online ? 'ok' : 'warn'));
-      const stLabel = n.status === 'disabled' ? 'DISABLED' : (n.status === 'draining' ? 'DRAINING' : (online ? 'ONLINE' : 'OFFLINE'));
-      const peer = peerByKey[n.public_key];
-      const hs = (m && m.wg_handshake_ago) || (peer && peer.latest_handshake_ago) || '-';
-      const rtt = (m && m.tunnel_rtt_ms != null) ? `${m.tunnel_rtt_ms} ms RTT` : '';
-      return `<tr>
-        <td><a href="#" style="color:var(--text);font-weight:600;text-decoration:none" onclick="event.preventDefault();switchTab('nodes');inspectNode('${esc(n.id)}')">${esc(n.name)}</a><div class="muted mono" style="font-size:11px">${esc(n.id)} (${esc(n.tunnel_ip)})</div></td>
-        <td><span class="pill ${stCls}"><span class="pill-dot"></span>${stLabel}</span></td>
-        <td class="mono" style="font-size:12px;line-height:1.35">${m ? `<div>${Number(m.cpu_percent || 0).toFixed(1)}% CPU</div><div class="muted" style="font-size:11px">${m.mem_used_mb}/${m.mem_total_mb}M</div>` : '<span class="muted">No telemetry</span>'}</td>
-        <td class="mono" style="font-size:12px;white-space:nowrap">${esc(hs)}${rtt ? `<div class="muted" style="font-size:11px">${esc(rtt)}</div>` : ''}</td>
-      </tr>`;
-    }).join('');
+  if (activeTab === 'overview') {
+    const ovFleet = document.getElementById('ovFleetBody');
+    const ovFleetHtml = nodes.length === 0
+      ? '<tr><td colspan="4" class="muted">No nodes enrolled.</td></tr>'
+      : nodes.map(n => {
+        const hb = hbs[n.id];
+        const m = hb && hb.metrics;
+        const online = hb && hb.online && n.status !== 'disabled';
+        const stCls = n.status === 'disabled' ? 'err' : (n.status === 'draining' ? 'warn' : (online ? 'ok' : 'warn'));
+        const stLabel = n.status === 'disabled' ? 'DISABLED' : (n.status === 'draining' ? 'DRAINING' : (online ? 'ONLINE' : 'OFFLINE'));
+        const peer = peerByKey[n.public_key];
+        const hs = (m && m.wg_handshake_ago) || (peer && peer.latest_handshake_ago) || '-';
+        const rtt = (m && m.tunnel_rtt_ms != null) ? `${m.tunnel_rtt_ms} ms RTT` : '';
+        return `<tr>
+          <td><a href="#" style="color:var(--text);font-weight:600;text-decoration:none" onclick="event.preventDefault();switchTab('nodes');inspectNode('${esc(n.id)}')">${esc(n.name)}</a><div class="muted mono" style="font-size:11px">${esc(n.id)} (${esc(n.tunnel_ip)})</div></td>
+          <td><span class="pill ${stCls}"><span class="pill-dot"></span>${stLabel}</span></td>
+          <td class="mono" style="font-size:12px;line-height:1.35">${m ? `<div>${Number(m.cpu_percent || 0).toFixed(1)}% CPU</div><div class="muted" style="font-size:11px">${m.mem_used_mb}/${m.mem_total_mb}M</div>` : '<span class="muted">No telemetry</span>'}</td>
+          <td class="mono" style="font-size:12px;white-space:nowrap">${esc(hs)}${rtt ? `<div class="muted" style="font-size:11px">${esc(rtt)}</div>` : ''}</td>
+        </tr>`;
+      }).join('');
+    setHtmlIfChanged(ovFleet, ovFleetHtml);
   }
 
-  const nf = document.getElementById('nodesFleetBody');
   const logGrp = document.getElementById('logNodeGroup');
   if (logGrp) {
-    const prev = document.getElementById('logSource').value;
-    logGrp.innerHTML = nodes.map(n =>
+    const logOptsHtml = nodes.map(n =>
       `<option value="node:${esc(n.id)}:agent">${esc(n.id)}: Node Agent</option>` +
       `<option value="node:${esc(n.id)}:wings">${esc(n.id)}: Wings Log</option>` +
       `<option value="node:${esc(n.id)}:firewall">${esc(n.id)}: Firewall + wg0</option>`
     ).join('');
-    if (prev && [...document.getElementById('logSource').options].some(o => o.value === prev)) {
-      document.getElementById('logSource').value = prev;
+    if (domRenderCache.get('__logNodeGroup') !== logOptsHtml) {
+      const prev = document.getElementById('logSource').value;
+      domRenderCache.set('__logNodeGroup', logOptsHtml);
+      logGrp.innerHTML = logOptsHtml;
+      if (prev && [...document.getElementById('logSource').options].some(o => o.value === prev)) {
+        document.getElementById('logSource').value = prev;
+      }
     }
   }
-  // Fleet KPI Summary Strip
+
   const allSrvs = state.servers || [];
   const allMaps = state.mappings || [];
-  let onN = 0, cpuSum = 0, cpuCount = 0, memUsed = 0, memTot = 0, wgRx = 0, wgTx = 0, portTot = 0, nAcc = 0, nDrop = 0;
-  for (const n of nodes) {
-    const hb = hbs[n.id];
-    const m = hb && hb.metrics;
-    const peer = peerByKey[n.public_key];
-    if (hb && hb.online && n.status !== 'disabled') onN++;
-    if (m) {
-      cpuSum += Number(m.cpu_percent || 0); cpuCount++;
-      memUsed += Number(m.mem_used_mb || 0); memTot += Number(m.mem_total_mb || 0);
-      nAcc += Number(m.nft_accept_pkts || 0); nDrop += Number(m.nft_drop_direct_pkts || 0);
-    }
-    wgRx += Number((peer ? peer.rx_bytes : (m ? m.wg_rx_bytes : 0)) || 0);
-    wgTx += Number((peer ? peer.tx_bytes : (m ? m.wg_tx_bytes : 0)) || 0);
-    portTot += (hb && hb.reported_ports ? hb.reported_ports.length : 0);
-  }
-  if (document.getElementById('flOnlineCount')) {
-    document.getElementById('flOnlineCount').textContent = `${onN} / ${nodes.length} Online`;
-    document.getElementById('flServerCount').textContent = `${allSrvs.length} servers | ${allMaps.filter(m => m.enabled).length}/${allMaps.length} mappings active`;
-    document.getElementById('flCpuAvg').textContent = cpuCount ? `${(cpuSum / cpuCount).toFixed(1)}% Avg` : '-';
-    document.getElementById('flRamTotal').textContent = memTot ? `RAM: ${memUsed} / ${memTot} MB` : 'RAM: -';
-    document.getElementById('flWgTraffic').textContent = `${fmtBytes(wgRx + wgTx)}`;
-    document.getElementById('flDockerPorts').textContent = `${portTot} Docker sockets discovered`;
-    document.getElementById('flNodeDnat').textContent = `${nAcc.toLocaleString()} DNAT`;
-    document.getElementById('flNodeBypass').textContent = `${nDrop.toLocaleString()} direct bypass blocked`;
-  }
 
-  const fq = (document.getElementById('fleetSearch')?.value || '').trim().toLowerCase();
-  const fst = (document.getElementById('fleetStatusFilter')?.value || 'ALL').toUpperCase();
-  const filtNodes = nodes.filter(n => {
-    const hb = hbs[n.id];
-    const m = hb && hb.metrics;
-    const peer = peerByKey[n.public_key];
-    const online = hb && hb.online;
-    const stName = n.status === 'disabled' ? 'DISABLED' : (online ? (n.status === 'draining' ? 'DRAINING' : 'ONLINE') : 'STALE');
-    if (fst !== 'ALL' && stName !== fst) return false;
-    if (fq) {
-      const ep = (peer && peer.endpoint) || (hb && hb.virtual_ip) || '';
-      const hay = `${n.id} ${n.name} ${n.tunnel_ip} ${ep} ${m?.os_name || ''}`.toLowerCase();
-      if (!hay.includes(fq)) return false;
+  if (activeTab === 'nodes') {
+    const nf = document.getElementById('nodesFleetBody');
+    let onN = 0, cpuSum = 0, cpuCount = 0, memUsed = 0, memTot = 0, wgRx = 0, wgTx = 0, portTot = 0, nAcc = 0, nDrop = 0;
+    for (const n of nodes) {
+      const hb = hbs[n.id];
+      const m = hb && hb.metrics;
+      const peer = peerByKey[n.public_key];
+      if (hb && hb.online && n.status !== 'disabled') onN++;
+      if (m) {
+        cpuSum += Number(m.cpu_percent || 0); cpuCount++;
+        memUsed += Number(m.mem_used_mb || 0); memTot += Number(m.mem_total_mb || 0);
+        nAcc += Number(m.nft_accept_pkts || 0); nDrop += Number(m.nft_drop_direct_pkts || 0);
+      }
+      wgRx += Number((peer ? peer.rx_bytes : (m ? m.wg_rx_bytes : 0)) || 0);
+      wgTx += Number((peer ? peer.tx_bytes : (m ? m.wg_tx_bytes : 0)) || 0);
+      portTot += (hb && hb.reported_ports ? hb.reported_ports.length : 0);
     }
-    return true;
-  });
+    if (document.getElementById('flOnlineCount')) {
+      setTextIfChanged('flOnlineCount', `${onN} / ${nodes.length} Online`);
+      setTextIfChanged('flServerCount', `${allSrvs.length} servers | ${allMaps.filter(m => m.enabled).length}/${allMaps.length} mappings active`);
+      setTextIfChanged('flCpuAvg', cpuCount ? `${(cpuSum / cpuCount).toFixed(1)}% Avg` : '-');
+      setTextIfChanged('flRamTotal', memTot ? `RAM: ${memUsed} / ${memTot} MB` : 'RAM: -');
+      setTextIfChanged('flWgTraffic', `${fmtBytes(wgRx + wgTx)}`);
+      setTextIfChanged('flDockerPorts', `${portTot} Docker sockets discovered`);
+      setTextIfChanged('flNodeDnat', `${nAcc.toLocaleString()} DNAT`);
+      setTextIfChanged('flNodeBypass', `${nDrop.toLocaleString()} direct bypass blocked`);
+    }
 
-  if (filtNodes.length === 0) {
-    nf.innerHTML = nodes.length === 0
-      ? '<tr><td colspan="9" class="muted">No nodes enrolled. Click Enroll Node to register a backend VPS.</td></tr>'
-      : '<tr><td colspan="9" class="muted">No nodes match current search/status filter.</td></tr>';
-  } else {
-    nf.innerHTML = filtNodes.map(n => {
+    const fq = (document.getElementById('fleetSearch')?.value || '').trim().toLowerCase();
+    const fst = (document.getElementById('fleetStatusFilter')?.value || 'ALL').toUpperCase();
+    const filtNodes = nodes.filter(n => {
       const hb = hbs[n.id];
       const m = hb && hb.metrics;
       const peer = peerByKey[n.public_key];
       const online = hb && hb.online;
-      const stPill = n.status === 'disabled'
-        ? '<span class="pill err"><span class="pill-dot"></span> DISABLED</span>'
-        : (online
-          ? `<span class="pill ok"><span class="pill-dot"></span> ${n.status === 'draining' ? 'DRAINING' : 'ONLINE'}</span>`
-          : '<span class="pill warn"><span class="pill-dot"></span> STALE</span>');
-      const portsCount = (hb && hb.reported_ports ? hb.reported_ports.length : 0);
-      const srvCount = allSrvs.filter(s => s.node_id === n.id).length;
-      const mapCount = allMaps.filter(mp => mp.node_id === n.id && mp.enabled).length;
-      const rx = (peer ? peer.rx_bytes : (m ? m.wg_rx_bytes : 0)) || 0;
-      const tx = (peer ? peer.tx_bytes : (m ? m.wg_tx_bytes : 0)) || 0;
-      const hs = (peer && peer.latest_handshake_ago) || (m && m.wg_handshake_ago) || 'Never';
-      const ep = (peer && peer.endpoint) || (hb && hb.virtual_ip) || '-';
-      const osText = m ? `${m.os_name} (v${m.agent_version})` : 'Waiting heartbeat';
-      const nextSt = n.status === 'active' ? 'draining' : 'active';
-      const nextLbl = n.status === 'active' ? 'Drain' : 'Activate';
-
-      return `<tr>
-        <td><div style="font-weight:600">${esc(n.name)} <span class="mono muted" style="font-size:11px">(${esc(n.id)})</span></div><div class="muted" style="font-size:11.5px">${esc(osText)} ${m ? `| up ${fmtTime(m.uptime_secs)}` : ''}</div></td>
-        <td>${stPill}</td>
-        <td class="mono">${esc(n.tunnel_ip)}<div class="muted" style="font-size:11px">EP: ${esc(ep)}</div></td>
-        <td class="mono">${m ? `${Number(m.cpu_percent || 0).toFixed(1)}%<div class="muted" style="font-size:11px">${esc(m.load_avg)}</div>` : '-'}</td>
-        <td class="mono">${m ? `${m.mem_used_mb}/${m.mem_total_mb} MB<div class="muted" style="font-size:11px">${Number(m.disk_used_gb || 0).toFixed(1)}/${Number(m.disk_total_gb || 0).toFixed(1)} GB</div>` : '-'}</td>
-        <td class="mono" style="font-size:12px">${fmtBytes(rx)} / ${fmtBytes(tx)}</td>
-        <td class="mono" style="font-size:12px">${esc(hs)}</td>
-        <td class="mono" style="font-size:12px">${srvCount} srv / ${mapCount} map<div class="muted" style="font-size:11px">${portsCount} Docker port(s)</div></td>
-        <td class="row-actions">
-          <button class="btn btn-sm" onclick="inspectNode('${esc(n.id)}')">Manage</button>
-          <button class="btn btn-secondary btn-sm" onclick="openNodeModal('${esc(n.id)}')">Edit</button>
-          <button class="btn btn-secondary btn-sm" onclick="toggleNodeStatusQuick('${esc(n.id)}','${nextSt}')">${nextLbl}</button>
-          <button class="btn btn-danger btn-sm" onclick="confirmDeleteNode('${esc(n.id)}')">Remove</button>
-        </td>
-      </tr>`;
-    }).join('');
-  }
-  if (selectedNodeId && activeTab === 'nodes') renderNodeInspector(selectedNodeId);
-
-  const nodeIpById = Object.fromEntries(nodes.map(n => [n.id, n.tunnel_ip]));
-  const mb = document.getElementById('mappingsBody');
-  const maps = state.mappings || [];
-  const mq = (document.getElementById('mapSearch')?.value || '').trim().toLowerCase();
-  const mpf = (document.getElementById('mapProtoFilter')?.value || 'ALL').toLowerCase();
-  const msf = (document.getElementById('mapStateFilter')?.value || 'ALL').toUpperCase();
-  const filtMaps = maps.filter(m => {
-    if (mpf !== 'all' && (m.protocol || '').toLowerCase() !== mpf) return false;
-    if (msf === 'ACTIVE' && !m.enabled) return false;
-    if (msf === 'DISABLED' && m.enabled) return false;
-    if (mq) {
-      const hay = `${m.id} ${m.server_id} ${m.node_id} ${m.public_ip}:${m.public_port} ${nodeIpById[m.node_id] || ''}:${m.backend_port} ${m.protocol}`.toLowerCase();
-      if (!hay.includes(mq)) return false;
-    }
-    return true;
-  });
-  mb.innerHTML = filtMaps.length === 0
-    ? '<tr><td colspan="7" class="muted">No ingress mappings match filter.</td></tr>'
-    : filtMaps.map(m => `
-      <tr>
-        <td class="mono">${esc(m.id)}</td>
-        <td class="mono">${esc(m.server_id)}</td>
-        <td class="mono">${esc(m.public_ip)}:${Number(m.public_port)}</td>
-        <td class="mono">${esc(nodeIpById[m.node_id] || m.node_id)}:${Number(m.backend_port)}</td>
-        <td><span class="pill accent mono">${esc(m.protocol.toUpperCase())}</span></td>
-        <td><span class="pill ${m.enabled ? 'ok' : 'err'}">${m.enabled ? 'ACTIVE' : 'DISABLED'}</span></td>
-        <td class="row-actions">
-          <button class="btn btn-secondary btn-sm" onclick="openMappingModal('${esc(m.id)}')">Edit</button>
-          <button class="btn btn-secondary btn-sm" onclick="toggleMapping('${esc(m.id)}',${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>
-          <button class="btn btn-danger btn-sm" onclick="deleteMapping('${esc(m.id)}')">Delete</button>
-        </td>
-      </tr>`).join('');
-
-  const banMapSel = document.getElementById('banMapping');
-  if (banMapSel) {
-    const prevBm = banMapSel.value;
-    banMapSel.innerHTML = '<option value="">All Mappings (Global Ban)</option>' +
-      maps.map(m => `<option value="${esc(m.id)}">${esc(m.id)} (${esc(m.public_ip)}:${Number(m.public_port)})</option>`).join('');
-    if (prevBm && maps.some(m => m.id === prevBm)) banMapSel.value = prevBm;
-  }
-
-  const sb = document.getElementById('serversBody');
-  const srvs = state.servers || [];
-  const sq = (document.getElementById('srvSearch')?.value || '').trim().toLowerCase();
-  const filtSrvs = sq ? srvs.filter(s => `${s.id} ${s.node_id} ${s.customer_id} ${s.pterodactyl_id} ${s.state}`.toLowerCase().includes(sq)) : srvs;
-  sb.innerHTML = filtSrvs.length === 0
-    ? '<tr><td colspan="6" class="muted">No servers match filter.</td></tr>'
-    : filtSrvs.map(s => `
-      <tr>
-        <td class="mono">${esc(s.id)}</td>
-        <td class="mono">${esc(s.node_id)}</td>
-        <td class="mono">${esc(s.customer_id)}</td>
-        <td class="mono" style="font-size:12px">${esc(s.pterodactyl_id)}</td>
-        <td><span class="pill ${s.state === 'suspended' ? 'warn' : 'ok'}">${esc((s.state || 'active').toUpperCase())}</span></td>
-        <td class="row-actions">
-          <button class="btn btn-secondary btn-sm" onclick="openServerModal('${esc(s.id)}')">Edit</button>
-          <button class="btn btn-danger btn-sm" onclick="deleteServer('${esc(s.id)}')">Delete</button>
-        </td>
-      </tr>`).join('');
-
-  renderDiscoveredPorts();
-
-  const bb = document.getElementById('bansBody');
-  const bans = state.bans || [];
-  const bq = (document.getElementById('fwBanSearch')?.value || '').trim().toLowerCase();
-  const filtBans = bq ? bans.filter(b => `${b.ip} ${b.reason} ${b.mapping_id || ''}`.toLowerCase().includes(bq)) : bans;
-  bb.innerHTML = filtBans.length === 0
-    ? '<tr><td colspan="6" class="muted">No active IP bans match filter.</td></tr>'
-    : filtBans.map(b => `
-      <tr>
-        <td class="mono">${Number(b.id)}</td>
-        <td class="mono" style="color:var(--err);font-weight:600">${esc(b.ip)}</td>
-        <td>${esc(b.reason)}</td>
-        <td class="mono">${esc(b.mapping_id || 'All Mappings')}</td>
-        <td class="mono" style="font-size:12px">${b.expires_at ? new Date(b.expires_at * 1000).toLocaleString() : 'Permanent'}</td>
-        <td><button class="btn btn-danger btn-sm" onclick="deleteBan(${Number(b.id)},'${esc(b.ip)}')">Revoke</button></td>
-      </tr>`).join('');
-
-  const rb = document.getElementById('fwRulesBody');
-  if (rb) {
-    const fwr = state.firewall_rules || [];
-    const rq = (document.getElementById('fwRuleSearch')?.value || '').trim().toLowerCase();
-    const raf = (document.getElementById('fwRuleActionFilter')?.value || 'ALL').toUpperCase();
-    const filtFwr = fwr.filter(r => {
-      if (raf !== 'ALL' && String(r.action || '').toUpperCase() !== raf) return false;
-      if (rq && !`${r.id} ${r.source_cidr} ${r.protocol} ${r.public_port || ''} ${r.comment || ''}`.toLowerCase().includes(rq)) return false;
+      const stName = n.status === 'disabled' ? 'DISABLED' : (online ? (n.status === 'draining' ? 'DRAINING' : 'ONLINE') : 'STALE');
+      if (fst !== 'ALL' && stName !== fst) return false;
+      if (fq) {
+        const ep = (peer && peer.endpoint) || (hb && hb.virtual_ip) || '';
+        const hay = `${n.id} ${n.name} ${n.tunnel_ip} ${ep} ${m?.os_name || ''}`.toLowerCase();
+        if (!hay.includes(fq)) return false;
+      }
       return true;
     });
-    rb.innerHTML = filtFwr.length === 0
-      ? '<tr><td colspan="8" class="muted">No custom firewall rules match filter.</td></tr>'
-      : filtFwr.map(r => {
-        const act = String(r.action || 'drop').toUpperCase();
-        const actCls = act === 'ACCEPT' ? 'ok' : (act === 'RATELIMIT' ? 'warn' : 'err');
-        const rateInfo = act === 'RATELIMIT' ? ` (${Number(r.rate_limit_per_sec || 20)}/s)` : '';
-        const pp = `${String(r.protocol || 'any').toUpperCase()}${r.public_port ? `:${Number(r.public_port)}` : ''}`;
+
+    const nfHtml = filtNodes.length === 0
+      ? (nodes.length === 0
+        ? '<tr><td colspan="9" class="muted">No nodes enrolled. Click Enroll Node to register a backend VPS.</td></tr>'
+        : '<tr><td colspan="9" class="muted">No nodes match current search/status filter.</td></tr>')
+      : filtNodes.map(n => {
+        const hb = hbs[n.id];
+        const m = hb && hb.metrics;
+        const peer = peerByKey[n.public_key];
+        const online = hb && hb.online;
+        const stPill = n.status === 'disabled'
+          ? '<span class="pill err"><span class="pill-dot"></span> DISABLED</span>'
+          : (online
+            ? `<span class="pill ok"><span class="pill-dot"></span> ${n.status === 'draining' ? 'DRAINING' : 'ONLINE'}</span>`
+            : '<span class="pill warn"><span class="pill-dot"></span> STALE</span>');
+        const portsCount = (hb && hb.reported_ports ? hb.reported_ports.length : 0);
+        const srvCount = allSrvs.filter(s => s.node_id === n.id).length;
+        const mapCount = allMaps.filter(mp => mp.node_id === n.id && mp.enabled).length;
+        const rx = (peer ? peer.rx_bytes : (m ? m.wg_rx_bytes : 0)) || 0;
+        const tx = (peer ? peer.tx_bytes : (m ? m.wg_tx_bytes : 0)) || 0;
+        const hs = (peer && peer.latest_handshake_ago) || (m && m.wg_handshake_ago) || 'Never';
+        const ep = (peer && peer.endpoint) || (hb && hb.virtual_ip) || '-';
+        const osText = m ? `${m.os_name} (v${m.agent_version})` : 'Waiting heartbeat';
+        const nextSt = n.status === 'active' ? 'draining' : 'active';
+        const nextLbl = n.status === 'active' ? 'Drain' : 'Activate';
+
         return `<tr>
-          <td class="mono">${Number(r.priority)}</td>
-          <td class="mono">${esc(r.id)}</td>
-          <td><span class="pill ${actCls} mono">${act}${rateInfo}</span></td>
-          <td class="mono">${esc(r.source_cidr)}</td>
-          <td class="mono">${esc(pp)}</td>
-          <td style="font-size:12px">${esc(r.comment || '-')}</td>
-          <td><span class="pill ${r.enabled ? 'ok' : 'err'}">${r.enabled ? 'ACTIVE' : 'OFF'}</span></td>
+          <td><div style="font-weight:600">${esc(n.name)} <span class="mono muted" style="font-size:11px">(${esc(n.id)})</span></div><div class="muted" style="font-size:11.5px">${esc(osText)} ${m ? `| up ${fmtTime(m.uptime_secs)}` : ''}</div></td>
+          <td>${stPill}</td>
+          <td class="mono">${esc(n.tunnel_ip)}<div class="muted" style="font-size:11px">EP: ${esc(ep)}</div></td>
+          <td class="mono">${m ? `${Number(m.cpu_percent || 0).toFixed(1)}%<div class="muted" style="font-size:11px">${esc(m.load_avg)}</div>` : '-'}</td>
+          <td class="mono">${m ? `${m.mem_used_mb}/${m.mem_total_mb} MB<div class="muted" style="font-size:11px">${Number(m.disk_used_gb || 0).toFixed(1)}/${Number(m.disk_total_gb || 0).toFixed(1)} GB</div>` : '-'}</td>
+          <td class="mono" style="font-size:12px">${fmtBytes(rx)} / ${fmtBytes(tx)}</td>
+          <td class="mono" style="font-size:12px">${esc(hs)}</td>
+          <td class="mono" style="font-size:12px">${srvCount} srv / ${mapCount} map<div class="muted" style="font-size:11px">${portsCount} Docker port(s)</div></td>
           <td class="row-actions">
-            <button class="btn btn-secondary btn-sm" onclick="toggleFirewallRule('${esc(r.id)}',${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
-            <button class="btn btn-danger btn-sm" onclick="deleteFirewallRule('${esc(r.id)}')">Delete</button>
+            <button type="button" class="btn btn-sm" onclick="inspectNode('${esc(n.id)}')">Manage</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openNodeModal('${esc(n.id)}')">Edit</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleNodeStatusQuick('${esc(n.id)}','${nextSt}')">${nextLbl}</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="confirmDeleteNode('${esc(n.id)}')">Remove</button>
           </td>
         </tr>`;
       }).join('');
+    setHtmlIfChanged(nf, nfHtml);
+    if (selectedNodeId) renderNodeInspector(selectedNodeId);
+  }
+
+  const nodeIpById = Object.fromEntries(nodes.map(n => [n.id, n.tunnel_ip]));
+  const maps = allMaps;
+
+  if (activeTab === 'ingress') {
+    const mb = document.getElementById('mappingsBody');
+    const mq = (document.getElementById('mapSearch')?.value || '').trim().toLowerCase();
+    const mpf = (document.getElementById('mapProtoFilter')?.value || 'ALL').toLowerCase();
+    const msf = (document.getElementById('mapStateFilter')?.value || 'ALL').toUpperCase();
+    const filtMaps = maps.filter(m => {
+      if (mpf !== 'all' && (m.protocol || '').toLowerCase() !== mpf) return false;
+      if (msf === 'ACTIVE' && !m.enabled) return false;
+      if (msf === 'DISABLED' && m.enabled) return false;
+      if (mq) {
+        const hay = `${m.id} ${m.server_id} ${m.node_id} ${m.public_ip}:${m.public_port} ${nodeIpById[m.node_id] || ''}:${m.backend_port} ${m.protocol}`.toLowerCase();
+        if (!hay.includes(mq)) return false;
+      }
+      return true;
+    });
+    const mbHtml = filtMaps.length === 0
+      ? '<tr><td colspan="7" class="muted">No ingress mappings match filter.</td></tr>'
+      : filtMaps.map(m => `
+        <tr>
+          <td class="mono">${esc(m.id)}</td>
+          <td class="mono">${esc(m.server_id)}</td>
+          <td class="mono">${esc(m.public_ip)}:${Number(m.public_port)}</td>
+          <td class="mono">${esc(nodeIpById[m.node_id] || m.node_id)}:${Number(m.backend_port)}</td>
+          <td><span class="pill accent mono">${esc(m.protocol.toUpperCase())}</span></td>
+          <td><span class="pill ${m.enabled ? 'ok' : 'err'}">${m.enabled ? 'ACTIVE' : 'DISABLED'}</span></td>
+          <td class="row-actions">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openMappingModal('${esc(m.id)}')">Edit</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleMapping('${esc(m.id)}',${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="deleteMapping('${esc(m.id)}')">Delete</button>
+          </td>
+        </tr>`).join('');
+    setHtmlIfChanged(mb, mbHtml);
+
+    const sb = document.getElementById('serversBody');
+    const sq = (document.getElementById('srvSearch')?.value || '').trim().toLowerCase();
+    const filtSrvs = sq ? allSrvs.filter(s => `${s.id} ${s.node_id} ${s.customer_id} ${s.pterodactyl_id} ${s.state}`.toLowerCase().includes(sq)) : allSrvs;
+    const sbHtml = filtSrvs.length === 0
+      ? '<tr><td colspan="6" class="muted">No servers match filter.</td></tr>'
+      : filtSrvs.map(s => `
+        <tr>
+          <td class="mono">${esc(s.id)}</td>
+          <td class="mono">${esc(s.node_id)}</td>
+          <td class="mono">${esc(s.customer_id)}</td>
+          <td class="mono" style="font-size:12px">${esc(s.pterodactyl_id)}</td>
+          <td><span class="pill ${s.state === 'suspended' ? 'warn' : 'ok'}">${esc((s.state || 'active').toUpperCase())}</span></td>
+          <td class="row-actions">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openServerModal('${esc(s.id)}')">Edit</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="deleteServer('${esc(s.id)}')">Delete</button>
+          </td>
+        </tr>`).join('');
+    setHtmlIfChanged(sb, sbHtml);
+    renderDiscoveredPorts();
+  }
+
+  if (activeTab === 'firewall') {
+    const banMapSel = document.getElementById('banMapping');
+    if (banMapSel) {
+      const bmHtml = '<option value="">All Mappings (Global Ban)</option>' +
+        maps.map(m => `<option value="${esc(m.id)}">${esc(m.id)} (${esc(m.public_ip)}:${Number(m.public_port)})</option>`).join('');
+      if (domRenderCache.get('__banMapSel') !== bmHtml) {
+        const prevBm = banMapSel.value;
+        domRenderCache.set('__banMapSel', bmHtml);
+        banMapSel.innerHTML = bmHtml;
+        if (prevBm && maps.some(m => m.id === prevBm)) banMapSel.value = prevBm;
+      }
+    }
+
+    const bb = document.getElementById('bansBody');
+    const bans = state.bans || [];
+    const bq = (document.getElementById('fwBanSearch')?.value || '').trim().toLowerCase();
+    const filtBans = bq ? bans.filter(b => `${b.ip} ${b.reason} ${b.mapping_id || ''}`.toLowerCase().includes(bq)) : bans;
+    const bbHtml = filtBans.length === 0
+      ? '<tr><td colspan="6" class="muted">No active IP bans match filter.</td></tr>'
+      : filtBans.map(b => `
+        <tr>
+          <td class="mono">${Number(b.id)}</td>
+          <td class="mono" style="color:var(--err);font-weight:600">${esc(b.ip)}</td>
+          <td>${esc(b.reason)}</td>
+          <td class="mono">${esc(b.mapping_id || 'All Mappings')}</td>
+          <td class="mono" style="font-size:12px">${b.expires_at ? new Date(b.expires_at * 1000).toLocaleString() : 'Permanent'}</td>
+          <td><button type="button" class="btn btn-danger btn-sm" onclick="deleteBan(${Number(b.id)},'${esc(b.ip)}')">Revoke</button></td>
+        </tr>`).join('');
+    setHtmlIfChanged(bb, bbHtml);
+
+    const rb = document.getElementById('fwRulesBody');
+    if (rb) {
+      const fwr = state.firewall_rules || [];
+      const rq = (document.getElementById('fwRuleSearch')?.value || '').trim().toLowerCase();
+      const raf = (document.getElementById('fwRuleActionFilter')?.value || 'ALL').toUpperCase();
+      const filtFwr = fwr.filter(r => {
+        if (raf !== 'ALL' && String(r.action || '').toUpperCase() !== raf) return false;
+        if (rq && !`${r.id} ${r.source_cidr} ${r.protocol} ${r.public_port || ''} ${r.comment || ''}`.toLowerCase().includes(rq)) return false;
+        return true;
+      });
+      const rbHtml = filtFwr.length === 0
+        ? '<tr><td colspan="8" class="muted">No custom firewall rules match filter.</td></tr>'
+        : filtFwr.map(r => {
+          const act = String(r.action || 'drop').toUpperCase();
+          const actCls = act === 'ACCEPT' ? 'ok' : (act === 'RATELIMIT' ? 'warn' : 'err');
+          const rateInfo = act === 'RATELIMIT' ? ` (${Number(r.rate_limit_per_sec || 20)}/s)` : '';
+          const pp = `${String(r.protocol || 'any').toUpperCase()}${r.public_port ? `:${Number(r.public_port)}` : ''}`;
+          return `<tr>
+            <td class="mono">${Number(r.priority)}</td>
+            <td class="mono">${esc(r.id)}</td>
+            <td><span class="pill ${actCls} mono">${act}${rateInfo}</span></td>
+            <td class="mono">${esc(r.source_cidr)}</td>
+            <td class="mono">${esc(pp)}</td>
+            <td style="font-size:12px">${esc(r.comment || '-')}</td>
+            <td><span class="pill ${r.enabled ? 'ok' : 'err'}">${r.enabled ? 'ACTIVE' : 'OFF'}</span></td>
+            <td class="row-actions">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="toggleFirewallRule('${esc(r.id)}',${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
+              <button type="button" class="btn btn-danger btn-sm" onclick="deleteFirewallRule('${esc(r.id)}')">Delete</button>
+            </td>
+          </tr>`;
+        }).join('');
+      setHtmlIfChanged(rb, rbHtml);
+    }
   }
 }
 
@@ -2382,17 +2801,40 @@ async function reconcileAllNodes() {
   showToast(`Reconciled ${okCount} connected node(s)`, true);
 }
 
-/* Modals for Full CRUD (Nodes, Servers, Mappings) */
+/* Modals for Full CRUD (Native Accessible <dialog>) */
+const modalDialogEl = document.getElementById('modalDialog');
+if (modalDialogEl && !('closedBy' in HTMLDialogElement.prototype)) {
+  let pointerDownOutside = false;
+  modalDialogEl.addEventListener('pointerdown', (e) => {
+    if (e.target !== modalDialogEl) { pointerDownOutside = false; return; }
+    const rect = modalDialogEl.getBoundingClientRect();
+    pointerDownOutside = e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom;
+  });
+  modalDialogEl.addEventListener('pointerup', (e) => {
+    if (!pointerDownOutside || e.target !== modalDialogEl) return;
+    pointerDownOutside = false;
+    const rect = modalDialogEl.getBoundingClientRect();
+    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+      closeModal();
+    }
+  });
+}
+
 function openModal(title, bodyHtml, footHtml) {
+  const dlg = document.getElementById('modalDialog');
   document.getElementById('modalTitle').textContent = title;
   document.getElementById('modalBody').innerHTML = bodyHtml;
   document.getElementById('modalFoot').innerHTML = footHtml;
-  document.getElementById('modalBackdrop').classList.remove('hidden');
+  if (dlg) {
+    dlg.returnValue = '';
+    if (!dlg.open) dlg.showModal();
+  }
 }
+
 function closeModal() {
-  document.getElementById('modalBackdrop').classList.add('hidden');
+  const dlg = document.getElementById('modalDialog');
+  if (dlg && dlg.open) dlg.close('dismiss');
 }
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
 function confirmActionCard({
   title,
@@ -2413,8 +2855,8 @@ function confirmActionCard({
   openModal(
     title,
     `<div class="toast ${danger ? 'err' : 'warn'}" style="display:block;margin-bottom:12px">${esc(message)}</div>${detailsHtml}${checkHtml}`,
-    `<button class="btn btn-secondary" onclick="closeModal()">${esc(cancelText)}</button>
-     <button class="btn ${danger ? 'btn-danger' : ''}" id="cfCardBtn">${esc(confirmText)}</button>`
+    `<button type="button" class="btn btn-secondary" autofocus onclick="closeModal()">${esc(cancelText)}</button>
+     <button type="button" class="btn ${danger ? 'btn-danger' : ''}" id="cfCardBtn">${esc(confirmText)}</button>`
   );
   const btn = document.getElementById('cfCardBtn');
   btn.onclick = async () => {
@@ -3216,10 +3658,9 @@ function renderAttackAndLoyal(att, loyal, forceFormSync = false) {
     const nowSec = Math.floor(Date.now() / 1000);
     const tb = document.getElementById('loyalClientsBody');
     if (tb) {
-      if (clients.length === 0) {
-        tb.innerHTML = '<tr><td colspan="6" class="muted">No continuous established client IPs tracked yet.</td></tr>';
-      } else {
-        tb.innerHTML = clients.map(c => {
+      const tbHtml = clients.length === 0
+        ? '<tr><td colspan="6" class="muted">No continuous established client IPs tracked yet.</td></tr>'
+        : clients.map(c => {
           const isWl = c.whitelisted_at != null;
           const off = Math.max(0, nowSec - Number(c.last_seen_at || nowSec));
           const req = Math.max(10, Number(cfg.min_continuous_secs || 3600));
@@ -3234,12 +3675,12 @@ function renderAttackAndLoyal(att, loyal, forceFormSync = false) {
             <td class="mono">${off < 15 ? '<span style="color:var(--ok)">Online now</span>' : `${fmtDur(off)} offline`}</td>
             <td class="mono">${c.last_port ? `${Number(c.last_port)}/${esc(c.last_protocol || 'TCP')}` : 'Manual'}</td>
             <td class="row-actions">
-              ${isWl ? '' : `<button class="btn btn-secondary btn-sm" onclick="promoteLoyalIp('${esc(c.ip)}')">Trust Now</button>`}
-              <button class="btn btn-danger btn-sm" onclick="removeLoyalIp('${esc(c.ip)}')">Clear</button>
+              ${isWl ? '' : `<button type="button" class="btn btn-secondary btn-sm" onclick="promoteLoyalIp('${esc(c.ip)}')">Trust Now</button>`}
+              <button type="button" class="btn btn-danger btn-sm" onclick="removeLoyalIp('${esc(c.ip)}')">Clear</button>
             </td>
           </tr>`;
         }).join('');
-      }
+      setHtmlIfChanged(tb, tbHtml);
     }
   }
 }
@@ -3301,7 +3742,7 @@ function renderFirewallLogs() {
     if (q && !`${e.source} ${e.level} ${e.message}`.toLowerCase().includes(q)) return false;
     return true;
   });
-  box.innerHTML = filtered.length === 0
+  const html = filtered.length === 0
     ? '<div class="muted">No matching Shield &amp; Firewall security events yet.</div>'
     : filtered.map(l => `
       <div class="log-row">
@@ -3310,7 +3751,7 @@ function renderFirewallLogs() {
         <span class="log-lvl-${esc(l.level)}">[${esc(l.level)}]</span>
         <span>${esc(l.message)}</span>
       </div>`).join('');
-  box.scrollTop = box.scrollHeight;
+  if (setHtmlIfChanged(box, html)) box.scrollTop = box.scrollHeight;
 }
 
 async function refreshFirewallLogs() {
@@ -3374,42 +3815,144 @@ async function applyKernelOptimizations() {
   showToast(data.ok ? 'Optimizations applied' : 'Optimization failed', data.ok);
 }
 
-/* Minecraft SLP & RCON */
-async function refreshMinecraftCards() {
-  const grid = document.getElementById('mcGrid');
-  const maps = (latestSnap.state.mappings || []).filter(m => m.enabled);
-  const nodeIpById = Object.fromEntries((latestSnap.state.nodes || []).map(n => [n.id, n.tunnel_ip]));
-  if (maps.length === 0) { grid.innerHTML = '<div class="muted">No enabled mappings configured.</div>'; return; }
-  grid.innerHTML = '<div class="muted">Probing mapped endpoints concurrently...</div>';
+/* Minecraft SLP & RCON + Batched Live Players Presence */
+function copyRawValue(text, msg = 'Copied join address') {
+  if (!text) return;
+  navigator.clipboard?.writeText(text).then(
+    () => showToast(msg, true),
+    () => showToast('Clipboard unavailable in this browser context', false)
+  );
+}
 
-  const cards = await Promise.all(maps.map(async m => {
-    const target = nodeIpById[m.node_id] || '127.0.0.1';
-    const r = await apiFetch(`/api/minecraft/status?host=${encodeURIComponent(target)}&port=${Number(m.backend_port)}&proto=${encodeURIComponent(m.protocol)}`);
-    const st = r.ok ? await r.json() : { online: false };
+function renderMcLiveStrip(probes) {
+  const strip = document.getElementById('ovMcPlayersStrip');
+  if (!strip) return;
+  if (!probes || probes.length === 0) {
+    setHtmlIfChanged(strip, '');
+    return;
+  }
+  const html = probes.map(p => {
+    const st = p.status || {};
+    const addr = `${p.public_ip}:${Number(p.public_port)}`;
+    const sample = Array.isArray(st.player_sample) ? st.player_sample : [];
+    const playersHtml = !st.online
+      ? '<span class="muted" style="font-size:11.5px">Endpoint unreachable</span>'
+      : (sample.length > 0
+        ? sample.map(name => `<span class="player-tag">${esc(name)}</span>`).join('')
+        : (Number(st.online_players || 0) > 0
+          ? `<span class="muted" style="font-size:11.5px">${Number(st.online_players)} connected (names hidden by server)</span>`
+          : '<span class="muted" style="font-size:11.5px">Server idle &middot; 0 players logged in</span>'));
+    return `<div class="mc-live-chip">
+      <div class="mc-live-top">
+        <div style="min-width:0">
+          <div style="font-weight:700;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p.server_id)} <span class="muted mono" style="font-size:11px">(${esc(p.node_id)})</span></div>
+          <div class="muted mono" style="font-size:11px">${esc(addr)} &rarr; :${Number(p.backend_port)}</div>
+        </div>
+        <div class="row-actions" style="flex-shrink:0">
+          <span class="pill ${st.online ? 'ok' : 'err'}" style="font-size:10.5px"><span class="pill-dot"></span> ${st.online ? `${Number(st.online_players || 0)}/${Number(st.max_players || 0)} · ${Number(st.latency_ms || 0)}ms` : 'OFFLINE'}</span>
+          <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px;font-size:11px" onclick="copyRawValue('${esc(addr)}','Copied ${esc(addr)}')">Copy IP</button>
+        </div>
+      </div>
+      <div class="mc-player-list">${playersHtml}</div>
+    </div>`;
+  }).join('');
+  setHtmlIfChanged(strip, html);
+}
+
+let mcProbesInFlight = false;
+async function refreshMinecraftProbes(silent = false) {
+  if (mcProbesInFlight) return latestMcProbes;
+  mcProbesInFlight = true;
+  try {
+    const r = await apiFetch('/api/minecraft/probes');
+    if (!r.ok) return latestMcProbes;
+    latestMcProbes = await r.json();
+    const flowCount = ((latestSnap.telemetry && latestSnap.telemetry.active_players) || []).length;
+    updatePlayersKpiHeader(flowCount);
+    if (activeTab === 'overview') renderMcLiveStrip(latestMcProbes);
+    if (activeTab === 'minecraft') renderMinecraftGrid(latestMcProbes, silent);
+    return latestMcProbes;
+  } catch (_) {
+    return latestMcProbes;
+  } finally {
+    mcProbesInFlight = false;
+  }
+}
+
+function renderMinecraftGrid(probes, preserveInputs = false) {
+  const grid = document.getElementById('mcGrid');
+  if (!grid) return;
+  if (!probes || probes.length === 0) {
+    setHtmlIfChanged(grid, '<div class="muted">No enabled mappings configured.</div>');
+    return;
+  }
+  const savedInputs = {};
+  if (preserveInputs) {
+    for (const p of probes) {
+      const id = p.mapping_id;
+      savedInputs[id] = {
+        h: document.getElementById('rh_' + id)?.value,
+        p: document.getElementById('rp_' + id)?.value,
+        w: document.getElementById('rw_' + id)?.value,
+        c: document.getElementById('rc_' + id)?.value,
+        outHtml: document.getElementById('ro_' + id)?.textContent,
+        outHidden: document.getElementById('ro_' + id)?.classList.contains('hidden')
+      };
+    }
+  }
+  const html = probes.map(p => {
+    const st = p.status || { online: false };
+    const sample = Array.isArray(st.player_sample) ? st.player_sample : [];
+    const playersChips = sample.length
+      ? `<div class="mc-player-list" style="margin-top:8px">${sample.map(n => `<span class="player-tag">${esc(n)}</span>`).join('')}</div>`
+      : '';
     return `<div class="card" style="margin-bottom:0">
       <div class="card-head">
         <div>
-          <div class="card-title">${esc(m.server_id)} (${esc(m.id)})</div>
-          <div class="card-desc mono">${esc(m.public_ip)}:${Number(m.public_port)} -> ${esc(target)}:${Number(m.backend_port)} (${esc(m.protocol.toUpperCase())})</div>
+          <div class="card-title">${esc(p.server_id)} (${esc(p.mapping_id)})</div>
+          <div class="card-desc mono">${esc(p.public_ip)}:${Number(p.public_port)} &rarr; ${esc(p.tunnel_ip)}:${Number(p.backend_port)} (${esc(p.protocol.toUpperCase())})</div>
         </div>
         <span class="pill ${st.online ? 'ok' : 'err'}"><span class="pill-dot"></span> ${st.online ? 'ONLINE' : 'OFFLINE'}</span>
       </div>
       <div class="mc-motd">${st.online ? esc(st.motd_clean || st.motd || 'Minecraft Server') : 'Unreachable via SLP/RakNet probe'}</div>
       <div style="display:flex;justify-content:space-between;margin-top:10px;font-size:12.5px" class="mono">
-        <span>${esc(st.edition || m.protocol.toUpperCase())} ${esc(st.version_name || '')}</span>
+        <span>${esc(st.edition || p.protocol.toUpperCase())} ${esc(st.version_name || '')}</span>
         <span>${st.online ? `${Number(st.online_players)}/${Number(st.max_players)} players (${Number(st.latency_ms)}ms)` : '-'}</span>
       </div>
+      ${playersChips}
       <div style="display:flex;gap:6px;margin-top:12px;flex-wrap:wrap">
-        <input id="rh_${esc(m.id)}" class="input mono" style="width:112px" value="${esc(target)}" placeholder="RCON Host">
-        <input id="rp_${esc(m.id)}" class="input mono" style="width:74px" type="number" value="25575">
-        <input id="rw_${esc(m.id)}" class="input mono" style="width:105px" type="password" placeholder="Password">
-        <input id="rc_${esc(m.id)}" class="input mono" style="flex:1;min-width:110px" placeholder="list">
-        <button class="btn btn-sm" onclick="sendRcon('${esc(m.id)}')">RCON</button>
+        <input id="rh_${esc(p.mapping_id)}" class="input mono" style="width:112px" value="${esc(p.tunnel_ip)}" placeholder="RCON Host">
+        <input id="rp_${esc(p.mapping_id)}" class="input mono" style="width:74px" type="number" value="25575">
+        <input id="rw_${esc(p.mapping_id)}" class="input mono" style="width:105px" type="password" placeholder="Password">
+        <input id="rc_${esc(p.mapping_id)}" class="input mono" style="flex:1;min-width:110px" placeholder="list">
+        <button type="button" class="btn btn-sm" onclick="sendRcon('${esc(p.mapping_id)}')">RCON</button>
       </div>
-      <div id="ro_${esc(m.id)}" class="terminal-box hidden" style="margin-top:8px;max-height:110px"></div>
+      <div id="ro_${esc(p.mapping_id)}" class="terminal-box hidden" style="margin-top:8px;max-height:110px"></div>
     </div>`;
-  }));
-  grid.innerHTML = cards.join('');
+  }).join('');
+
+  if (setHtmlIfChanged(grid, html) && preserveInputs) {
+    for (const [id, sv] of Object.entries(savedInputs)) {
+      if (sv.h !== undefined && document.getElementById('rh_' + id)) document.getElementById('rh_' + id).value = sv.h;
+      if (sv.p !== undefined && document.getElementById('rp_' + id)) document.getElementById('rp_' + id).value = sv.p;
+      if (sv.w !== undefined && document.getElementById('rw_' + id)) document.getElementById('rw_' + id).value = sv.w;
+      if (sv.c !== undefined && document.getElementById('rc_' + id)) document.getElementById('rc_' + id).value = sv.c;
+      const outEl = document.getElementById('ro_' + id);
+      if (outEl && sv.outHtml) {
+        outEl.textContent = sv.outHtml;
+        outEl.classList.toggle('hidden', !!sv.outHidden);
+      }
+    }
+  }
+}
+
+async function refreshMinecraftCards() {
+  const grid = document.getElementById('mcGrid');
+  if (grid && latestMcProbes.length === 0) {
+    grid.innerHTML = '<div class="muted">Probing mapped endpoints concurrently...</div>';
+  }
+  const probes = await refreshMinecraftProbes(true);
+  renderMinecraftGrid(probes, true);
 }
 
 async function sendRcon(id) {
