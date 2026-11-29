@@ -49,6 +49,9 @@ const SESSION_COOKIE_NAME: &str = "wirenet_session";
 const SESSION_TTL_SECS: i64 = 43_200; // 12 hours
 const PBKDF2_ITERS: u32 = 120_000;
 const INDEX_HTML: &str = include_str!("dashboard_ui.html");
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+const LOGO_LIGHT_PNG: &[u8] = include_bytes!("../assets/logo-light.png");
+const LOGO_DARK_PNG: &[u8] = include_bytes!("../assets/logo-dark.png");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SystemLogEntry {
@@ -517,6 +520,10 @@ fn create_app_state(
 fn router_from_state(app: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/favicon.ico", get(icon_asset))
+        .route("/assets/icon.png", get(icon_asset))
+        .route("/assets/logo-light.png", get(logo_light_asset))
+        .route("/assets/logo-dark.png", get(logo_dark_asset))
         .route("/api/health", get(health))
         .route("/api/auth/session", get(auth_session_handler))
         .route("/api/auth/login", post(auth_login_handler))
@@ -702,6 +709,7 @@ async fn host_and_security_middleware(
     let host = extract_host_only(req.headers());
     let is_https = is_https_request(req.headers(), &policy);
     let is_sse = req.uri().path() == "/api/stream";
+    let is_asset = req.uri().path().starts_with("/assets/") || req.uri().path() == "/favicon.ico";
 
     let mut resp = if !host_allowed_by_policy(&host, &policy) {
         (
@@ -723,12 +731,7 @@ async fn host_and_security_middleware(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    if !is_sse {
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store, max-age=0"),
-        );
-    } else {
+    if is_sse {
         headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-cache, no-transform"),
@@ -736,6 +739,16 @@ async fn host_and_security_middleware(
         headers.insert(
             header::HeaderName::from_static("x-accel-buffering"),
             HeaderValue::from_static("no"),
+        );
+    } else if is_asset {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
+    } else {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, max-age=0"),
         );
     }
     if is_https {
@@ -851,6 +864,22 @@ async fn try_reconcile(app: &AppState) -> (bool, String) {
 
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
+}
+
+fn png_response(bytes: &'static [u8]) -> Response {
+    ([(header::CONTENT_TYPE, "image/png")], bytes).into_response()
+}
+
+async fn icon_asset() -> Response {
+    png_response(ICON_PNG)
+}
+
+async fn logo_light_asset() -> Response {
+    png_response(LOGO_LIGHT_PNG)
+}
+
+async fn logo_dark_asset() -> Response {
+    png_response(LOGO_DARK_PNG)
 }
 
 async fn health() -> &'static str {
@@ -4892,6 +4921,12 @@ mod tests {
         let ok_resp = raw_http(addr, "GET", "/api/pterodactyl/servers", &[&auth_hdr], None).await;
         assert!(ok_resp.starts_with("HTTP/1.1 200"));
         assert!(ok_resp.contains("\"servers\":"));
+
+        let icon_resp = raw_http(addr, "GET", "/assets/icon.png", &[], None).await;
+        assert!(icon_resp.starts_with("HTTP/1.1 200"));
+        assert!(icon_resp
+            .to_ascii_lowercase()
+            .contains("content-type: image/png"));
         srv.abort();
     }
 

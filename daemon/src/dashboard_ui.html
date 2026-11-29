@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23141418' stroke='%23F38020' stroke-width='2'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='bold' font-size='14' fill='%23FBAD41'%3EWN%3C/text%3E%3C/svg%3E">
+<link rel="icon" type="image/png" href="/assets/icon.png">
+<link rel="apple-touch-icon" href="/assets/icon.png">
 <script id="theme-init">try{const s=localStorage.getItem('color-scheme')||localStorage.getItem('wirenet_theme');if(s==='light'||s==='dark'){document.querySelector('meta[name="color-scheme"]').content=s;document.documentElement.dataset.theme=s;}}catch(_){}</script>
 <title>WireNet — High-Performance WireGuard &amp; Game Proxy Gateway</title>
 <style>
@@ -329,10 +330,18 @@ body {
   border-radius: 8.5px;
   background: light-dark(#FFFFFF, #141418);
   display: grid; place-items: center;
+  padding: 4px;
+  overflow: hidden;
   font-family: var(--font-mono);
   font-weight: 700; font-size: 13px; letter-spacing: -0.04em;
   color: var(--accent);
 }
+.brand-icon-img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.brand-wordmark { height: 42px; width: auto; max-width: 210px; object-fit: contain; display: block; }
+.logo-for-dark { display: none; }
+.logo-for-light { display: block; }
+:root[data-theme="dark"] .logo-for-dark { display: block; }
+:root[data-theme="dark"] .logo-for-light { display: none; }
 .brand-name { font-weight: 700; font-size: 15px; letter-spacing: -0.015em; display: flex; align-items: center; gap: 6px; }
 .ver-badge {
   font-family: var(--font-mono); font-size: 10px; font-weight: 600; text-transform: uppercase;
@@ -342,7 +351,7 @@ body {
 .brand-sub { font-size: 11.5px; font-family: var(--font-mono); color: var(--text-muted); margin-top: 2px; }
 
 /* App Shell & Redesigned Sidebar Navigation */
-.app-shell { display: flex; min-height: 100vh; }
+.app-shell { display: flex; min-height: 100dvh; }
 .sidebar {
   width: 256px;
   border-top: none; border-bottom: none; border-left: none;
@@ -352,16 +361,27 @@ body {
   flex-shrink: 0;
   position: sticky;
   top: 0;
-  height: 100vh;
+  height: 100dvh;
   z-index: 40;
+  overscroll-behavior: contain;
+  transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1), translate 0.22s ease;
 }
 .sidebar-brand {
   height: 64px;
-  padding: 0 16px;
+  padding: 0 14px;
   border-bottom: 1px solid var(--border);
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-shrink: 0;
 }
-.sidebar-nav { padding: 12px 10px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.sidebar-nav {
+  padding: 12px 10px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  display: flex; flex-direction: column; gap: 4px;
+}
 .nav-section {
   font-family: var(--font-mono);
   font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em;
@@ -444,9 +464,57 @@ body {
   font-family: var(--font-mono);
   color: var(--text-muted);
   display: flex; flex-direction: column; gap: 5px;
+  flex-shrink: 0;
 }
 .sb-stat-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .sb-stat-row strong { color: var(--text); font-weight: 600; }
+
+/* Compact Icon-View Sidebar Mode */
+.rail-toggle-btn {
+  width: 30px; height: 30px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 8px;
+}
+@media (min-width: 961px) {
+  .app-shell {
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .sidebar {
+    position: relative;
+    height: 100%;
+    overflow: hidden;
+  }
+  .main-col {
+    height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+  }
+  .app-shell.nav-compact .sidebar { width: 74px; }
+  .app-shell.nav-compact .sidebar-brand { justify-content: center; padding: 0; }
+  .app-shell.nav-compact .sidebar-brand .brand-text,
+  .app-shell.nav-compact #sidebarInnerCollapse { display: none; }
+  .app-shell.nav-compact .sidebar-nav { padding: 10px 8px; align-items: center; }
+  .app-shell.nav-compact .nav-section {
+    font-size: 0; padding: 0; height: 1px; width: 34px; margin: 6px 0; background: var(--border);
+  }
+  .app-shell.nav-compact .nav-btn {
+    justify-content: center; width: 48px; height: 44px; padding: 0;
+  }
+  .app-shell.nav-compact .nav-ico { width: 32px; height: 32px; }
+  .app-shell.nav-compact .nav-label {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
+  .app-shell.nav-compact .nav-chip {
+    position: absolute; top: 2px; right: 2px; font-size: 9px; line-height: 1.1; padding: 1px 4px;
+  }
+  .app-shell.nav-compact .sidebar-foot { padding: 10px 6px; align-items: center; text-align: center; }
+  .app-shell.nav-compact .sb-stat-row { justify-content: center; font-size: 10px; }
+  .app-shell.nav-compact .sb-stat-row span { display: none; }
+  .app-shell.nav-compact .sb-stat-row:not(.sb-uptime-row) { display: none; }
+}
 
 /* Top Navbar */
 .main-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -787,6 +855,7 @@ dialog.glass-dialog::backdrop {
     background: rgba(0, 0, 0, 0.52);
   }
   .mobile-menu-btn { display: inline-flex; }
+  .rail-toggle-btn { display: none; }
 }
 
 @media (forced-colors: active) {
@@ -807,9 +876,12 @@ dialog.glass-dialog::backdrop {
   <div class="auth-card">
     <div class="auth-head">
       <div class="brand-mark">
-        <div class="brand-frame"><div class="brand-box">WN</div></div>
         <div>
-          <div class="brand-name">WireNet <span class="ver-badge">edge</span></div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <img class="brand-wordmark logo-for-light" src="/assets/logo-light.png" alt="WireNet">
+            <img class="brand-wordmark logo-for-dark" src="/assets/logo-dark.png" alt="WireNet">
+            <span class="ver-badge">edge</span>
+          </div>
           <div class="brand-sub">Kernel Ingress &amp; Node Fleet Manager</div>
         </div>
       </div>
@@ -864,35 +936,36 @@ dialog.glass-dialog::backdrop {
   <aside id="sidebar" class="sidebar">
     <div class="sidebar-brand">
       <div class="brand-mark">
-        <div class="brand-frame"><div class="brand-box">WN</div></div>
-        <div>
+        <div class="brand-frame"><div class="brand-box"><img class="brand-icon-img" src="/assets/icon.png" alt="WireNet"></div></div>
+        <div class="brand-text">
           <div class="brand-name">WireNet <span class="ver-badge">edge</span></div>
           <div class="brand-sub" id="sidebarOs">Linux Kernel</div>
         </div>
       </div>
+      <button type="button" id="sidebarInnerCollapse" class="btn btn-secondary btn-sm rail-toggle-btn" onclick="toggleSidebarCompact()" title="Switch to Icon View" aria-label="Collapse sidebar to icon view"><span data-ico="panelLeft"></span></button>
     </div>
 
     <nav class="sidebar-nav" id="sidebarNav" aria-label="Primary Navigation">
       <div class="nav-section">Operations</div>
-      <button type="button" class="nav-btn active" aria-current="page" data-tab="overview" data-sec="Operations" onclick="switchTab('overview')"><span class="nav-ico" data-ico="activity"></span><span class="nav-label">Overview</span></button>
-      <button type="button" class="nav-btn" data-tab="nodes" data-sec="Operations" onclick="switchTab('nodes')"><span class="nav-ico" data-ico="server"></span><span class="nav-label">Connected Nodes</span><span id="navNodeChip" class="nav-chip">0/0</span></button>
-      <button type="button" class="nav-btn" data-tab="ingress" data-sec="Operations" onclick="switchTab('ingress')"><span class="nav-ico" data-ico="shuffle"></span><span class="nav-label">Servers &amp; Mappings</span><span id="navMapChip" class="nav-chip">0</span></button>
-      <button type="button" class="nav-btn" data-tab="minecraft" data-sec="Operations" onclick="switchTab('minecraft')"><span class="nav-ico" data-ico="layers"></span><span class="nav-label">Minecraft &amp; RCON</span></button>
+      <button type="button" class="nav-btn active" aria-current="page" data-tab="overview" data-sec="Operations" title="Overview" onclick="switchTab('overview')"><span class="nav-ico" data-ico="activity"></span><span class="nav-label">Overview</span></button>
+      <button type="button" class="nav-btn" data-tab="nodes" data-sec="Operations" title="Connected Nodes" onclick="switchTab('nodes')"><span class="nav-ico" data-ico="server"></span><span class="nav-label">Connected Nodes</span><span id="navNodeChip" class="nav-chip">0/0</span></button>
+      <button type="button" class="nav-btn" data-tab="ingress" data-sec="Operations" title="Servers &amp; Mappings" onclick="switchTab('ingress')"><span class="nav-ico" data-ico="shuffle"></span><span class="nav-label">Servers &amp; Mappings</span><span id="navMapChip" class="nav-chip">0</span></button>
+      <button type="button" class="nav-btn" data-tab="minecraft" data-sec="Operations" title="Minecraft &amp; RCON" onclick="switchTab('minecraft')"><span class="nav-ico" data-ico="layers"></span><span class="nav-label">Minecraft &amp; RCON</span></button>
 
       <div class="nav-section">Protection &amp; Tuning</div>
-      <button type="button" class="nav-btn" data-tab="firewall" data-sec="Protection &amp; Tuning" onclick="switchTab('firewall')"><span class="nav-ico" data-ico="shield"></span><span class="nav-label">Shield &amp; Firewall</span></button>
-      <button type="button" class="nav-btn" data-tab="optimizer" data-sec="Protection &amp; Tuning" onclick="switchTab('optimizer')"><span class="nav-ico" data-ico="sliders"></span><span class="nav-label">Kernel Optimizer</span></button>
+      <button type="button" class="nav-btn" data-tab="firewall" data-sec="Protection &amp; Tuning" title="Shield &amp; Firewall" onclick="switchTab('firewall')"><span class="nav-ico" data-ico="shield"></span><span class="nav-label">Shield &amp; Firewall</span></button>
+      <button type="button" class="nav-btn" data-tab="optimizer" data-sec="Protection &amp; Tuning" title="Kernel Optimizer" onclick="switchTab('optimizer')"><span class="nav-ico" data-ico="sliders"></span><span class="nav-label">Kernel Optimizer</span></button>
 
       <div class="nav-section">Observability</div>
-      <button type="button" class="nav-btn" data-tab="logs" data-sec="Observability" onclick="switchTab('logs')"><span class="nav-ico" data-ico="filetext"></span><span class="nav-label">Logs &amp; Audit</span></button>
-      <button type="button" class="nav-btn" data-tab="console" data-sec="Observability" onclick="switchTab('console')"><span class="nav-ico" data-ico="terminal"></span><span class="nav-label">Diagnostics &amp; CLI</span></button>
-      <button type="button" class="nav-btn" data-tab="access" data-sec="Observability" onclick="switchTab('access')"><span class="nav-ico" data-ico="lock"></span><span class="nav-label">Security &amp; Access</span></button>
+      <button type="button" class="nav-btn" data-tab="logs" data-sec="Observability" title="Logs &amp; Audit" onclick="switchTab('logs')"><span class="nav-ico" data-ico="filetext"></span><span class="nav-label">Logs &amp; Audit</span></button>
+      <button type="button" class="nav-btn" data-tab="console" data-sec="Observability" title="Diagnostics &amp; CLI" onclick="switchTab('console')"><span class="nav-ico" data-ico="terminal"></span><span class="nav-label">Diagnostics &amp; CLI</span></button>
+      <button type="button" class="nav-btn" data-tab="access" data-sec="Observability" title="Security &amp; Access" onclick="switchTab('access')"><span class="nav-ico" data-ico="lock"></span><span class="nav-label">Security &amp; Access</span></button>
     </nav>
 
     <div class="sidebar-foot">
       <div class="sb-stat-row"><span>Stream:</span><strong id="streamStateLabel" style="color:var(--accent)">Connecting</strong></div>
       <div class="sb-stat-row"><span>Signed in:</span><strong id="sessionUserLabel">-</strong></div>
-      <div class="sb-stat-row"><span>Gateway uptime:</span><strong id="sidebarUptime">00:00:00</strong></div>
+      <div class="sb-stat-row sb-uptime-row"><span>Gateway uptime:</span><strong id="sidebarUptime">00:00:00</strong></div>
     </div>
   </aside>
 
@@ -900,6 +973,7 @@ dialog.glass-dialog::backdrop {
     <header class="topbar">
       <div class="topbar-left">
         <button type="button" class="btn btn-secondary btn-sm mobile-menu-btn" onclick="document.getElementById('sidebar').classList.toggle('open');document.getElementById('sidebarBackdrop').classList.toggle('open')">Menu</button>
+        <button type="button" id="sidebarCompactBtn" class="btn btn-secondary btn-sm rail-toggle-btn" onclick="toggleSidebarCompact()" title="Toggle Navbar Icon View" aria-label="Toggle navbar icon view" aria-pressed="false"><span data-ico="panelLeft"></span></button>
         <div class="nav-crumb">
           <span id="navSectionLabel">Operations</span>
           <span aria-hidden="true">/</span>
@@ -1875,7 +1949,8 @@ const ICONS = {
   terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
   lock: '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   refresh: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
-  logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>'
+  logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+  panelLeft: '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/>'
 };
 
 document.querySelectorAll('[data-ico]').forEach(el => {
@@ -2178,9 +2253,27 @@ async function logout() {
   await checkSession();
 }
 
+function applySidebarCompact(compact) {
+  const shell = document.getElementById('appShell');
+  const btn = document.getElementById('sidebarCompactBtn');
+  if (shell) shell.classList.toggle('nav-compact', !!compact);
+  if (btn) {
+    btn.setAttribute('aria-pressed', compact ? 'true' : 'false');
+    btn.title = compact ? 'Expand Full Sidebar' : 'Switch to Navbar Icon View';
+  }
+}
+
+function toggleSidebarCompact() {
+  const shell = document.getElementById('appShell');
+  const next = !(shell && shell.classList.contains('nav-compact'));
+  try { localStorage.setItem('wirenet_nav_compact', next ? '1' : '0'); } catch (_) {}
+  applySidebarCompact(next);
+}
+
 function enterWorkspace() {
   document.getElementById('authView').classList.add('hidden');
   document.getElementById('appShell').classList.remove('hidden');
+  applySidebarCompact((() => { try { return localStorage.getItem('wirenet_nav_compact') === '1'; } catch (_) { return false; } })());
   const sel = document.getElementById('streamCadenceSel');
   if (sel) sel.value = String(streamCadenceMs);
   refreshSnapshot();
@@ -2449,6 +2542,7 @@ function switchTab(tab) {
   setTextIfChanged('pageTitle', TAB_TITLES[tab] || 'Control Plane');
   document.getElementById('sidebar').classList.remove('open');
   document.getElementById('sidebarBackdrop')?.classList.remove('open');
+  document.querySelector('.main-col')?.scrollTo({ top: 0 });
   Object.keys(TAB_TITLES).forEach(k => {
     const sec = document.getElementById('tab-' + k);
     if (sec) sec.classList.toggle('hidden', k !== tab);
