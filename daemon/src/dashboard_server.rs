@@ -111,6 +111,30 @@ struct SlowHostCache {
 type McProbeKey = (String, u16, String);
 type McProbeEntry = (Instant, crate::protocol::minecraft::MinecraftStatus);
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PterodactylServerInfo {
+    pub uuid: String,
+    pub uuid_short: String,
+    pub name: String,
+    pub description: String,
+    pub owner_username: String,
+    pub owner_email: String,
+    pub owner_name: String,
+    pub egg_name: String,
+    pub node_name: String,
+    pub memory_mb: u64,
+    pub disk_mb: u64,
+    pub cpu_percent: u64,
+    pub status: String,
+}
+
+#[derive(Clone)]
+struct PteroPanelCache {
+    sampled_at: Instant,
+    available: bool,
+    servers: Vec<PterodactylServerInfo>,
+}
+
 struct CachedSnapshot {
     sampled_at: Instant,
     json: Arc<String>,
@@ -132,6 +156,7 @@ struct AppState {
     slow_host_cache: Arc<Mutex<SlowHostCache>>,
     snapshot_cache: Arc<Mutex<Option<CachedSnapshot>>>,
     mc_cache: Arc<Mutex<HashMap<McProbeKey, McProbeEntry>>>,
+    ptero_cache: Arc<Mutex<Option<PteroPanelCache>>>,
 }
 
 #[derive(Deserialize)]
@@ -267,12 +292,26 @@ struct SuggestPortQuery {
 struct AssignPortInput {
     node_id: String,
     container_name: String,
+    #[serde(default)]
+    server_name: Option<String>,
+    #[serde(default)]
+    owner_email: Option<String>,
+    #[serde(default)]
+    pterodactyl_uuid: Option<String>,
+    #[serde(default)]
+    container_image: Option<String>,
     backend_port: u16,
     protocol: String,
     public_ip: String,
     public_port: Option<u16>,
     mapping_id: Option<String>,
     customer_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct PteroServersQuery {
+    #[serde(default)]
+    refresh: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -471,6 +510,7 @@ fn create_app_state(
         slow_host_cache: Arc::new(Mutex::new(slow_host_cache)),
         snapshot_cache: Arc::new(Mutex::new(None)),
         mc_cache: Arc::new(Mutex::new(HashMap::new())),
+        ptero_cache: Arc::new(Mutex::new(None)),
     }
 }
 
@@ -533,6 +573,7 @@ fn router_from_state(app: AppState) -> Router {
         .route("/api/mappings/:id/delete", post(delete_mapping))
         .route("/api/ports/suggest", get(suggest_port_handler))
         .route("/api/ports/assign", post(assign_port_handler))
+        .route("/api/pterodactyl/servers", get(pterodactyl_servers_handler))
         .route("/api/bans", post(create_ban))
         .route("/api/bans/:id/delete", post(delete_ban))
         .route("/api/logs", get(logs_handler))
@@ -2396,6 +2437,231 @@ async fn suggest_port_handler(
     })))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PanelDbConfig {
+    host: String,
+    port: String,
+    database: String,
+    username: String,
+    password: String,
+}
+
+fn strip_dotenv_quotes(val: &str) -> &str {
+    let trimmed = val.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn parse_panel_dotenv(raw: &str) -> Option<PanelDbConfig> {
+    let mut connection = String::from("mysql");
+    let mut host = String::from("127.0.0.1");
+    let mut port = String::from("3306");
+    let mut database = String::new();
+    let mut username = String::new();
+    let mut password = String::new();
+
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = strip_dotenv_quotes(v).to_string();
+        match key {
+            "DB_CONNECTION" => connection = val,
+            "DB_HOST" => host = val,
+            "DB_PORT" => port = val,
+            "DB_DATABASE" => database = val,
+            "DB_USERNAME" => username = val,
+            "DB_PASSWORD" => password = val,
+            _ => {}
+        }
+    }
+
+    if !matches!(
+        connection.to_ascii_lowercase().as_str(),
+        "mysql" | "mariadb"
+    ) || database.is_empty()
+        || username.is_empty()
+    {
+        return None;
+    }
+    if host.is_empty() {
+        host = String::from("127.0.0.1");
+    }
+    if port.is_empty() {
+        port = String::from("3306");
+    }
+    Some(PanelDbConfig {
+        host,
+        port,
+        database,
+        username,
+        password,
+    })
+}
+
+fn parse_panel_tsv_rows(raw: &str) -> Vec<PterodactylServerInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 13 {
+            continue;
+        }
+        out.push(PterodactylServerInfo {
+            uuid: cols[0].trim().to_ascii_lowercase(),
+            uuid_short: cols[1].trim().to_string(),
+            name: cols[2].trim().to_string(),
+            description: cols[3].trim().to_string(),
+            owner_username: cols[4].trim().to_string(),
+            owner_email: cols[5].trim().to_string(),
+            owner_name: cols[6].trim().to_string(),
+            egg_name: cols[7].trim().to_string(),
+            node_name: cols[8].trim().to_string(),
+            memory_mb: cols[9].trim().parse::<u64>().unwrap_or(0),
+            disk_mb: cols[10].trim().parse::<u64>().unwrap_or(0),
+            cpu_percent: cols[11].trim().parse::<u64>().unwrap_or(0),
+            status: cols[12].trim().to_string(),
+        });
+    }
+    out
+}
+
+fn query_local_panel_db_blocking() -> (bool, Vec<PterodactylServerInfo>) {
+    let env_path = std::env::var("WIRENET_PTERODACTYL_ENV")
+        .unwrap_or_else(|_| "/var/www/pterodactyl/.env".to_string());
+    let Ok(dotenv) = std::fs::read_to_string(&env_path) else {
+        return (false, Vec::new());
+    };
+    let Some(cfg) = parse_panel_dotenv(&dotenv) else {
+        return (false, Vec::new());
+    };
+    let db_bin = ["mariadb", "mysql"]
+        .into_iter()
+        .map(resolve_bin)
+        .find(|p| p.is_file());
+    let Some(db_bin) = db_bin else {
+        return (false, Vec::new());
+    };
+
+    const PANEL_SQL: &str = "SELECT \
+        LOWER(s.uuid), \
+        COALESCE(s.uuidShort, ''), \
+        REPLACE(REPLACE(COALESCE(s.name, ''), '\t', ' '), '\n', ' '), \
+        REPLACE(REPLACE(COALESCE(s.description, ''), '\t', ' '), '\n', ' '), \
+        REPLACE(REPLACE(COALESCE(u.username, ''), '\t', ' '), '\n', ' '), \
+        REPLACE(REPLACE(COALESCE(u.email, ''), '\t', ' '), '\n', ' '), \
+        TRIM(REPLACE(REPLACE(CONCAT(COALESCE(u.name_first, ''), ' ', COALESCE(u.name_last, '')), '\t', ' '), '\n', ' ')), \
+        REPLACE(REPLACE(COALESCE(e.name, ''), '\t', ' '), '\n', ' '), \
+        REPLACE(REPLACE(COALESCE(n.name, ''), '\t', ' '), '\n', ' '), \
+        COALESCE(s.memory, 0), \
+        COALESCE(s.disk, 0), \
+        COALESCE(s.cpu, 0), \
+        COALESCE(s.status, 'ready') \
+        FROM servers s \
+        LEFT JOIN users u ON s.owner_id = u.id \
+        LEFT JOIN eggs e ON s.egg_id = e.id \
+        LEFT JOIN nodes n ON s.node_id = n.id;";
+
+    let out = Command::new(&db_bin)
+        .env("MYSQL_PWD", &cfg.password)
+        .args([
+            "--connect-timeout=2",
+            "-h",
+            &cfg.host,
+            "-P",
+            &cfg.port,
+            "-u",
+            &cfg.username,
+            "-D",
+            &cfg.database,
+            "-N",
+            "-B",
+            "-e",
+            PANEL_SQL,
+        ])
+        .output();
+    let Ok(out) = out else {
+        return (false, Vec::new());
+    };
+    if !out.status.success() {
+        return (false, Vec::new());
+    }
+    let servers = parse_panel_tsv_rows(&String::from_utf8_lossy(&out.stdout));
+    (true, servers)
+}
+
+async fn get_pterodactyl_servers(
+    app: &AppState,
+    force_refresh: bool,
+) -> (bool, Vec<PterodactylServerInfo>) {
+    if !force_refresh {
+        let guard = app.ptero_cache.lock().await;
+        if let Some(cached) = guard.as_ref() {
+            if cached.sampled_at.elapsed() < Duration::from_secs(15) {
+                return (cached.available, cached.servers.clone());
+            }
+        }
+    }
+
+    let (available, servers) = tokio::task::spawn_blocking(query_local_panel_db_blocking)
+        .await
+        .unwrap_or((false, Vec::new()));
+
+    if available && !servers.is_empty() {
+        let sync_entries: Vec<(String, String, String, String)> = servers
+            .iter()
+            .map(|s| {
+                (
+                    s.uuid.clone(),
+                    s.name.clone(),
+                    s.owner_email.clone(),
+                    s.owner_username.clone(),
+                )
+            })
+            .collect();
+        if let Ok(updated) = app.store.sync_pterodactyl_metadata(&sync_entries) {
+            if updated > 0 {
+                *app.snapshot_cache.lock().await = None;
+            }
+        }
+    }
+
+    let mut guard = app.ptero_cache.lock().await;
+    *guard = Some(PteroPanelCache {
+        sampled_at: Instant::now(),
+        available,
+        servers: servers.clone(),
+    });
+    (available, servers)
+}
+
+async fn pterodactyl_servers_handler(
+    headers: HeaderMap,
+    Query(query): Query<PteroServersQuery>,
+    State(app): State<AppState>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let _ = authorize_request(&headers, &app, false).await?;
+    let force_refresh = query.refresh.unwrap_or(0) == 1;
+    let (available, servers) = get_pterodactyl_servers(&app, force_refresh).await;
+    Ok(Json(serde_json::json!({
+        "available": available,
+        "servers": servers,
+    })))
+}
+
 async fn assign_port_handler(
     headers: HeaderMap,
     State(app): State<AppState>,
@@ -2404,7 +2670,13 @@ async fn assign_port_handler(
     let actor = authorize_request(&headers, &app, true).await?;
     let state = app.store.state().map_err(ApiError::from)?;
     let proto = input.protocol.trim().to_ascii_lowercase();
-    let ptero_key = input.container_name.trim().to_string();
+    let ptero_key = input
+        .pterodactyl_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| input.container_name.trim())
+        .to_string();
     if ptero_key.is_empty() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -2412,37 +2684,102 @@ async fn assign_port_handler(
         ));
     }
 
-    let server_id = if let Some(existing_srv) = state
-        .servers
+    let (_, panel_servers) = get_pterodactyl_servers(&app, false).await;
+    let panel_match = panel_servers
         .iter()
-        .find(|s| s.node_id == input.node_id && s.pterodactyl_id == ptero_key)
-    {
-        existing_srv.id.clone()
-    } else {
-        let mut idx = state.servers.len() + 1;
-        let short: String = ptero_key
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .take(10)
-            .collect();
-        let mut candidate = format!("srv-{}-{short}", input.node_id);
-        while state.servers.iter().any(|s| s.id == candidate) {
-            idx += 1;
-            candidate = format!("srv-{}-{idx}", input.node_id);
-        }
-        app.store
-            .add_server(
-                ServerInput {
-                    id: candidate.clone(),
-                    node_id: input.node_id.clone(),
-                    customer_id: input.customer_id.unwrap_or_else(|| "auto".to_string()),
-                    pterodactyl_id: ptero_key.clone(),
-                },
-                &actor.label(),
-            )
-            .map_err(ApiError::from)?;
-        candidate
-    };
+        .find(|s| s.uuid.eq_ignore_ascii_case(&ptero_key));
+
+    let resolved_display_name = panel_match
+        .map(|p| p.name.trim())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            input
+                .server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case(&ptero_key))
+        })
+        .unwrap_or_else(|| {
+            let fallback = input
+                .server_name
+                .as_deref()
+                .unwrap_or(&input.container_name)
+                .trim();
+            if fallback.eq_ignore_ascii_case(&ptero_key) && ptero_key.len() == 36 {
+                ""
+            } else {
+                fallback
+            }
+        })
+        .to_string();
+    let resolved_owner_email = input
+        .owner_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            panel_match
+                .map(|p| p.owner_email.trim())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+    let resolved_customer_id = input
+        .customer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "auto")
+        .or_else(|| {
+            panel_match
+                .map(|p| p.owner_username.trim())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or("auto")
+        .to_string();
+
+    let server_id =
+        if let Some(existing_srv) = state.servers.iter().find(|s| {
+            s.node_id == input.node_id && s.pterodactyl_id.eq_ignore_ascii_case(&ptero_key)
+        }) {
+            if !resolved_display_name.is_empty()
+                || !resolved_owner_email.is_empty()
+                || resolved_customer_id != "auto"
+            {
+                let _ = app.store.sync_pterodactyl_metadata(&[(
+                    ptero_key.clone(),
+                    resolved_display_name.clone(),
+                    resolved_owner_email.clone(),
+                    resolved_customer_id.clone(),
+                )]);
+            }
+            existing_srv.id.clone()
+        } else {
+            let mut idx = state.servers.len() + 1;
+            let short: String = ptero_key
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(10)
+                .collect();
+            let mut candidate = format!("srv-{}-{short}", input.node_id);
+            while state.servers.iter().any(|s| s.id == candidate) {
+                idx += 1;
+                candidate = format!("srv-{}-{idx}", input.node_id);
+            }
+            app.store
+                .add_server(
+                    ServerInput {
+                        id: candidate.clone(),
+                        node_id: input.node_id.clone(),
+                        customer_id: resolved_customer_id.clone(),
+                        pterodactyl_id: ptero_key.clone(),
+                        display_name: resolved_display_name.clone(),
+                        owner_email: resolved_owner_email.clone(),
+                    },
+                    &actor.label(),
+                )
+                .map_err(ApiError::from)?;
+            candidate
+        };
 
     let public_port = match input.public_port.filter(|&p| p > 0) {
         Some(p) => p,
@@ -2476,12 +2813,18 @@ async fn assign_port_handler(
         .map_err(ApiError::from)?;
 
     let (reconciled, detail) = try_reconcile(&app).await;
+    let detected_image = input
+        .container_image
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown image");
     log_event(
         &app,
         "INFO",
         "CONTROLLER",
         &format!(
-            "Auto-assigned {map_id}: {}:{} -> {} ({}:{}/{proto})",
+            "Auto-assigned {map_id}: {}:{} -> {} ({}:{}/{proto}; image={detected_image})",
             input.public_ip.trim(),
             public_port,
             server_id,
@@ -4502,6 +4845,53 @@ mod tests {
             "missing initial snapshot frame: {sse}"
         );
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_pterodactyl_parsing_and_endpoint() {
+        let dotenv = "# comment\nDB_CONNECTION=mysql\nDB_HOST=\"127.0.0.1\"\nDB_PORT=3306\nDB_DATABASE='panel'\nDB_USERNAME=pterodactyl\nDB_PASSWORD=\"s3cr3t!\"\n";
+        let cfg = parse_panel_dotenv(dotenv).expect("should parse valid panel .env");
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.port, "3306");
+        assert_eq!(cfg.database, "panel");
+        assert_eq!(cfg.username, "pterodactyl");
+        assert_eq!(cfg.password, "s3cr3t!");
+        assert!(
+            parse_panel_dotenv("DB_CONNECTION=sqlite\nDB_DATABASE=x\nDB_USERNAME=u\n").is_none()
+        );
+
+        let tsv = "1FD3CEE9-3BBD-4BD9-A4D9-B22A125B4524\t1fd3cee9\tWireNet-MC-India\tGateway Test\tadmin\tadmin@wirenet.local\tWireNet Admin\tPaper\tAWS-Node-1\t1536\t10240\t200\tready\n";
+        let parsed = parse_panel_tsv_rows(tsv);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].uuid, "1fd3cee9-3bbd-4bd9-a4d9-b22a125b4524");
+        assert_eq!(parsed[0].name, "WireNet-MC-India");
+        assert_eq!(parsed[0].owner_email, "admin@wirenet.local");
+        assert_eq!(parsed[0].owner_username, "admin");
+        assert_eq!(parsed[0].egg_name, "Paper");
+        assert_eq!(parsed[0].memory_mb, 1536);
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let token = "d".repeat(64);
+        let app = build_router(
+            store,
+            PathBuf::from(":memory:"),
+            PathBuf::from("/nonexistent/wg0.conf"),
+            token.clone(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let unauth = raw_http(addr, "GET", "/api/pterodactyl/servers", &[], None).await;
+        assert!(unauth.starts_with("HTTP/1.1 401"));
+
+        let auth_hdr = format!("Authorization: Bearer {token}");
+        let ok_resp = raw_http(addr, "GET", "/api/pterodactyl/servers", &[&auth_hdr], None).await;
+        assert!(ok_resp.starts_with("HTTP/1.1 200"));
+        assert!(ok_resp.contains("\"servers\":"));
         srv.abort();
     }
 

@@ -27,6 +27,10 @@ pub struct ServerInput {
     pub node_id: String,
     pub customer_id: String,
     pub pterodactyl_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub owner_email: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -60,6 +64,10 @@ pub struct ServerUpdateInput {
     pub node_id: String,
     pub customer_id: String,
     pub pterodactyl_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub owner_email: String,
     pub state: String,
 }
 
@@ -134,6 +142,8 @@ pub struct Server {
     pub node_id: String,
     pub customer_id: String,
     pub pterodactyl_id: String,
+    pub display_name: String,
+    pub owner_email: String,
     pub state: String,
     pub created_at: i64,
 }
@@ -359,6 +369,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS servers (
                  id TEXT PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes(id),
                  customer_id TEXT NOT NULL, pterodactyl_id TEXT NOT NULL UNIQUE,
+                 display_name TEXT NOT NULL DEFAULT '', owner_email TEXT NOT NULL DEFAULT '',
                  state TEXT NOT NULL, created_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS mappings (
@@ -396,19 +407,24 @@ impl Store {
                  created_at INTEGER NOT NULL, finished_at INTEGER
              );",
         )?;
-        let has_metrics_col: bool = {
-            let mut stmt = connection.prepare("PRAGMA table_info(node_heartbeats)")?;
-            let cols: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            cols.iter().any(|c| c == "metrics_json")
-        };
-        if !has_metrics_col {
-            connection.execute(
-                "ALTER TABLE node_heartbeats ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '{}'",
-                [],
-            )?;
-        }
+        ensure_column(
+            &connection,
+            "node_heartbeats",
+            "metrics_json",
+            "ALTER TABLE node_heartbeats ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '{}'",
+        )?;
+        ensure_column(
+            &connection,
+            "servers",
+            "display_name",
+            "ALTER TABLE servers ADD COLUMN display_name TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column(
+            &connection,
+            "servers",
+            "owner_email",
+            "ALTER TABLE servers ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''",
+        )?;
         Ok(Self(Arc::new(Mutex::new(connection))))
     }
 
@@ -547,11 +563,13 @@ impl Store {
         if input.customer_id.trim().is_empty() || input.pterodactyl_id.trim().is_empty() {
             bail!("customer_id and pterodactyl_id are required");
         }
+        let display_name = normalize_server_display_name(&input.display_name)?;
+        let owner_email = normalize_owner_email(&input.owner_email)?;
         let now = now();
         let db = self.db()?;
         db.execute(
-            "INSERT INTO servers (id,node_id,customer_id,pterodactyl_id,state,created_at) VALUES (?1,?2,?3,?4,'active',?5)",
-            params![input.id, input.node_id, input.customer_id.trim(), input.pterodactyl_id.trim(), now],
+            "INSERT INTO servers (id,node_id,customer_id,pterodactyl_id,display_name,owner_email,state,created_at) VALUES (?1,?2,?3,?4,?5,?6,'active',?7)",
+            params![input.id, input.node_id, input.customer_id.trim(), input.pterodactyl_id.trim(), display_name, owner_email, now],
         )?;
         audit(
             &db,
@@ -569,6 +587,8 @@ impl Store {
         if input.customer_id.trim().is_empty() || input.pterodactyl_id.trim().is_empty() {
             bail!("customer_id and pterodactyl_id are required");
         }
+        let display_name = normalize_server_display_name(&input.display_name)?;
+        let owner_email = normalize_owner_email(&input.owner_email)?;
         let state = match input.state.trim().to_ascii_lowercase().as_str() {
             "active" => "active",
             "suspended" => "suspended",
@@ -577,11 +597,13 @@ impl Store {
         let now = now();
         let db = self.db()?;
         if db.execute(
-            "UPDATE servers SET node_id=?1, customer_id=?2, pterodactyl_id=?3, state=?4 WHERE id=?5",
+            "UPDATE servers SET node_id=?1, customer_id=?2, pterodactyl_id=?3, display_name=?4, owner_email=?5, state=?6 WHERE id=?7",
             params![
                 input.node_id.trim(),
                 input.customer_id.trim(),
                 input.pterodactyl_id.trim(),
+                display_name,
+                owner_email,
                 state,
                 id
             ],
@@ -1193,7 +1215,82 @@ impl Store {
                metrics_json=CASE WHEN excluded.metrics_json='{}' THEN node_heartbeats.metrics_json ELSE excluded.metrics_json END",
             params![node_id, virtual_ip, ports_json, now, metrics_json],
         )?;
+        for port in ports {
+            let Some(pterodactyl_id) = port
+                .pterodactyl_uuid
+                .as_deref()
+                .or(port.server_name.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let Some(display_name) = port
+                .server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case(pterodactyl_id))
+                .and_then(|value| normalize_server_display_name(value).ok())
+            else {
+                continue;
+            };
+            // Detection fills missing/UUID-only names without overwriting operator edits.
+            db.execute(
+                "UPDATE servers SET display_name=?1
+                 WHERE node_id=?2 AND LOWER(pterodactyl_id)=LOWER(?3)
+                   AND (display_name='' OR LOWER(display_name)=LOWER(pterodactyl_id))",
+                params![display_name, node_id, pterodactyl_id],
+            )?;
+        }
         Ok(())
+    }
+
+    /// Backfills missing display_name, owner_email, and auto customer_id from Panel metadata.
+    pub fn sync_pterodactyl_metadata(
+        &self,
+        entries: &[(String, String, String, String)],
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let mut updated = 0usize;
+        for (uuid, raw_name, raw_email, raw_user) in entries {
+            let uuid = uuid.trim();
+            if uuid.is_empty() {
+                continue;
+            }
+            if let Ok(name) = normalize_server_display_name(raw_name) {
+                if !name.is_empty() && !name.eq_ignore_ascii_case(uuid) {
+                    updated += tx.execute(
+                        "UPDATE servers SET display_name=?1
+                         WHERE LOWER(pterodactyl_id)=LOWER(?2)
+                           AND (display_name='' OR LOWER(display_name)=LOWER(pterodactyl_id))",
+                        params![name, uuid],
+                    )?;
+                }
+            }
+            if let Ok(email) = normalize_owner_email(raw_email) {
+                if !email.is_empty() {
+                    updated += tx.execute(
+                        "UPDATE servers SET owner_email=?1
+                         WHERE LOWER(pterodactyl_id)=LOWER(?2) AND owner_email=''",
+                        params![email, uuid],
+                    )?;
+                }
+            }
+            let user = raw_user.trim();
+            if !user.is_empty() && user.len() <= 128 && !user.chars().any(char::is_control) {
+                updated += tx.execute(
+                    "UPDATE servers SET customer_id=?1
+                     WHERE LOWER(pterodactyl_id)=LOWER(?2) AND customer_id='auto'",
+                    params![user, uuid],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn enqueue_node_command(
@@ -1485,7 +1582,7 @@ fn query_node_heartbeats(db: &Connection, now: i64) -> Result<Vec<NodeHeartbeat>
 
 fn query_servers(db: &Connection) -> Result<Vec<Server>> {
     let mut s = db.prepare(
-        "SELECT id,node_id,customer_id,pterodactyl_id,state,created_at FROM servers ORDER BY id",
+        "SELECT id,node_id,customer_id,pterodactyl_id,display_name,owner_email,state,created_at FROM servers ORDER BY id",
     )?;
     let res = s
         .query_map([], |r| {
@@ -1494,8 +1591,10 @@ fn query_servers(db: &Connection) -> Result<Vec<Server>> {
                 node_id: r.get(1)?,
                 customer_id: r.get(2)?,
                 pterodactyl_id: r.get(3)?,
-                state: r.get(4)?,
-                created_at: r.get(5)?,
+                display_name: r.get(4)?,
+                owner_email: r.get(5)?,
+                state: r.get(6)?,
+                created_at: r.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1632,6 +1731,47 @@ fn normalize_protocol(value: &str) -> Result<&'static str> {
     }
 }
 
+fn ensure_column(connection: &Connection, table: &str, col: &str, alter_sql: &str) -> Result<()> {
+    let exists: bool = {
+        let mut stmt = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        cols.iter().any(|c| c == col)
+    };
+    if !exists {
+        connection.execute(alter_sql, [])?;
+    }
+    Ok(())
+}
+
+fn normalize_server_display_name(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.len() > 160 {
+        bail!("server display name must be at most 160 characters");
+    }
+    if value.chars().any(char::is_control) {
+        bail!("server display name must not contain control characters");
+    }
+    Ok(value.to_string())
+}
+
+fn normalize_owner_email(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    if value.len() > 254
+        || value.chars().any(char::is_whitespace)
+        || value.matches('@').count() != 1
+        || value.starts_with('@')
+        || value.ends_with('@')
+    {
+        bail!("owner_email must be a valid email address when provided");
+    }
+    Ok(value.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1661,6 +1801,8 @@ mod tests {
                     node_id: "node-1".into(),
                     customer_id: "c".into(),
                     pterodactyl_id: "p".into(),
+                    display_name: "Test server".into(),
+                    owner_email: "owner@example.test".into(),
                 },
                 "test",
             )
@@ -1683,6 +1825,96 @@ mod tests {
                 "test"
             )
             .is_err());
+    }
+
+    #[test]
+    fn detected_pterodactyl_details_fill_an_unnamed_managed_server() {
+        let store = create_test_store();
+        store
+            .add_node(
+                NodeInput {
+                    id: "node-1".into(),
+                    name: "Node".into(),
+                    tunnel_ip: "10.100.0.2".into(),
+                    public_key: "x".repeat(44),
+                },
+                "test",
+            )
+            .unwrap();
+        store
+            .add_server(
+                ServerInput {
+                    id: "srv-1".into(),
+                    node_id: "node-1".into(),
+                    customer_id: "cust-1".into(),
+                    pterodactyl_id: "ptero-uuid-1".into(),
+                    display_name: String::new(),
+                    owner_email: String::new(),
+                },
+                "test",
+            )
+            .unwrap();
+
+        store
+            .record_node_heartbeat(
+                "node-1",
+                "10.100.0.2",
+                &[PortMapping {
+                    port: 25565,
+                    protocol: crate::protocol::ProtocolType::Tcp,
+                    container_ip: Some("172.18.0.5".into()),
+                    container_port: 25565,
+                    server_name: Some("Alex's Survival".into()),
+                    pterodactyl_uuid: Some("ptero-uuid-1".into()),
+                    container_image: Some("ghcr.io/pterodactyl/yolks:java_21".into()),
+                }],
+            )
+            .unwrap();
+
+        let state = store.state().unwrap();
+        assert_eq!(state.servers[0].display_name, "Alex's Survival");
+        assert!(state.servers[0].owner_email.is_empty());
+
+        // Panel backfill fills owner_email and keeps operator-edited display_name intact
+        store
+            .add_server(
+                ServerInput {
+                    id: "srv-2".into(),
+                    node_id: "node-1".into(),
+                    customer_id: "auto".into(),
+                    pterodactyl_id: "1fd3cee9-3bbd-4bd9-a4d9-b22a125b4524".into(),
+                    display_name: "1fd3cee9-3bbd-4bd9-a4d9-b22a125b4524".into(),
+                    owner_email: String::new(),
+                },
+                "test",
+            )
+            .unwrap();
+        let changed = store
+            .sync_pterodactyl_metadata(&[
+                (
+                    "ptero-uuid-1".into(),
+                    "Should Not Overwrite".into(),
+                    "alex@example.test".into(),
+                    "alex".into(),
+                ),
+                (
+                    "1FD3CEE9-3BBD-4BD9-A4D9-B22A125B4524".into(),
+                    "WireNet-MC-India".into(),
+                    "admin@wirenet.local".into(),
+                    "admin".into(),
+                ),
+            ])
+            .unwrap();
+        assert!(changed >= 3);
+        let state = store.state().unwrap();
+        let s1 = state.servers.iter().find(|s| s.id == "srv-1").unwrap();
+        let s2 = state.servers.iter().find(|s| s.id == "srv-2").unwrap();
+        assert_eq!(s1.display_name, "Alex's Survival");
+        assert_eq!(s1.owner_email, "alex@example.test");
+        assert_eq!(s1.customer_id, "cust-1");
+        assert_eq!(s2.display_name, "WireNet-MC-India");
+        assert_eq!(s2.owner_email, "admin@wirenet.local");
+        assert_eq!(s2.customer_id, "admin");
     }
 
     #[test]
@@ -1720,6 +1952,8 @@ mod tests {
                     node_id: "node-primary".into(),
                     customer_id: "cust-123".into(),
                     pterodactyl_id: "uuid-456".into(),
+                    display_name: "Survival".into(),
+                    owner_email: "owner@example.test".into(),
                 },
                 "admin",
             )
@@ -1785,6 +2019,7 @@ mod tests {
                     container_ip: Some("172.18.0.5".into()),
                     container_port: 25565,
                     server_name: Some("mc-1".into()),
+                    ..Default::default()
                 }],
             )
             .unwrap();
@@ -1834,6 +2069,8 @@ mod tests {
                     node_id: "n1".into(),
                     customer_id: "c1".into(),
                     pterodactyl_id: "uuid-1".into(),
+                    display_name: String::new(),
+                    owner_email: String::new(),
                 },
                 "admin",
             )
@@ -1845,6 +2082,8 @@ mod tests {
                     node_id: "n2".into(),
                     customer_id: "c1".into(),
                     pterodactyl_id: "uuid-2".into(),
+                    display_name: String::new(),
+                    owner_email: String::new(),
                 },
                 "admin",
             )

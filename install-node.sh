@@ -69,18 +69,40 @@ if ! modinfo wireguard >/dev/null 2>&1 && [[ ! -d /sys/module/wireguard ]]; then
   apt-get install -y -qq wireguard || true
 fi
 
-echo "[2/4] Configuring Rust toolchain..."
-if [[ -f "$HOME/.cargo/env" ]]; then
-  # shellcheck disable=SC1091
-  . "$HOME/.cargo/env"
-fi
-export PATH="$HOME/.cargo/bin:$PATH"
+configure_rust_toolchain() {
+  if [[ -f "$HOME/.cargo/env" ]]; then
+    # shellcheck disable=SC1091
+    . "$HOME/.cargo/env"
+  fi
+  export PATH="$HOME/.cargo/bin:$PATH"
 
-if ! command -v cargo >/dev/null 2>&1; then
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+  if command -v cargo >/dev/null 2>&1; then
+    echo "    Using $(cargo --version)"
+    return
+  fi
+
+  if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+    echo "    Completing existing rustup installation (stable, minimal profile)..."
+    "$HOME/.cargo/bin/rustup" toolchain install stable --profile minimal
+    "$HOME/.cargo/bin/rustup" default stable
+  else
+    echo "    Downloading Rust stable (this can take a few minutes; progress is shown below)..."
+    curl --fail --location --retry 3 --connect-timeout 20 --max-time 600 --progress-bar \
+      https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+  fi
+
   # shellcheck disable=SC1091
   . "$HOME/.cargo/env"
-fi
+  export PATH="$HOME/.cargo/bin:$PATH"
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo -e "${RED}[-] Rust setup did not provide cargo. Check outbound HTTPS access to sh.rustup.rs and run the installer again.${NC}" >&2
+    exit 1
+  fi
+  echo "    Ready: $(cargo --version)"
+}
+
+echo "[2/4] Configuring Rust toolchain..."
+configure_rust_toolchain
 
 echo "[3/4] Building lightweight wirenet-node binary..."
 BUILD_TMP=""
@@ -88,12 +110,19 @@ if [[ -n "$LOCAL_DIR" ]]; then
   SRC_DIR="$LOCAL_DIR"
 else
   BUILD_TMP="$(mktemp -d /tmp/wirenet_node_build.XXXXXX)"
-  git clone --depth 1 https://github.com/UG88/wirenet.git "$BUILD_TMP"
+  echo "    Fetching the current main branch from GitHub..."
+  GIT_TERMINAL_PROMPT=0 timeout 300 git clone --depth 1 --branch main https://github.com/UG88/wirenet.git "$BUILD_TMP"
   SRC_DIR="$BUILD_TMP"
 fi
 
+if [[ -d "$SRC_DIR/.git" ]]; then
+  echo "    Source revision: $(git -C "$SRC_DIR" rev-parse --short HEAD)"
+else
+  echo "    Building from local source: $SRC_DIR"
+fi
+
 cd "$SRC_DIR/daemon"
-cargo build --release --bin wirenet-node
+cargo build --locked --release --bin wirenet-node
 
 echo "[4/4] Installing binary to /usr/local/bin/wirenet-node..."
 install -m 0755 "$SRC_DIR/daemon/target/release/wirenet-node" /usr/local/bin/wirenet-node

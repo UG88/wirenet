@@ -189,6 +189,12 @@ enum ControllerCommands {
         customer_id: String,
         #[arg(long)]
         pterodactyl_id: String,
+        /// Friendly name shown in the dashboard (optional)
+        #[arg(long, default_value = "")]
+        display_name: String,
+        /// Optional customer contact email shown in the dashboard
+        #[arg(long, default_value = "")]
+        owner_email: String,
     },
     AddMapping {
         #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
@@ -689,6 +695,8 @@ async fn main() -> Result<()> {
                 node_id,
                 customer_id,
                 pterodactyl_id,
+                display_name,
+                owner_email,
             } => {
                 let store = controller::Store::open(&database)?;
                 store.add_server(
@@ -697,6 +705,8 @@ async fn main() -> Result<()> {
                         node_id,
                         customer_id,
                         pterodactyl_id,
+                        display_name,
+                        owner_email,
                     },
                     "cli",
                 )?;

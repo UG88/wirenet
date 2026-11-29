@@ -56,7 +56,7 @@ impl DockerWatcher {
             let container_id = parts[0];
             let ports_str = parts[1];
             let name = parts.get(2).map(|&n| n.to_string());
-            let container_ip = inspect_container_ipv4(container_id);
+            let meta = inspect_container_metadata(container_id);
 
             for port_part in ports_str.split(',') {
                 let trimmed = port_part.trim();
@@ -93,9 +93,15 @@ impl DockerWatcher {
                     mappings.push(PortMapping {
                         port: host_port,
                         protocol: proto,
-                        container_ip: container_ip.clone(),
+                        container_ip: meta.ip.clone(),
                         container_port: priv_port,
                         server_name: name.clone(),
+                        pterodactyl_uuid: meta.pterodactyl_uuid.clone().or_else(|| {
+                            name.as_deref()
+                                .filter(|n| looks_like_uuid(n))
+                                .map(str::to_string)
+                        }),
+                        container_image: meta.image.clone(),
                     });
                 }
             }
@@ -157,6 +163,18 @@ impl DockerWatcher {
                         })
                     });
 
+                let image = c["Image"].as_str().map(|s| s.to_string());
+                let is_ptero_label = c["Labels"]["Service"]
+                    .as_str()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("Pterodactyl"))
+                    || c["Labels"]["ContainerType"]
+                        .as_str()
+                        .is_some_and(|v| v == "server_process");
+                let pterodactyl_uuid = name
+                    .as_deref()
+                    .filter(|n| is_ptero_label || looks_like_uuid(n))
+                    .map(str::to_string);
+
                 if let Some(ports) = c["Ports"].as_array() {
                     for p in ports {
                         let public_port = p["PublicPort"].as_u64().unwrap_or(0) as u16;
@@ -177,6 +195,8 @@ impl DockerWatcher {
                                 container_ip: container_ip.clone(),
                                 container_port: private_port,
                                 server_name: name.clone(),
+                                pterodactyl_uuid: pterodactyl_uuid.clone(),
+                                container_image: image.clone(),
                             });
                         }
                     }
@@ -214,6 +234,7 @@ impl DockerWatcher {
                                     container_ip: Some(target_ip),
                                     container_port: port,
                                     server_name: Some(format!("Host Game Service (:{port})")),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -244,6 +265,7 @@ impl DockerWatcher {
                                     container_ip: Some(target_ip),
                                     container_port: port,
                                     server_name: Some(format!("Host Game Service (:{port})")),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -255,25 +277,75 @@ impl DockerWatcher {
     }
 }
 
-fn inspect_container_ipv4(container_id: &str) -> Option<String> {
-    let docker_bin = resolve_bin("docker");
-    let out = Command::new(docker_bin)
-        .args([
-            "inspect",
-            container_id,
-            "--format",
-            "{{range .NetworkSettings.Networks}}{{.IPAddress}}\n{{end}}",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+/// Metadata extracted from `docker inspect` for a single container.
+struct ContainerMeta {
+    ip: Option<String>,
+    pterodactyl_uuid: Option<String>,
+    image: Option<String>,
+}
+
+fn looks_like_uuid(s: &str) -> bool {
+    let bytes = s.trim().as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+fn parse_inspect_metadata(raw: &str) -> ContainerMeta {
+    let parts: Vec<&str> = raw.splitn(3, '\t').collect();
+    let ip = parts
+        .first()
+        .and_then(|s| s.split_whitespace().find(|l| validate_ipv4(l).is_ok()))
+        .map(str::to_string);
+    let image = parts
+        .get(1)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // Extract P_SERVER_UUID from env vars
+    let pterodactyl_uuid = parts.get(2).and_then(|envs| {
+        envs.lines()
+            .find_map(|line| {
+                line.strip_prefix("P_SERVER_UUID=")
+                    .map(|v| v.trim().to_string())
+            })
+            .filter(|v| !v.is_empty())
+    });
+    ContainerMeta {
+        ip,
+        pterodactyl_uuid,
+        image,
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|line| validate_ipv4(line).is_ok())
-        .map(str::to_string)
+}
+
+fn inspect_container_metadata(container_id: &str) -> ContainerMeta {
+    let docker_bin = resolve_bin("docker");
+    // Single inspect call: whitespace-separated IPs | Image | Env vars (one per line)
+    let format_str =
+        "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}\t{{.Config.Image}}\t{{range .Config.Env}}{{.}}\n{{end}}";
+    let out = Command::new(docker_bin)
+        .args(["inspect", container_id, "--format", format_str])
+        .output();
+    let Ok(out) = out else {
+        return ContainerMeta {
+            ip: None,
+            pterodactyl_uuid: None,
+            image: None,
+        };
+    };
+    if !out.status.success() {
+        return ContainerMeta {
+            ip: None,
+            pterodactyl_uuid: None,
+            image: None,
+        };
+    }
+    parse_inspect_metadata(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -363,5 +435,22 @@ mod tests {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n0\r\n\r\n";
         let body = decode_http_response_body(raw).unwrap();
         assert_eq!(body, b"[]");
+    }
+
+    #[test]
+    fn test_parse_inspect_metadata_and_uuid() {
+        let raw = "172.18.0.2 172.19.0.5 \tghcr.io/pterodactyl/yolks:java_21\tSERVER_MEMORY=2048\nP_SERVER_UUID=1fd3cee9-3bbd-4bd9-a4d9-b22a125b4524\n";
+        let meta = parse_inspect_metadata(raw);
+        assert_eq!(meta.ip.as_deref(), Some("172.18.0.2"));
+        assert_eq!(
+            meta.image.as_deref(),
+            Some("ghcr.io/pterodactyl/yolks:java_21")
+        );
+        assert_eq!(
+            meta.pterodactyl_uuid.as_deref(),
+            Some("1fd3cee9-3bbd-4bd9-a4d9-b22a125b4524")
+        );
+        assert!(looks_like_uuid("1fd3cee9-3bbd-4bd9-a4d9-b22a125b4524"));
+        assert!(!looks_like_uuid("mc-survival"));
     }
 }

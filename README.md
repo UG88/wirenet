@@ -19,6 +19,8 @@ curl -fsSL https://raw.githubusercontent.com/UG88/wirenet/main/install.sh | sudo
 curl -fsSL https://raw.githubusercontent.com/UG88/wirenet/main/install-node.sh | sudo bash
 ```
 
+The first run downloads the Rust stable toolchain during **[2/4]**. It now shows download progress, retries transient failures, and prints the exact `main` revision fetched from GitHub before compiling. If that step fails, check outbound HTTPS access to `sh.rustup.rs`, then run the same command again; a partial Rustup installation resumes automatically.
+
 ---
 
 ## 2. Quick Setup
@@ -68,7 +70,7 @@ You can manage servers, auto-calculate free ports, and toggle/sync discovered Do
 
 ```bash
 # Register backend server
-sudo wirenet controller add-server --id srv-1 --node-id node-1 --customer-id cust-1 --pterodactyl-id <UUID>
+sudo wirenet controller add-server --id srv-1 --node-id node-1 --customer-id cust-1 --pterodactyl-id <UUID> --display-name "Customer Survival" --owner-email owner@example.com
 
 # Same port 25565 across multiple Gateway WAN IPs
 sudo wirenet controller add-mapping --id map-n1-mc --server-id srv-1 --public-ip <GW_IP_1> --public-port 25565 --backend-port 25565 --protocol tcp
@@ -84,6 +86,8 @@ sudo wirenet controller add-mapping --id map-n1-vote --server-id srv-1 --public-
 # Push rules atomically to kernel nftables
 sudo wirenet apply
 ```
+
+When a node discovers a Docker/Wings port, WireNet reports its container name, Pterodactyl UUID (`P_SERVER_UUID`), and container image. When Pterodactyl Panel runs alongside the Gateway (`/var/www/pterodactyl/.env`, or override `WIRENET_PTERODACTYL_ENV`), the Gateway enriches discovered ports and managed servers with the Panel server name, owner email/username, egg type, and resource limits; otherwise you can set friendly names and owner emails directly in **Registered Servers**. Auto-forwarding uses the container UUID to attach mappings to the matching managed server and never falls back to an arbitrary server on the same node.
 
 ---
 

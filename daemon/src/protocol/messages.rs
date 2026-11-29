@@ -9,12 +9,31 @@ pub enum ProtocolType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PortMapping {
     pub port: u16,
     pub protocol: ProtocolType,
     pub container_ip: Option<String>,
     pub container_port: u16,
     pub server_name: Option<String>,
+    /// Pterodactyl server UUID extracted from container name or P_SERVER_UUID env var
+    pub pterodactyl_uuid: Option<String>,
+    /// Docker image name, e.g. "ghcr.io/pterodactyl/yolks:java_21"
+    pub container_image: Option<String>,
+}
+
+impl Default for PortMapping {
+    fn default() -> Self {
+        Self {
+            port: 0,
+            protocol: ProtocolType::Tcp,
+            container_ip: None,
+            container_port: 0,
+            server_name: None,
+            pterodactyl_uuid: None,
+            container_image: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

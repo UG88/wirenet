@@ -677,6 +677,7 @@ th {
 td { padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: middle; }
 tr:last-child td { border-bottom: none; }
 tr:hover td { background: var(--surface-hover); }
+.cell-wrap { overflow-wrap: anywhere; }
 .row-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 
 /* Inspector & Logs & Terminal */
@@ -1245,7 +1246,7 @@ dialog.glass-dialog::backdrop {
               <div class="card-desc">Live containers scanned by connected Node Agents &mdash; auto-calculate free Gateway ports, assign, toggle, or sync</div>
             </div>
             <div class="row-actions">
-              <input id="discSearch" class="input mono" style="width:170px;padding:4px 8px;font-size:12px" placeholder="Search node / UUID / port..." oninput="renderDiscoveredPorts()">
+              <input id="discSearch" class="input mono" style="width:205px;padding:4px 8px;font-size:12px" placeholder="Search name / email / UUID / port..." oninput="renderDiscoveredPorts()">
               <select id="discStateFilter" class="input" style="width:115px;padding:4px 8px;font-size:12px" onchange="renderDiscoveredPorts()">
                 <option value="ALL">All Ports</option>
                 <option value="FORWARDED">Forwarded</option>
@@ -1281,7 +1282,7 @@ dialog.glass-dialog::backdrop {
           <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
               <thead>
-                <tr><th>Server ID</th><th>Node</th><th>Customer</th><th>Pterodactyl UUID</th><th>State</th><th>Actions</th></tr>
+                <tr><th>Server ID</th><th>Server Details</th><th>Node</th><th>Customer / Owner</th><th>State</th><th>Actions</th></tr>
               </thead>
               <tbody id="serversBody">
                 <tr><td colspan="6" class="muted">No servers registered.</td></tr>
@@ -2183,6 +2184,7 @@ function enterWorkspace() {
   const sel = document.getElementById('streamCadenceSel');
   if (sel) sel.value = String(streamCadenceMs);
   refreshSnapshot();
+  refreshPterodactylServers(false);
   refreshMinecraftProbes(true);
   startRealtime();
 }
@@ -2328,6 +2330,88 @@ async function refreshSnapshot() {
   }
 }
 
+let pteroServersByUuid = new Map();
+let pteroLastFetchedAt = 0;
+let pteroFetchInFlight = null;
+
+async function refreshPterodactylServers(force = false) {
+  const now = Date.now();
+  if (!force && pteroServersByUuid.size > 0 && (now - pteroLastFetchedAt) < 20000) return;
+  if (pteroFetchInFlight) return pteroFetchInFlight;
+  pteroFetchInFlight = (async () => {
+    try {
+      const r = await apiFetch(force ? '/api/pterodactyl/servers?refresh=1' : '/api/pterodactyl/servers');
+      if (!r.ok) return;
+      const d = await r.json();
+      const map = new Map();
+      for (const s of (d.servers || [])) {
+        if (s.uuid) map.set(String(s.uuid).toLowerCase(), s);
+      }
+      pteroServersByUuid = map;
+      pteroLastFetchedAt = Date.now();
+      if (latestSnap.state) {
+        if (activeTab === 'ingress') renderStateTables(latestSnap.state);
+        if (activeTab === 'nodes' && selectedNodeId) renderNodeInspector(selectedNodeId);
+      }
+    } catch (_) {
+    } finally {
+      pteroFetchInFlight = null;
+    }
+  })();
+  return pteroFetchInFlight;
+}
+
+function formatPanelSpecs(ptero) {
+  if (!ptero) return '';
+  const parts = [];
+  if (Number(ptero.memory_mb) > 0) parts.push(`${Number(ptero.memory_mb)} MB RAM`);
+  else parts.push('Unlim RAM');
+  if (Number(ptero.cpu_percent) > 0) parts.push(`${Number(ptero.cpu_percent)}% CPU`);
+  if (Number(ptero.disk_mb) > 0) parts.push(`${Math.round(Number(ptero.disk_mb) / 1024 * 10) / 10} GB Disk`);
+  return parts.join(' · ');
+}
+
+function resolveContainerServerDetails(nodeId, rp) {
+  const srvs = (latestSnap.state && latestSnap.state.servers) || [];
+  const uuidRaw = String(rp.pterodactyl_uuid || '').trim();
+  const containerName = String(rp.server_name || '').trim();
+  const lookupKey = (uuidRaw || containerName).toLowerCase();
+  const ptero = lookupKey ? (pteroServersByUuid.get(lookupKey) || null) : null;
+  const managed = srvs.find(s =>
+    s.node_id === nodeId && (
+      (lookupKey && String(s.pterodactyl_id || '').toLowerCase() === lookupKey) ||
+      (containerName && String(s.pterodactyl_id || '').toLowerCase() === containerName.toLowerCase())
+    )
+  ) || null;
+
+  const isRawUuid = v => Boolean(v && uuidRaw && v.toLowerCase() === uuidRaw.toLowerCase());
+  const serverName = (managed && managed.display_name && !isRawUuid(managed.display_name))
+    ? managed.display_name
+    : ((ptero && ptero.name) || (containerName && !isRawUuid(containerName) ? containerName : ''));
+  const displayTitle = serverName || containerName || `docker-${Number(rp.port)}`;
+  const ownerEmail = (managed && managed.owner_email) || (ptero && ptero.owner_email) || '';
+  const ownerUsername = (ptero && ptero.owner_username)
+    || (managed && managed.customer_id && managed.customer_id !== 'auto' ? managed.customer_id : '')
+    || '';
+  const ownerFullName = (ptero && ptero.owner_name) || '';
+  const eggName = (ptero && ptero.egg_name) || '';
+  const specsText = formatPanelSpecs(ptero);
+  return {
+    uuid: uuidRaw,
+    containerName: containerName || displayTitle,
+    serverName,
+    displayTitle,
+    ownerEmail,
+    ownerUsername,
+    ownerFullName,
+    eggName,
+    specsText,
+    image: String(rp.container_image || ''),
+    managed,
+    ptero
+  };
+}
+
 let latestShieldLogs = [];
 
 function applySnapshot(snap) {
@@ -2399,7 +2483,9 @@ function switchTab(tab) {
   if (tab === 'logs') loadLogsTab();
   if (tab === 'console') runDoctor();
   if (tab === 'access') loadAccessSessions();
+  if (tab === 'ingress') refreshPterodactylServers(false);
   if (tab === 'nodes') {
+    refreshPterodactylServers(false);
     const nodes = (latestSnap.state && latestSnap.state.nodes) || [];
     if (!selectedNodeId && nodes.length > 0) inspectNode(nodes[0].id);
     else if (selectedNodeId) renderNodeInspector(selectedNodeId);
@@ -2817,21 +2903,32 @@ function renderStateTables(state) {
 
     const sb = document.getElementById('serversBody');
     const sq = (document.getElementById('srvSearch')?.value || '').trim().toLowerCase();
-    const filtSrvs = sq ? allSrvs.filter(s => `${s.id} ${s.node_id} ${s.customer_id} ${s.pterodactyl_id} ${s.state}`.toLowerCase().includes(sq)) : allSrvs;
+    const filtSrvs = sq ? allSrvs.filter(s => {
+      const p = pteroServersByUuid.get(String(s.pterodactyl_id || '').toLowerCase());
+      return `${s.id} ${s.display_name} ${p?.name || ''} ${s.node_id} ${s.customer_id} ${s.owner_email} ${p?.owner_email || ''} ${p?.owner_username || ''} ${p?.egg_name || ''} ${s.pterodactyl_id} ${s.state}`.toLowerCase().includes(sq);
+    }) : allSrvs;
     const sbHtml = filtSrvs.length === 0
       ? '<tr><td colspan="6" class="muted">No servers match filter.</td></tr>'
-      : filtSrvs.map(s => `
+      : filtSrvs.map(s => {
+        const p = pteroServersByUuid.get(String(s.pterodactyl_id || '').toLowerCase());
+        const dName = (s.display_name && s.display_name.toLowerCase() !== String(s.pterodactyl_id || '').toLowerCase()) ? s.display_name : ((p && p.name) || s.pterodactyl_id);
+        const oEmail = s.owner_email || (p && p.owner_email) || '';
+        const oUser = (s.customer_id && s.customer_id !== 'auto') ? s.customer_id : ((p && p.owner_username) || s.customer_id);
+        const eggPill = p && p.egg_name ? ` <span class="pill accent" style="font-size:10px;padding:1px 6px">${esc(p.egg_name)}</span>` : '';
+        const specs = formatPanelSpecs(p);
+        return `
         <tr>
           <td class="mono">${esc(s.id)}</td>
+          <td><div><strong>${esc(dName)}</strong>${eggPill}</div><div class="muted mono cell-wrap" style="font-size:11px">${esc(s.pterodactyl_id)}${specs ? ` · ${esc(specs)}` : ''}</div></td>
           <td class="mono">${esc(s.node_id)}</td>
-          <td class="mono">${esc(s.customer_id)}</td>
-          <td class="mono" style="font-size:12px">${esc(s.pterodactyl_id)}</td>
+          <td><div class="mono">${esc(oUser)}${p && p.owner_name ? ` <span class="muted">(${esc(p.owner_name)})</span>` : ''}</div><div class="muted cell-wrap" style="font-size:11px">${esc(oEmail || 'No owner email')}</div></td>
           <td><span class="pill ${s.state === 'suspended' ? 'warn' : 'ok'}">${esc((s.state || 'active').toUpperCase())}</span></td>
           <td class="row-actions">
             <button type="button" class="btn btn-secondary btn-sm" onclick="openServerModal('${esc(s.id)}')">Edit</button>
             <button type="button" class="btn btn-danger btn-sm" onclick="deleteServer('${esc(s.id)}')">Delete</button>
           </td>
-        </tr>`).join('');
+        </tr>`;
+      }).join('');
     setHtmlIfChanged(sb, sbHtml);
     renderDiscoveredPorts();
   }
@@ -2975,12 +3072,15 @@ function renderNodeInspector(id) {
       ? '<tr><td colspan="4" class="muted">No servers attached to this node.</td></tr>'
       : srvs.map(s => {
         const sMaps = maps.filter(mp => mp.server_id === s.id);
+        const p = pteroServersByUuid.get(String(s.pterodactyl_id || '').toLowerCase());
+        const dName = (s.display_name && s.display_name.toLowerCase() !== String(s.pterodactyl_id || '').toLowerCase()) ? s.display_name : ((p && p.name) || s.pterodactyl_id);
+        const oEmail = s.owner_email || (p && p.owner_email) || '';
         const epList = sMaps.length === 0
           ? '<span class="muted">No mappings</span>'
           : sMaps.map(mp => `<div class="mono" style="font-size:11.5px">${esc(mp.public_ip)}:${Number(mp.public_port)} &rarr; :${Number(mp.backend_port)}/${esc(mp.protocol.toUpperCase())} <span class="pill ${mp.enabled ? 'ok' : 'err'}" style="font-size:9.5px;padding:0 5px">${mp.enabled ? 'ON' : 'OFF'}</span></div>`).join('');
         return `<tr>
           <td class="mono">${esc(s.id)}</td>
-          <td class="mono" style="font-size:11px">${esc(s.pterodactyl_id)}<div class="muted">${esc(s.customer_id)}</div></td>
+          <td><div><strong>${esc(dName)}</strong>${p && p.egg_name ? ` <span class="pill accent" style="font-size:9.5px;padding:0 5px">${esc(p.egg_name)}</span>` : ''}</div><div class="mono cell-wrap" style="font-size:11px">${esc(s.pterodactyl_id)}</div><div class="muted cell-wrap">${esc(s.customer_id)}${oEmail ? ` · ${esc(oEmail)}` : ''}</div></td>
           <td>${epList}</td>
           <td><span class="pill ${s.state === 'suspended' ? 'warn' : 'ok'}">${esc((s.state || 'active').toUpperCase())}</span></td>
         </tr>`;
@@ -2995,8 +3095,9 @@ function renderNodeInspector(id) {
       : rports.map(rp => {
         const proto = String(rp.protocol || 'tcp').toLowerCase();
         const forwarded = maps.some(mp => Number(mp.backend_port) === Number(rp.port) && (mp.protocol || '').toLowerCase() === proto && mp.enabled);
+        const det = resolveContainerServerDetails(n.id, rp);
         return `<tr>
-          <td class="mono" style="font-size:11px">${esc(rp.server_name || 'unnamed')}</td>
+          <td>${renderContainerDetailsCell(det, true)}</td>
           <td class="mono" style="font-size:11.5px">${esc(rp.container_ip || '127.0.0.1')}:${Number(rp.container_port || rp.port)}</td>
           <td class="mono">:${Number(rp.port)}/${esc(proto.toUpperCase())}</td>
           <td><span class="pill ${forwarded ? 'ok' : 'warn'}" style="font-size:10px">${forwarded ? 'FORWARDED' : 'UNMAPPED'}</span></td>
@@ -3265,13 +3366,19 @@ function confirmDeleteNode(id) {
 
 function openServerModal(editId = null) {
   const existing = editId ? (latestSnap.state.servers || []).find(s => s.id === editId) : null;
+  const ptero = existing ? pteroServersByUuid.get(String(existing.pterodactyl_id || '').toLowerCase()) : null;
+  const initName = existing ? ((existing.display_name && existing.display_name.toLowerCase() !== String(existing.pterodactyl_id || '').toLowerCase()) ? existing.display_name : ((ptero && ptero.name) || existing.display_name || '')) : '';
+  const initEmail = existing ? (existing.owner_email || (ptero && ptero.owner_email) || '') : '';
+  const initCust = existing ? ((existing.customer_id && existing.customer_id !== 'auto') ? existing.customer_id : ((ptero && ptero.owner_username) || existing.customer_id || 'cust-1')) : 'cust-1';
   const nodeOpts = (latestSnap.state.nodes || []).map(n => `<option value="${esc(n.id)}" ${existing && existing.node_id===n.id?'selected':''}>${esc(n.id)} (${esc(n.name)})</option>`).join('');
   openModal(
     existing ? `Edit Server: ${existing.id}` : 'Register Backend Server',
     `<div class="form-grid" style="grid-template-columns:1fr">
       <div class="field"><label>Server ID</label><input id="ms_id" class="input mono" value="${esc(existing ? existing.id : '')}" ${existing ? 'disabled' : ''} placeholder="srv-3"></div>
       <div class="field"><label>Assigned Node</label><select id="ms_node" class="input mono">${nodeOpts}</select></div>
-      <div class="field"><label>Customer ID</label><input id="ms_cust" class="input mono" value="${esc(existing ? existing.customer_id : 'cust-1')}"></div>
+      <div class="field"><label>Server Display Name</label><input id="ms_name" class="input" value="${esc(initName)}" placeholder="e.g. Alex's Survival Server"></div>
+      <div class="field"><label>Customer ID / Username</label><input id="ms_cust" class="input mono" value="${esc(initCust)}"></div>
+      <div class="field"><label>Owner Email (optional)</label><input id="ms_ownerEmail" class="input" type="email" value="${esc(initEmail)}" placeholder="owner@example.com"></div>
       <div class="field"><label>Pterodactyl UUID</label><input id="ms_ptero" class="input mono" value="${esc(existing ? existing.pterodactyl_id : '')}"></div>
       ${existing ? `<div class="field"><label>Server State</label><select id="ms_state" class="input">
         <option value="active" ${existing.state==='active'?'selected':''}>active</option>
@@ -3289,6 +3396,8 @@ async function saveServerModal(existingId) {
     node_id: document.getElementById('ms_node').value.trim(),
     customer_id: document.getElementById('ms_cust').value.trim(),
     pterodactyl_id: document.getElementById('ms_ptero').value.trim(),
+    display_name: document.getElementById('ms_name').value.trim(),
+    owner_email: document.getElementById('ms_ownerEmail').value.trim(),
     state: existingId ? document.getElementById('ms_state').value : 'active'
   };
   const url = existingId ? `/api/servers/${encodeURIComponent(existingId)}/update` : '/api/servers';
@@ -3357,15 +3466,67 @@ function getGatewayIpsList() {
   return uniq.length ? uniq : hostIp;
 }
 
+function renderContainerDetailsCell(det, compact = false) {
+  const eggBadge = det.eggName
+    ? `<span class="pill accent" style="font-size:10px;padding:1px 6px">${esc(det.eggName)}</span>`
+    : '';
+  const managedBadge = det.managed
+    ? `<span class="pill ok mono" style="font-size:10px;padding:1px 6px">${esc(det.managed.id)}</span>`
+    : (det.ptero
+      ? `<span class="pill warn" style="font-size:10px;padding:1px 6px">Panel Unassigned</span>`
+      : `<span class="pill" style="font-size:10px;padding:1px 6px">Unregistered</span>`);
+  const ownerBits = [];
+  if (det.ownerEmail) ownerBits.push(`<span class="mono">${esc(det.ownerEmail)}</span>`);
+  if (det.ownerFullName) ownerBits.push(esc(det.ownerFullName));
+  if (det.ownerUsername) ownerBits.push(`<span class="mono">@${esc(det.ownerUsername)}</span>`);
+  const ownerLine = ownerBits.length > 0
+    ? `<div style="font-size:11.5px;margin-top:2px" class="cell-wrap"><span class="muted">Owner:</span> ${ownerBits.join(' · ')}</div>`
+    : `<div class="muted" style="font-size:11px;margin-top:2px">Owner: unassigned (set via Registered Servers)</div>`;
+  const subParts = [det.uuid || 'non-Pterodactyl container'];
+  if (!compact && det.specsText) subParts.push(det.specsText);
+  if (det.image) subParts.push(det.image);
+  return `
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+      <strong style="font-size:${compact ? '12px' : '13px'}">${esc(det.displayTitle)}</strong>
+      ${eggBadge}${managedBadge}
+    </div>
+    ${ownerLine}
+    <div class="muted mono cell-wrap" style="font-size:10.5px;margin-top:2px">${esc(subParts.join(' · '))}</div>`;
+}
+
+let discRowPayloads = [];
+
+function autoAssignDiscoveredRow(idx) {
+  const row = discRowPayloads[idx];
+  if (!row) return;
+  autoAssignDiscoveredPort(row.node_id, row.detected, row.backend_port, row.protocol);
+}
+
+function openDiscoveredCustomModal(idx) {
+  const row = discRowPayloads[idx];
+  if (!row) return;
+  openMappingModal(null, {
+    node_id: row.node_id,
+    ...row.detected,
+    backend_port: row.backend_port,
+    protocol: row.protocol,
+    public_ip: row.public_ip
+  });
+}
+
 function renderDiscoveredPorts() {
   const sel = document.getElementById('discPublicIp');
   const tb = document.getElementById('discoveredPortsBody');
   if (!sel || !tb) return;
 
   const ips = getGatewayIpsList();
-  const prevIp = sel.value;
-  sel.innerHTML = ips.map(ip => `<option value="${esc(ip)}">${esc(ip)}</option>`).join('');
-  if (prevIp && ips.includes(prevIp)) sel.value = prevIp;
+  const selHtml = ips.map(ip => `<option value="${esc(ip)}">${esc(ip)}</option>`).join('');
+  if (domRenderCache.get('__discPublicIp') !== selHtml) {
+    const prevIp = sel.value;
+    domRenderCache.set('__discPublicIp', selHtml);
+    sel.innerHTML = selHtml;
+    if (prevIp && ips.includes(prevIp)) sel.value = prevIp;
+  }
   const targetIp = sel.value || ips[0] || '';
 
   const nodes = latestSnap.state.nodes || [];
@@ -3374,6 +3535,7 @@ function renderDiscoveredPorts() {
   const dq = (document.getElementById('discSearch')?.value || '').trim().toLowerCase();
   const dsf = (document.getElementById('discStateFilter')?.value || 'ALL').toUpperCase();
   const rows = [];
+  const nextPayloads = [];
 
   for (const n of nodes) {
     const hb = hbs.find(h => h.node_id === n.id);
@@ -3381,12 +3543,12 @@ function renderDiscoveredPorts() {
     for (const rp of ports) {
       const proto = String(rp.protocol || 'tcp').toLowerCase();
       const bport = Number(rp.port);
-      const srvName = rp.server_name || `docker-${bport}`;
+      const det = resolveContainerServerDetails(n.id, rp);
       const matched = maps.filter(m => m.node_id === n.id && Number(m.backend_port) === bport && (m.protocol || '').toLowerCase() === proto);
       if (dsf === 'FORWARDED' && matched.length === 0) continue;
       if (dsf === 'UNMAPPED' && matched.length > 0) continue;
       if (dq) {
-        const hay = `${n.id} ${n.name} ${srvName} ${rp.container_ip || ''}:${rp.container_port || bport} ${bport} ${proto} ${matched.map(m => `${m.public_ip}:${m.public_port}`).join(' ')}`.toLowerCase();
+        const hay = `${n.id} ${n.name} ${det.displayTitle} ${det.ownerEmail} ${det.ownerUsername} ${det.ownerFullName} ${det.eggName} ${det.managed?.id || ''} ${det.uuid} ${det.image} ${rp.container_ip || ''}:${rp.container_port || bport} ${bport} ${proto} ${matched.map(m => `${m.public_ip}:${m.public_port}`).join(' ')}`.toLowerCase();
         if (!hay.includes(dq)) continue;
       }
       const nextFree = calcNextFreePort(targetIp, bport, proto);
@@ -3401,38 +3563,65 @@ function renderDiscoveredPorts() {
               <button class="btn btn-danger btn-sm" style="padding:1px 6px; font-size:11px" onclick="deleteMapping('${esc(m.id)}')">Del</button>
             </div>`).join('');
 
+      const rowIdx = nextPayloads.length;
+      nextPayloads.push({
+        node_id: n.id,
+        backend_port: bport,
+        protocol: proto,
+        public_ip: targetIp,
+        detected: {
+          container_name: det.containerName,
+          server_name: det.serverName || det.displayTitle,
+          owner_email: det.ownerEmail,
+          customer_id: det.ownerUsername,
+          pterodactyl_uuid: det.uuid,
+          container_image: det.image
+        }
+      });
+      const editSrvBtn = det.managed
+        ? `<button class="btn btn-secondary btn-sm" onclick="openServerModal('${esc(det.managed.id)}')">Edit Server</button>`
+        : '';
+
       rows.push(`
         <tr>
-          <td class="mono">${esc(n.id)} <span class="pill ${hb && hb.online ? 'ok' : 'warn'}" style="font-size:10px;padding:1px 5px">${hb && hb.online ? 'UP' : 'DOWN'}</span></td>
-          <td class="mono" style="font-size:12px">${esc(srvName)}</td>
+          <td class="mono" style="white-space:nowrap">${esc(n.id)} <span class="pill ${hb && hb.online ? 'ok' : 'warn'}" style="font-size:10px;padding:1px 5px">${hb && hb.online ? 'UP' : 'DOWN'}</span></td>
+          <td>${renderContainerDetailsCell(det, false)}</td>
           <td class="mono" style="font-size:12px">${esc(rp.container_ip || '127.0.0.1')}:${Number(rp.container_port || bport)} <span class="muted">(host :${bport}/${esc(proto.toUpperCase())})</span></td>
           <td>${mapHtml}</td>
           <td class="mono" style="font-size:12px">${esc(targetIp)}:${nextFree}</td>
           <td class="row-actions">
-            <button class="btn btn-sm" onclick='autoAssignDiscoveredPort(${JSON.stringify(n.id)},${JSON.stringify(srvName)},${bport},${JSON.stringify(proto)})'>Auto-Forward</button>
-            <button class="btn btn-secondary btn-sm" onclick='openMappingModal(null,{node_id:${JSON.stringify(n.id)},server_name:${JSON.stringify(srvName)},backend_port:${bport},protocol:${JSON.stringify(proto)},public_ip:${JSON.stringify(targetIp)}})'>Custom</button>
+            <button class="btn btn-sm" onclick="autoAssignDiscoveredRow(${rowIdx})">Auto-Forward</button>
+            <button class="btn btn-secondary btn-sm" onclick="openDiscoveredCustomModal(${rowIdx})">Custom</button>
+            ${editSrvBtn}
           </td>
         </tr>`);
     }
   }
 
-  tb.innerHTML = rows.length
+  discRowPayloads = nextPayloads;
+  const rowsHtml = rows.length
     ? rows.join('')
     : '<tr><td colspan="6" class="muted">No running Docker/Wings ports reported by nodes yet. Click Sync Nodes Now.</td></tr>';
+  setHtmlIfChanged(tb, rowsHtml);
 }
 
 async function syncDiscoveredPorts() {
-  await reconcileAllNodes();
+  await Promise.all([reconcileAllNodes(), refreshPterodactylServers(true)]);
   setTimeout(refreshSnapshot, 350);
 }
 
-async function autoAssignDiscoveredPort(nodeId, containerName, backendPort, protocol) {
+async function autoAssignDiscoveredPort(nodeId, detected, backendPort, protocol) {
   const publicIp = (document.getElementById('discPublicIp') && document.getElementById('discPublicIp').value) || getGatewayIpsList()[0];
   const r = await apiFetch('/api/ports/assign', {
     method: 'POST',
     body: JSON.stringify({
       node_id: nodeId,
-      container_name: containerName,
+      container_name: detected.container_name,
+      server_name: detected.server_name,
+      owner_email: detected.owner_email || null,
+      customer_id: detected.customer_id || null,
+      pterodactyl_uuid: detected.pterodactyl_uuid,
+      container_image: detected.container_image,
       backend_port: Number(backendPort),
       protocol,
       public_ip: publicIp,
@@ -3480,18 +3669,18 @@ function openMappingModal(editId = null, prefill = null) {
   let matchedSrvId = existing ? existing.server_id : '';
   let autoOption = '';
   if (!existing && prefill) {
-    const foundSrv = srvs.find(s => s.node_id === prefill.node_id && (s.pterodactyl_id === prefill.server_name || srvs.filter(x => x.node_id === prefill.node_id).length === 1))
-      || srvs.find(s => s.node_id === prefill.node_id);
+    const detectedPterodactylId = String(prefill.pterodactyl_uuid || prefill.server_name || '').toLowerCase();
+    const foundSrv = srvs.find(s => s.node_id === prefill.node_id && String(s.pterodactyl_id || '').toLowerCase() === detectedPterodactylId);
     if (foundSrv) {
       matchedSrvId = foundSrv.id;
     } else {
-      const autoVal = `__auto__:${prefill.node_id}:${prefill.server_name || 'mc'}`;
+      const autoVal = `__auto__:${prefill.node_id}`;
       matchedSrvId = autoVal;
-      autoOption = `<option value="${esc(autoVal)}" selected>Auto-register on ${esc(prefill.node_id)} (${esc(prefill.server_name || 'mc')})</option>`;
+      autoOption = `<option value="${esc(autoVal)}" data-container-name="${esc(prefill.container_name || '')}" data-server-name="${esc(prefill.server_name || '')}" data-owner-email="${esc(prefill.owner_email || '')}" data-customer-id="${esc(prefill.customer_id || '')}" data-pterodactyl-uuid="${esc(prefill.pterodactyl_uuid || '')}" data-container-image="${esc(prefill.container_image || '')}" selected>Auto-register on ${esc(prefill.node_id)} (${esc(prefill.server_name || 'mc')})</option>`;
     }
   }
 
-  const srvOpts = autoOption + srvs.map(s => `<option value="${esc(s.id)}" ${matchedSrvId === s.id ? 'selected' : ''}>${esc(s.id)} (${esc(s.node_id)})</option>`).join('');
+  const srvOpts = autoOption + srvs.map(s => `<option value="${esc(s.id)}" ${matchedSrvId === s.id ? 'selected' : ''}>${esc(s.id)} — ${esc(s.display_name || s.pterodactyl_id)} (${esc(s.node_id)})</option>`).join('');
   const gwIps = getGatewayIpsList();
   const ipDatalist = `<datalist id="gwIpList">${gwIps.map(ip => `<option value="${esc(ip)}">`).join('')}</datalist>`;
   const defaultIp = existing ? existing.public_ip : ((prefill && prefill.public_ip) || gwIps[0]);
@@ -3536,12 +3725,18 @@ async function saveMappingModal(existingId) {
   if (!existingId && srvVal.startsWith('__auto__:')) {
     const parts = srvVal.split(':');
     const nodeId = parts[1];
-    const cname = parts.slice(2).join(':') || 'mc';
+    const selectedOption = document.getElementById('mm_srv').selectedOptions[0];
+    const cname = selectedOption.dataset.containerName || selectedOption.dataset.serverName || 'mc';
     const r = await apiFetch('/api/ports/assign', {
       method: 'POST',
       body: JSON.stringify({
         node_id: nodeId,
         container_name: cname,
+        server_name: selectedOption.dataset.serverName || cname,
+        owner_email: selectedOption.dataset.ownerEmail || null,
+        customer_id: selectedOption.dataset.customerId || null,
+        pterodactyl_uuid: selectedOption.dataset.pterodactylUuid || '',
+        container_image: selectedOption.dataset.containerImage || '',
         backend_port: backendPort,
         protocol,
         public_ip: publicIp,
