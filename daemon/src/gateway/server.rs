@@ -57,6 +57,8 @@ impl GatewayReconciler {
         cache: Option<&Mutex<ApplyDigestCache>>,
     ) -> Result<usize> {
         validate_ipv4_cidr(tunnel_cidr)?;
+        // Serialize full desired-state reads + WireGuard/nft applies across threads & processes.
+        let _apply_lock = crate::net::sys::acquire_named_lock("gateway-apply");
         let _ = store.prune_expired_bans();
         let state = store.state().context("querying controller state")?;
         let active_bans = store.active_ban_rules().context("querying active bans")?;
@@ -288,6 +290,21 @@ impl GatewayServer {
                             if let Some((ref auth_id, _)) = registered_node {
                                 if let Ok(cmds) = store.claim_pending_node_commands(auth_id) {
                                     for (request_id, action) in cmds {
+                                        if matches!(
+                                            action,
+                                            crate::protocol::NodeRemoteAction::Reconcile
+                                        ) {
+                                            let assigned =
+                                                assigned_mappings_for_node(&store, auth_id);
+                                            let _ = framed
+                                                .send(Message::HeartbeatAck {
+                                                    timestamp_ms: 0,
+                                                    assigned_mappings: assigned,
+                                                    wg_mtu: store.get_wg_mtu(),
+                                                    agent_config: None,
+                                                })
+                                                .await;
+                                        }
                                         if framed.send(Message::NodeCommand { request_id: request_id.clone(), action }).await.is_err() {
                                             let _ = store.complete_node_command(&request_id, false, "node stream disconnected during send");
                                             break;
@@ -325,7 +342,7 @@ impl GatewayServer {
                                     }
 
                                     info!("[Control Plane] Node authenticated: {node_id} ({node_name}) @ {virtual_ip}");
-                                    let _ = store.record_node_heartbeat(&node_id, &virtual_ip, &[]);
+                                    let _ = store.mark_node_online(&node_id, &virtual_ip);
                                     registered_node = Some((node_id.clone(), virtual_ip));
                                     let assigned = assigned_mappings_for_node(&store, &node_id);
 

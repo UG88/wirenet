@@ -16,10 +16,12 @@ use crate::protocol::{
 };
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio_util::codec::Framed;
 use tracing::{debug, info, warn};
 
@@ -165,32 +167,9 @@ impl NodeReconciler {
             }
         }
 
-        // Include any Gateway-assigned backend ports that don't yet have a discovered container,
-        // so direct WAN ingress to those ports remains blocked on the node even while starting.
-        for a in assigned_mappings {
-            if agent_cfg.ignored_ports.contains(&a.backend_port) {
-                continue;
-            }
-            let expanded: Vec<String> = if a.protocol.eq_ignore_ascii_case("both") {
-                vec!["tcp".to_string(), "udp".to_string()]
-            } else {
-                vec![a.protocol.to_ascii_lowercase()]
-            };
-            for proto in expanded {
-                if !rules
-                    .iter()
-                    .any(|r| r.backend_port == a.backend_port && r.protocol == proto)
-                {
-                    rules.push(NodeMappingRule {
-                        node_tunnel_ip: node_tunnel_ip.to_string(),
-                        backend_port: a.backend_port,
-                        protocol: proto,
-                        container_ip: "127.0.0.1".to_string(),
-                        container_port: a.backend_port,
-                    });
-                }
-            }
-        }
+        // Stopped assigned mappings stay blocked from direct WAN ingress without bogus 127.0.0.1 DNAT.
+        let extra_protected_ports =
+            collect_extra_protected_ports(&rules, assigned_mappings, &agent_cfg.ignored_ports);
 
         let eff_mtu = iface_mtu(wg_iface).unwrap_or(1420);
         let mss_clamp = Some(
@@ -203,6 +182,7 @@ impl NodeReconciler {
             mss_clamp,
             block_icmp_ping: agent_cfg.block_icmp_ping,
             protect_direct_wan: agent_cfg.protect_direct_wan,
+            extra_protected_ports,
         };
         let nft = FirewallEngine::render_node_nftables_with_opts(&rules, wg_iface, &nft_opts)?;
         if let Some(cache) = last_nft {
@@ -236,6 +216,7 @@ pub struct NodeAgent {
     last_cpu: Mutex<Option<CpuSample>>,
     agent_config: Mutex<NodeAgentConfig>,
     last_rtt_ms: Mutex<Option<u32>>,
+    port_sync_notify: Arc<Notify>,
 }
 
 fn load_persisted_agent_config() -> NodeAgentConfig {
@@ -266,6 +247,7 @@ impl NodeAgent {
             last_cpu: Mutex::new(read_cpu_sample()),
             agent_config: Mutex::new(load_persisted_agent_config()),
             last_rtt_ms: Mutex::new(None),
+            port_sync_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -361,6 +343,56 @@ impl NodeAgent {
         }
     }
 
+    async fn sync_ports_if_changed(
+        &self,
+        framed: &mut Framed<TcpStream, WireNetCodec>,
+        last_reported: &mut Option<Vec<PortMapping>>,
+        force: bool,
+    ) -> Result<()> {
+        if let Ok(raw_ports) = self.docker_watcher.scan_active_ports().await {
+            let active_ports = self.filter_ignored_ports(raw_ports);
+            if force || last_reported.as_ref() != Some(&active_ports) {
+                framed
+                    .send(Message::PortSync {
+                        node_id: self.config.node_id.clone(),
+                        virtual_ip: self.config.virtual_ip.clone(),
+                        ports: active_ports.clone(),
+                    })
+                    .await?;
+                *last_reported = Some(active_ports);
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_local_now(
+        &self,
+        cfg: &NodeAgentConfig,
+        use_cache: bool,
+    ) -> Result<(usize, usize)> {
+        let ports = self.filter_ignored_ports(
+            self.docker_watcher
+                .scan_active_ports()
+                .await
+                .unwrap_or_default(),
+        );
+        let assigned = self
+            .assigned_mappings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let cache = use_cache.then_some(&self.last_nft);
+        NodeReconciler::reconcile_with_opts(
+            &self.config.virtual_ip,
+            &self.config.wg_iface,
+            &ports,
+            &assigned,
+            cfg,
+            cache,
+        )?;
+        Ok((ports.len(), assigned.len()))
+    }
+
     async fn local_reconcile_loop(&self) {
         let mut last_ports = Vec::new();
         loop {
@@ -368,12 +400,12 @@ impl NodeAgent {
             match self.docker_watcher.scan_active_ports().await {
                 Ok(raw_ports) => {
                     let current_ports = self.filter_ignored_ports(raw_ports);
-                    if current_ports != last_ports {
+                    let ports_changed = current_ports != last_ports;
+                    if ports_changed {
                         info!(
                             "[Docker Watcher] Discovered {} active game port(s); reconciling kernel DNAT",
                             current_ports.len()
                         );
-                        last_ports = current_ports.clone();
                     }
                     let assigned = self
                         .assigned_mappings
@@ -389,6 +421,13 @@ impl NodeAgent {
                         Some(&self.last_nft),
                     ) {
                         warn!("[Node Agent] Kernel route reconciliation failed: {e:#}");
+                    }
+                    if ports_changed {
+                        // Update nftables first, then drop stale NAT conntrack entries so stopping/restarting containers recover immediately.
+                        let stale = stale_conntrack_targets(&last_ports, &current_ports);
+                        flush_stale_node_conntrack(&self.config.virtual_ip, &stale);
+                        last_ports = current_ports;
+                        self.port_sync_notify.notify_one();
                     }
                 }
                 Err(e) => debug!("Docker scan notice: {e:#}"),
@@ -456,11 +495,18 @@ impl NodeAgent {
             .heartbeat_interval_secs
             .clamp(2, 60);
         let mut ticker = tokio::time::interval(Duration::from_secs(hb_secs));
-        let mut last_reported_ports: Vec<PortMapping> = Vec::new();
+        let mut last_reported_ports: Option<Vec<PortMapping>> = None;
         let mut pending_hb_sent: Option<Instant> = None;
+
+        // Immediately sync current port state on connect/reconnect (even if empty when all containers stopped).
+        self.sync_ports_if_changed(&mut framed, &mut last_reported_ports, false)
+            .await?;
 
         loop {
             tokio::select! {
+                _ = self.port_sync_notify.notified() => {
+                    self.sync_ports_if_changed(&mut framed, &mut last_reported_ports, false).await?;
+                }
                 _ = ticker.tick() => {
                     let cur_hb = self.current_agent_config().heartbeat_interval_secs.clamp(2, 60);
                     if cur_hb != hb_secs {
@@ -473,17 +519,7 @@ impl NodeAgent {
                         .unwrap_or_default()
                         .as_millis() as u64;
 
-                    if let Ok(raw_ports) = self.docker_watcher.scan_active_ports().await {
-                        let active_ports = self.filter_ignored_ports(raw_ports);
-                        if active_ports != last_reported_ports {
-                            framed.send(Message::PortSync {
-                                node_id: self.config.node_id.clone(),
-                                virtual_ip: self.config.virtual_ip.clone(),
-                                ports: active_ports.clone(),
-                            }).await?;
-                            last_reported_ports = active_ports;
-                        }
-                    }
+                    self.sync_ports_if_changed(&mut framed, &mut last_reported_ports, false).await?;
 
                     let metrics = self.collect_snapshot();
                     pending_hb_sent = Some(Instant::now());
@@ -505,10 +541,20 @@ impl NodeAgent {
                             if let Some(mtu) = wg_mtu.filter(|m| (1280..=1500).contains(m)) {
                                 self.sync_wg_mtu(mtu);
                             }
-                            if let Ok(mut g) = self.assigned_mappings.lock() {
-                                *g = assigned_mappings;
-                            }
+                            let mappings_changed = self
+                                .assigned_mappings
+                                .lock()
+                                .map(|mut g| {
+                                    let ch = *g != assigned_mappings;
+                                    *g = assigned_mappings;
+                                    ch
+                                })
+                                .unwrap_or(false);
                             let _ = self.apply_synced_agent_config(agent_config);
+                            if mappings_changed {
+                                let acfg = self.current_agent_config();
+                                let _ = self.reconcile_local_now(&acfg, true).await;
+                            }
                         }
                         Some(Ok(Message::NodeCommand { request_id, action })) => {
                             let is_reconcile = matches!(action, NodeRemoteAction::Reconcile | NodeRemoteAction::ApplyAgentConfig { .. });
@@ -527,15 +573,7 @@ impl NodeAgent {
                                 });
                             }
                             if is_reconcile {
-                                if let Ok(raw_ports) = self.docker_watcher.scan_active_ports().await {
-                                    let active_ports = self.filter_ignored_ports(raw_ports);
-                                    framed.send(Message::PortSync {
-                                        node_id: self.config.node_id.clone(),
-                                        virtual_ip: self.config.virtual_ip.clone(),
-                                        ports: active_ports.clone(),
-                                    }).await?;
-                                    last_reported_ports = active_ports;
-                                }
+                                self.sync_ports_if_changed(&mut framed, &mut last_reported_ports, true).await?;
                             }
                         }
                         Some(Ok(_)) => {}
@@ -619,27 +657,9 @@ impl NodeAgent {
                     &self.config.wg_iface,
                     Some(&self.config.gateway_tunnel_ip),
                 );
-                let ports = self.filter_ignored_ports(
-                    self.docker_watcher
-                        .scan_active_ports()
-                        .await
-                        .unwrap_or_default(),
-                );
-                let assigned = self
-                    .assigned_mappings
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
                 let acfg = self.current_agent_config();
-                match NodeReconciler::reconcile_with_opts(
-                    &self.config.virtual_ip,
-                    &self.config.wg_iface,
-                    &ports,
-                    &assigned,
-                    &acfg,
-                    None,
-                ) {
-                    Ok(()) => {
+                match self.reconcile_local_now(&acfg, false).await {
+                    Ok((port_count, assigned_count)) => {
                         let pr_note = if let Err(e) = pr {
                             format!(" (policy route notice: {e})")
                         } else {
@@ -648,10 +668,8 @@ impl NodeAgent {
                         (
                             true,
                             format!(
-                                "Node {} reconciled: {} active port(s), {} assigned mapping(s){pr_note}",
+                                "Node {} reconciled: {port_count} active port(s), {assigned_count} assigned mapping(s){pr_note}",
                                 self.config.node_id,
-                                ports.len(),
-                                assigned.len()
                             ),
                         )
                     }
@@ -784,26 +802,8 @@ impl NodeAgent {
                     return (false, format!("Invalid agent config: {e:#}"));
                 }
                 let _ = self.apply_synced_agent_config(Some(config.clone()));
-                let ports = self.filter_ignored_ports(
-                    self.docker_watcher
-                        .scan_active_ports()
-                        .await
-                        .unwrap_or_default(),
-                );
-                let assigned = self
-                    .assigned_mappings
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                match NodeReconciler::reconcile_with_opts(
-                    &self.config.virtual_ip,
-                    &self.config.wg_iface,
-                    &ports,
-                    &assigned,
-                    &config,
-                    None,
-                ) {
-                    Ok(()) => (
+                match self.reconcile_local_now(&config, false).await {
+                    Ok(_) => (
                         true,
                         format!(
                             "Node {} config applied: scan={}s, hb={}s, icmp_block={}, direct_wan_block={}, mss={:?}, ignored={:?}",
@@ -827,5 +827,141 @@ impl NodeAgent {
                 ),
             ),
         }
+    }
+}
+
+fn expand_port_proto(proto: &ProtocolType) -> &'static [&'static str] {
+    match proto {
+        ProtocolType::Tcp => &["tcp"],
+        ProtocolType::Udp => &["udp"],
+        ProtocolType::Both => &["tcp", "udp"],
+    }
+}
+
+fn collect_extra_protected_ports(
+    active_rules: &[NodeMappingRule],
+    assigned_mappings: &[AssignedMapping],
+    ignored_ports: &[u16],
+) -> Vec<(String, u16)> {
+    let mut out = Vec::new();
+    for a in assigned_mappings {
+        if a.backend_port == 0 || ignored_ports.contains(&a.backend_port) {
+            continue;
+        }
+        let expanded: &[&str] = if a.protocol.eq_ignore_ascii_case("both") {
+            &["tcp", "udp"]
+        } else if a.protocol.eq_ignore_ascii_case("udp") {
+            &["udp"]
+        } else {
+            &["tcp"]
+        };
+        for &proto in expanded {
+            let has_running = active_rules
+                .iter()
+                .any(|r| r.backend_port == a.backend_port && r.protocol == proto);
+            if !has_running
+                && !out
+                    .iter()
+                    .any(|(p, port)| p == proto && *port == a.backend_port)
+            {
+                out.push((proto.to_string(), a.backend_port));
+            }
+        }
+    }
+    out
+}
+
+fn stale_conntrack_targets(prev: &[PortMapping], curr: &[PortMapping]) -> Vec<(u16, &'static str)> {
+    let mut curr_map = HashMap::new();
+    for c in curr {
+        for &pr in expand_port_proto(&c.protocol) {
+            curr_map.insert((c.port, pr), (c.container_ip.as_deref(), c.container_port));
+        }
+    }
+    let mut out = BTreeSet::new();
+    for p in prev {
+        for &pr in expand_port_proto(&p.protocol) {
+            let prev_target = (p.container_ip.as_deref(), p.container_port);
+            if curr_map.get(&(p.port, pr)) != Some(&prev_target) {
+                out.insert((p.port, pr));
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn flush_stale_node_conntrack(node_tunnel_ip: &str, targets: &[(u16, &'static str)]) {
+    if targets.is_empty() || validate_ipv4(node_tunnel_ip).is_err() {
+        return;
+    }
+    for &(port, proto) in targets {
+        let p_str = port.to_string();
+        let _ = run_output(
+            "conntrack",
+            &["-D", "-p", proto, "-d", node_tunnel_ip, "--dport", &p_str],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_container_moves_to_extra_protected_without_127_dnat() {
+        let assigned = vec![
+            AssignedMapping {
+                public_port: 25565,
+                backend_port: 25565,
+                protocol: "tcp".into(),
+            },
+            AssignedMapping {
+                public_port: 25566,
+                backend_port: 25566,
+                protocol: "both".into(),
+            },
+        ];
+        let running = vec![NodeMappingRule {
+            node_tunnel_ip: "10.200.0.2".into(),
+            backend_port: 25565,
+            protocol: "tcp".into(),
+            container_ip: "172.18.0.2".into(),
+            container_port: 25565,
+        }];
+        let extra = collect_extra_protected_ports(&running, &assigned, &[19132]);
+        assert_eq!(extra, vec![("tcp".into(), 25566), ("udp".into(), 25566)]);
+    }
+
+    #[test]
+    fn stale_conntrack_targets_detects_stop_and_container_ip_change() {
+        let old = vec![
+            PortMapping {
+                port: 25565,
+                protocol: ProtocolType::Tcp,
+                container_ip: Some("172.18.0.2".into()),
+                container_port: 25565,
+                ..Default::default()
+            },
+            PortMapping {
+                port: 25566,
+                protocol: ProtocolType::Both,
+                container_ip: Some("172.18.0.3".into()),
+                container_port: 25566,
+                ..Default::default()
+            },
+        ];
+        // 25565 unchanged, 25566 stopped / removed, or changed IP
+        let curr_stopped = vec![old[0].clone()];
+        assert_eq!(
+            stale_conntrack_targets(&old, &curr_stopped),
+            vec![(25566, "tcp"), (25566, "udp")]
+        );
+
+        let mut curr_restarted = old.clone();
+        curr_restarted[1].container_ip = Some("172.18.0.5".into());
+        assert_eq!(
+            stale_conntrack_targets(&old, &curr_restarted),
+            vec![(25566, "tcp"), (25566, "udp")]
+        );
     }
 }

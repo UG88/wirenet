@@ -734,6 +734,75 @@ pub fn list_wan_ipv4s(wan_iface: Option<&str>) -> Vec<String> {
     ips
 }
 
+pub struct NamedLockGuard {
+    dir_path: Option<PathBuf>,
+    _in_proc: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for NamedLockGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.dir_path {
+            let _ = std::fs::remove_dir(p);
+        }
+    }
+}
+
+/// Serializes kernel apply operations in-process and across OS processes via an atomic lockdir.
+pub fn acquire_named_lock(name: &str) -> NamedLockGuard {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static LOCKS: OnceLock<Mutex<HashMap<String, &'static Mutex<()>>>> = OnceLock::new();
+    let in_proc_mutex: &'static Mutex<()> = {
+        let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(name.to_string())
+            .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+    };
+    let guard = in_proc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
+    let lock_name = format!("wirenet-{name}.lock");
+    let mut lock_dir = if Path::new("/run").is_dir() {
+        PathBuf::from("/run").join(&lock_name)
+    } else {
+        std::env::temp_dir().join(&lock_name)
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut acquired = false;
+    while std::time::Instant::now() < deadline {
+        match std::fs::create_dir(&lock_dir) {
+            Ok(()) => {
+                acquired = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = std::fs::metadata(&lock_dir) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().unwrap_or_default()
+                            > std::time::Duration::from_secs(30)
+                        {
+                            let _ = std::fs::remove_dir(&lock_dir);
+                            continue;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && lock_dir.starts_with("/run") =>
+            {
+                lock_dir = std::env::temp_dir().join(&lock_name);
+            }
+            Err(_) => break,
+        }
+    }
+    NamedLockGuard {
+        dir_path: if acquired { Some(lock_dir) } else { None },
+        _in_proc: guard,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

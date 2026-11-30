@@ -1,7 +1,8 @@
 use crate::config::{DEFAULT_WG_CONF_PATH, DEFAULT_WG_IFACE};
 use crate::controller::{
-    AuditEvent, BanInput, LoyalClientEntry, LoyalWhitelistConfig, MappingInput, MappingUpdateInput,
-    NodeInput, NodeUpdateInput, ServerInput, ServerUpdateInput, StateView, Store,
+    AtomicAssignRequest, AuditEvent, BanInput, LoyalClientEntry, LoyalWhitelistConfig,
+    MappingInput, MappingUpdateInput, Node, NodeHeartbeat, NodeInput, NodeUpdateInput, Server,
+    ServerInput, ServerUpdateInput, StateView, Store,
 };
 use crate::gateway::GatewayReconciler;
 use crate::net::firewall::{is_http_port, CustomFirewallRule, FirewallEngine, ShieldCustomConfig};
@@ -34,7 +35,7 @@ use bytes::Bytes;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -160,6 +161,7 @@ struct AppState {
     snapshot_cache: Arc<Mutex<Option<CachedSnapshot>>>,
     mc_cache: Arc<Mutex<HashMap<McProbeKey, McProbeEntry>>>,
     ptero_cache: Arc<Mutex<Option<PteroPanelCache>>>,
+    reconcile_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Deserialize)]
@@ -514,6 +516,7 @@ fn create_app_state(
         snapshot_cache: Arc::new(Mutex::new(None)),
         mc_cache: Arc::new(Mutex::new(HashMap::new())),
         ptero_cache: Arc::new(Mutex::new(None)),
+        reconcile_lock: Arc::new(Mutex::new(())),
     }
 }
 
@@ -625,6 +628,7 @@ pub async fn serve_with_token_file(
         token_file,
     );
     tokio::spawn(run_shield_monitor(state.clone()));
+    tokio::spawn(run_ptero_allocation_sync(state.clone()));
     let app = router_from_state(state);
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -834,6 +838,8 @@ pub fn service_status() -> Result<String> {
 }
 
 async fn try_reconcile(app: &AppState) -> (bool, String) {
+    let _reconcile_guard = app.reconcile_lock.lock().await;
+    *app.snapshot_cache.lock().await = None;
     let has_gw_key = Path::new("/etc/wireguard/gateway_private.key").exists();
     if !has_gw_key && !app.wg_conf_path.exists() {
         return (
@@ -860,6 +866,22 @@ async fn try_reconcile(app: &AppState) -> (bool, String) {
         ),
         Err(e) => (false, format!("Desired state saved; worker error: {e}")),
     }
+}
+
+async fn reconcile_gateway_and_nodes(
+    app: &AppState,
+    target_nodes: Option<&[String]>,
+    actor: &str,
+) -> (bool, String) {
+    let res = try_reconcile(app).await;
+    let nodes = match target_nodes {
+        Some(list) => list.to_vec(),
+        None => app.store.online_node_ids(35),
+    };
+    for nid in nodes {
+        let _ = app.store.enqueue_node_reconcile_if_idle(&nid, actor);
+    }
+    res
 }
 
 async fn index() -> Html<&'static str> {
@@ -2432,7 +2454,7 @@ async fn delete_server_handler(
     app.store
         .remove_server(&id, force, &actor.label())
         .map_err(ApiError::from)?;
-    let (reconciled, detail) = try_reconcile(&app).await;
+    let (reconciled, detail) = reconcile_gateway_and_nodes(&app, None, &actor.label()).await;
     log_event(
         &app,
         "WARN",
@@ -2568,23 +2590,160 @@ fn parse_panel_tsv_rows(raw: &str) -> Vec<PterodactylServerInfo> {
     out
 }
 
-fn query_local_panel_db_blocking() -> (bool, Vec<PterodactylServerInfo>) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PteroAllocationRow {
+    alloc_id: i64,
+    server_uuid: String,
+    server_name: String,
+    owner_username: String,
+    owner_email: String,
+    ptero_node_name: String,
+    ptero_node_fqdn: String,
+    alloc_ip: String,
+    alloc_port: u16,
+    ip_alias: String,
+    egg_name: String,
+}
+
+fn run_panel_sql_blocking(sql: &str) -> Result<String> {
     let env_path = std::env::var("WIRENET_PTERODACTYL_ENV")
         .unwrap_or_else(|_| "/var/www/pterodactyl/.env".to_string());
-    let Ok(dotenv) = std::fs::read_to_string(&env_path) else {
-        return (false, Vec::new());
-    };
-    let Some(cfg) = parse_panel_dotenv(&dotenv) else {
-        return (false, Vec::new());
-    };
+    let dotenv =
+        std::fs::read_to_string(&env_path).with_context(|| format!("reading {env_path}"))?;
+    let cfg = parse_panel_dotenv(&dotenv).context("parsing Pterodactyl DB config from .env")?;
     let db_bin = ["mariadb", "mysql"]
         .into_iter()
         .map(resolve_bin)
-        .find(|p| p.is_file());
-    let Some(db_bin) = db_bin else {
-        return (false, Vec::new());
-    };
+        .find(|p| p.is_file())
+        .context("mariadb/mysql client binary not found")?;
+    let out = Command::new(&db_bin)
+        .env("MYSQL_PWD", &cfg.password)
+        .args([
+            "--connect-timeout=2",
+            "-h",
+            &cfg.host,
+            "-P",
+            &cfg.port,
+            "-u",
+            &cfg.username,
+            "-D",
+            &cfg.database,
+            "-N",
+            "-B",
+            "-e",
+            sql,
+        ])
+        .output()
+        .context("executing panel SQL query")?;
+    if !out.status.success() {
+        bail!(
+            "panel SQL error: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
 
+fn parse_panel_alloc_rows(raw: &str) -> Vec<PteroAllocationRow> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 11 {
+            continue;
+        }
+        let Ok(alloc_id) = cols[0].trim().parse::<i64>() else {
+            continue;
+        };
+        let Ok(alloc_port) = cols[8].trim().parse::<u16>() else {
+            continue;
+        };
+        if alloc_port == 0 || cols[1].trim().is_empty() {
+            continue;
+        }
+        out.push(PteroAllocationRow {
+            alloc_id,
+            server_uuid: cols[1].trim().to_ascii_lowercase(),
+            server_name: cols[2].trim().to_string(),
+            owner_username: cols[3].trim().to_string(),
+            owner_email: cols[4].trim().to_string(),
+            ptero_node_name: cols[5].trim().to_string(),
+            ptero_node_fqdn: cols[6].trim().to_string(),
+            alloc_ip: cols[7].trim().to_string(),
+            alloc_port,
+            ip_alias: cols[9].trim().to_string(),
+            egg_name: cols[10].trim().to_string(),
+        });
+    }
+    out
+}
+
+fn query_panel_allocations_blocking() -> (bool, Vec<PteroAllocationRow>) {
+    const ALLOC_SQL: &str = "SELECT \
+        a.id, \
+        LOWER(s.uuid), \
+        REPLACE(REPLACE(COALESCE(s.name, ''), '\t', ' '), '\n', ' '), \
+        REPLACE(REPLACE(COALESCE(u.username, ''), '\t', ' '), '\n', ' '), \
+        REPLACE(REPLACE(COALESCE(u.email, ''), '\t', ' '), '\n', ' '), \
+        REPLACE(REPLACE(COALESCE(n.name, ''), '\t', ' '), '\n', ' '), \
+        REPLACE(REPLACE(COALESCE(n.fqdn, ''), '\t', ' '), '\n', ' '), \
+        COALESCE(a.ip, ''), \
+        a.port, \
+        REPLACE(REPLACE(COALESCE(a.ip_alias, ''), '\t', ' '), '\n', ' '), \
+        REPLACE(REPLACE(COALESCE(e.name, ''), '\t', ' '), '\n', ' ') \
+        FROM allocations a \
+        INNER JOIN servers s ON a.server_id = s.id \
+        INNER JOIN nodes n ON a.node_id = n.id \
+        LEFT JOIN users u ON s.owner_id = u.id \
+        LEFT JOIN eggs e ON s.egg_id = e.id \
+        ORDER BY a.id ASC;";
+    match run_panel_sql_blocking(ALLOC_SQL) {
+        Ok(stdout) => (true, parse_panel_alloc_rows(&stdout)),
+        Err(_) => (false, Vec::new()),
+    }
+}
+
+fn verify_panel_alloc_missing_blocking(alloc_id: i64, ptero_uuid: &str) -> Option<(bool, bool)> {
+    if !ptero_uuid
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let sql = format!(
+        "SELECT \
+         EXISTS(SELECT 1 FROM allocations WHERE id={alloc_id} AND server_id IS NOT NULL), \
+         EXISTS(SELECT 1 FROM servers WHERE LOWER(uuid)=LOWER('{ptero_uuid}'));"
+    );
+    let out = run_panel_sql_blocking(&sql).ok()?;
+    let line = out.lines().find(|l| !l.trim().is_empty())?;
+    let mut cols = line.split('\t');
+    let alloc_assigned = cols.next()?.trim() == "1";
+    let server_exists = cols.next()?.trim() == "1";
+    Some((alloc_assigned, server_exists))
+}
+
+fn update_panel_alloc_alias_blocking(alloc_id: i64, public_ip: Option<&str>) {
+    let sql = match public_ip {
+        Some(ip) if validate_ipv4(ip).is_ok() => {
+            format!(
+                "UPDATE allocations SET ip_alias='{}' WHERE id={alloc_id} AND server_id IS NOT NULL;",
+                ip.trim()
+            )
+        }
+        None => {
+            format!(
+                "UPDATE allocations SET ip_alias=NULL WHERE id={alloc_id} AND server_id IS NULL;"
+            )
+        }
+        _ => return,
+    };
+    let _ = run_panel_sql_blocking(&sql);
+}
+
+fn query_local_panel_db_blocking() -> (bool, Vec<PterodactylServerInfo>) {
     const PANEL_SQL: &str = "SELECT \
         LOWER(s.uuid), \
         COALESCE(s.uuidShort, ''), \
@@ -2604,32 +2763,10 @@ fn query_local_panel_db_blocking() -> (bool, Vec<PterodactylServerInfo>) {
         LEFT JOIN eggs e ON s.egg_id = e.id \
         LEFT JOIN nodes n ON s.node_id = n.id;";
 
-    let out = Command::new(&db_bin)
-        .env("MYSQL_PWD", &cfg.password)
-        .args([
-            "--connect-timeout=2",
-            "-h",
-            &cfg.host,
-            "-P",
-            &cfg.port,
-            "-u",
-            &cfg.username,
-            "-D",
-            &cfg.database,
-            "-N",
-            "-B",
-            "-e",
-            PANEL_SQL,
-        ])
-        .output();
-    let Ok(out) = out else {
-        return (false, Vec::new());
-    };
-    if !out.status.success() {
-        return (false, Vec::new());
+    match run_panel_sql_blocking(PANEL_SQL) {
+        Ok(stdout) => (true, parse_panel_tsv_rows(&stdout)),
+        Err(_) => (false, Vec::new()),
     }
-    let servers = parse_panel_tsv_rows(&String::from_utf8_lossy(&out.stdout));
-    (true, servers)
 }
 
 async fn get_pterodactyl_servers(
@@ -2677,6 +2814,342 @@ async fn get_pterodactyl_servers(
     (available, servers)
 }
 
+fn norm_node_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn match_ptero_node_id(
+    nodes: &[Node],
+    servers: &[Server],
+    alloc: &PteroAllocationRow,
+) -> Option<String> {
+    if let Some(srv) = servers
+        .iter()
+        .find(|s| s.pterodactyl_id.eq_ignore_ascii_case(&alloc.server_uuid))
+    {
+        return Some(srv.node_id.clone());
+    }
+    for key in [
+        alloc.ptero_node_name.trim(),
+        alloc.ptero_node_fqdn.trim(),
+        alloc.alloc_ip.trim(),
+    ] {
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(n) = nodes.iter().find(|n| {
+            n.name.eq_ignore_ascii_case(key) || n.id.eq_ignore_ascii_case(key) || n.tunnel_ip == key
+        }) {
+            return Some(n.id.clone());
+        }
+    }
+    let target_norm = norm_node_key(&alloc.ptero_node_name);
+    if !target_norm.is_empty() {
+        let matches: Vec<&Node> = nodes
+            .iter()
+            .filter(|n| {
+                let nid = norm_node_key(&n.id);
+                let nname = norm_node_key(&n.name);
+                nid == target_norm || nname == target_norm
+            })
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0].id.clone());
+        }
+    }
+    None
+}
+
+fn choose_gateway_public_ip(alloc: &PteroAllocationRow, gateway_ips: &[String]) -> Option<String> {
+    let alias = alloc.ip_alias.trim();
+    if !alias.is_empty() && validate_ipv4(alias).is_ok() && gateway_ips.iter().any(|g| g == alias) {
+        return Some(alias.to_string());
+    }
+    gateway_ips
+        .iter()
+        .find(|ip| {
+            ip.parse::<Ipv4Addr>()
+                .is_ok_and(|a| !a.is_private() && !a.is_loopback())
+        })
+        .or_else(|| gateway_ips.first())
+        .cloned()
+}
+
+fn infer_allocation_protocol(
+    alloc: &PteroAllocationRow,
+    heartbeats: &[NodeHeartbeat],
+    node_id: &str,
+) -> &'static str {
+    let egg_lower = alloc.egg_name.to_ascii_lowercase();
+    if matches!(alloc.alloc_port, 19132..=19139 | 19164 | 24454 | 25597)
+        || egg_lower.contains("bedrock")
+        || egg_lower.contains("geyser")
+        || egg_lower.contains("nukkit")
+        || egg_lower.contains("pocketmine")
+        || egg_lower.contains("pmmp")
+        || egg_lower.contains("voice")
+    {
+        return "udp";
+    }
+    if egg_lower.contains("source")
+        || egg_lower.contains("rust")
+        || egg_lower.contains("ark")
+        || alloc.alloc_port == 27015
+    {
+        return "both";
+    }
+    if let Some(hb) = heartbeats.iter().find(|h| h.node_id == node_id) {
+        let mut has_tcp = false;
+        let mut has_udp = false;
+        for rp in &hb.reported_ports {
+            if rp.port == alloc.alloc_port {
+                match rp.protocol {
+                    crate::protocol::ProtocolType::Tcp => has_tcp = true,
+                    crate::protocol::ProtocolType::Udp => has_udp = true,
+                    crate::protocol::ProtocolType::Both => {
+                        has_tcp = true;
+                        has_udp = true;
+                    }
+                }
+            }
+        }
+        if has_udp && !has_tcp {
+            return "udp";
+        }
+    }
+    "tcp"
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PanelAllocSyncOutcome {
+    created_logs: Vec<String>,
+    deleted_logs: Vec<String>,
+    alias_updates: Vec<(i64, Option<String>)>,
+    changed_nodes: BTreeSet<String>,
+    state_changed: bool,
+}
+
+/// Synchronizes Pterodactyl assigned allocations into WireNet desired state with atomic single-IP port
+/// allocation and two-step verified deletion.
+fn reconcile_panel_allocations_with<V>(
+    store: &Store,
+    gateway_ips: &[String],
+    allocs: &[PteroAllocationRow],
+    mut verify_missing: V,
+) -> Result<PanelAllocSyncOutcome>
+where
+    V: FnMut(i64, &str) -> Option<(bool, bool)>,
+{
+    let mut outcome = PanelAllocSyncOutcome::default();
+    let state = store.state()?;
+    let mut tracked_by_id: HashMap<i64, crate::controller::PteroSyncedAllocation> = store
+        .list_ptero_synced_allocations()?
+        .into_iter()
+        .map(|row| (row.alloc_id, row))
+        .collect();
+    let map_by_id: HashMap<String, &crate::controller::Mapping> =
+        state.mappings.iter().map(|m| (m.id.clone(), m)).collect();
+    let mut active_ids = HashSet::new();
+
+    for alloc in allocs {
+        active_ids.insert(alloc.alloc_id);
+        let Some(node_id) = match_ptero_node_id(&state.nodes, &state.servers, alloc) else {
+            continue;
+        };
+
+        if let Some(prev) = tracked_by_id.get(&alloc.alloc_id).cloned() {
+            if let Some(existing_map) = map_by_id.get(&prev.mapping_id) {
+                if prev.ptero_uuid.eq_ignore_ascii_case(&alloc.server_uuid)
+                    && prev.backend_port == alloc.alloc_port
+                    && existing_map.node_id == node_id
+                {
+                    if prev.missing_streak > 0 {
+                        let _ = store.upsert_ptero_synced_allocation(
+                            alloc.alloc_id,
+                            &prev.mapping_id,
+                            &prev.server_id,
+                            &alloc.server_uuid,
+                            alloc.alloc_port,
+                        );
+                    }
+                    if alloc.ip_alias.trim() != existing_map.public_ip {
+                        outcome
+                            .alias_updates
+                            .push((alloc.alloc_id, Some(existing_map.public_ip.clone())));
+                    }
+                    continue;
+                }
+                // Reassigned in Panel to a different server, node, or backend port: replace tracked mapping cleanly.
+                let _ = store.delete_ptero_synced_allocation(alloc.alloc_id, false, "ptero:sync");
+                outcome.state_changed = true;
+                outcome.changed_nodes.insert(existing_map.node_id.clone());
+            }
+        }
+
+        let Some(public_ip) = choose_gateway_public_ip(alloc, gateway_ips) else {
+            continue;
+        };
+        let proto = infer_allocation_protocol(alloc, &state.node_heartbeats, &node_id);
+        let res = store.assign_port_atomic(
+            AtomicAssignRequest {
+                node_id: node_id.clone(),
+                pterodactyl_id: alloc.server_uuid.clone(),
+                display_name: alloc.server_name.clone(),
+                owner_email: alloc.owner_email.clone(),
+                customer_id: alloc.owner_username.clone(),
+                public_ip: public_ip.clone(),
+                public_port: None,
+                backend_port: alloc.alloc_port,
+                protocol: proto.to_string(),
+                mapping_id: None,
+                reuse_existing_for_port: true,
+                allow_node_move: true,
+            },
+            "ptero:sync",
+        )?;
+
+        store.upsert_ptero_synced_allocation(
+            alloc.alloc_id,
+            &res.mapping_id,
+            &res.server_id,
+            &alloc.server_uuid,
+            alloc.alloc_port,
+        )?;
+        tracked_by_id.remove(&alloc.alloc_id);
+
+        if alloc.ip_alias.trim() != res.public_ip {
+            outcome
+                .alias_updates
+                .push((alloc.alloc_id, Some(res.public_ip.clone())));
+        }
+        if res.created {
+            outcome.state_changed = true;
+            outcome.changed_nodes.insert(node_id.clone());
+            outcome.created_logs.push(format!(
+                "Panel alloc #{} ({}) -> {}:{} ({}/{})",
+                alloc.alloc_id,
+                if alloc.server_name.is_empty() {
+                    &alloc.server_uuid
+                } else {
+                    &alloc.server_name
+                },
+                res.public_ip,
+                res.public_port,
+                node_id,
+                res.backend_port,
+            ));
+        }
+    }
+
+    for (_, tracked_row) in tracked_by_id {
+        if active_ids.contains(&tracked_row.alloc_id) {
+            continue;
+        }
+        // Layer 1 & 2 verification: require positive DB confirmation that the allocation is gone/unassigned.
+        let Some((still_assigned, server_exists)) =
+            verify_missing(tracked_row.alloc_id, &tracked_row.ptero_uuid)
+        else {
+            continue;
+        };
+        if still_assigned {
+            let _ = store.upsert_ptero_synced_allocation(
+                tracked_row.alloc_id,
+                &tracked_row.mapping_id,
+                &tracked_row.server_id,
+                &tracked_row.ptero_uuid,
+                tracked_row.backend_port,
+            );
+            continue;
+        }
+        let streak = store.bump_ptero_missing_streak(tracked_row.alloc_id)?;
+        if streak < 2 {
+            continue;
+        }
+        if let Some((mapping_id, removed_srv)) = store.delete_ptero_synced_allocation(
+            tracked_row.alloc_id,
+            !server_exists,
+            "ptero:sync",
+        )? {
+            if let Some(m) = map_by_id.get(&mapping_id) {
+                outcome.changed_nodes.insert(m.node_id.clone());
+            }
+            outcome.alias_updates.push((tracked_row.alloc_id, None));
+            outcome.state_changed = true;
+            outcome.deleted_logs.push(format!(
+                "Verified Panel alloc #{} deletion -> removed {mapping_id}{}",
+                tracked_row.alloc_id,
+                removed_srv
+                    .as_deref()
+                    .map(|s| format!(" and orphan server {s}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+
+    Ok(outcome)
+}
+
+async fn run_ptero_allocation_sync(app: AppState) {
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    loop {
+        let (_os, _disk, host_ips) = cached_slow_host_info(&app).await;
+        let mut gateway_ips = host_ips;
+        if let Ok(st) = app.store.state() {
+            for m in &st.mappings {
+                if !gateway_ips.iter().any(|ip| ip == &m.public_ip) {
+                    gateway_ips.push(m.public_ip.clone());
+                }
+            }
+        }
+        let store = app.store.clone();
+        let res = tokio::task::spawn_blocking(move || -> Option<PanelAllocSyncOutcome> {
+            let (available, allocs) = query_panel_allocations_blocking();
+            if !available {
+                return None;
+            }
+            let outcome = reconcile_panel_allocations_with(
+                &store,
+                &gateway_ips,
+                &allocs,
+                verify_panel_alloc_missing_blocking,
+            )
+            .ok()?;
+            for &(alloc_id, ref ip_opt) in &outcome.alias_updates {
+                update_panel_alloc_alias_blocking(alloc_id, ip_opt.as_deref());
+            }
+            Some(outcome)
+        })
+        .await;
+
+        if let Ok(Some(outcome)) = res {
+            for msg in &outcome.created_logs {
+                log_event(&app, "INFO", "PTERO-SYNC", msg).await;
+            }
+            for msg in &outcome.deleted_logs {
+                log_event(&app, "WARN", "PTERO-SYNC", msg).await;
+            }
+            if outcome.state_changed {
+                let target_nodes: Vec<String> = outcome.changed_nodes.iter().cloned().collect();
+                let nodes_arg = (!target_nodes.is_empty()).then_some(target_nodes.as_slice());
+                let (reconciled, detail) =
+                    reconcile_gateway_and_nodes(&app, nodes_arg, "ptero:sync").await;
+                log_event(
+                    &app,
+                    if reconciled { "INFO" } else { "WARN" },
+                    "PTERO-SYNC",
+                    &format!("Applied Panel allocation sync -> {detail}"),
+                )
+                .await;
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 async fn pterodactyl_servers_handler(
     headers: HeaderMap,
     Query(query): Query<PteroServersQuery>,
@@ -2697,7 +3170,6 @@ async fn assign_port_handler(
     Json(input): Json<AssignPortInput>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let actor = authorize_request(&headers, &app, true).await?;
-    let state = app.store.state().map_err(ApiError::from)?;
     let proto = input.protocol.trim().to_ascii_lowercase();
     let ptero_key = input
         .pterodactyl_uuid
@@ -2766,82 +3238,30 @@ async fn assign_port_handler(
         .unwrap_or("auto")
         .to_string();
 
-    let server_id =
-        if let Some(existing_srv) = state.servers.iter().find(|s| {
-            s.node_id == input.node_id && s.pterodactyl_id.eq_ignore_ascii_case(&ptero_key)
-        }) {
-            if !resolved_display_name.is_empty()
-                || !resolved_owner_email.is_empty()
-                || resolved_customer_id != "auto"
-            {
-                let _ = app.store.sync_pterodactyl_metadata(&[(
-                    ptero_key.clone(),
-                    resolved_display_name.clone(),
-                    resolved_owner_email.clone(),
-                    resolved_customer_id.clone(),
-                )]);
-            }
-            existing_srv.id.clone()
-        } else {
-            let mut idx = state.servers.len() + 1;
-            let short: String = ptero_key
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .take(10)
-                .collect();
-            let mut candidate = format!("srv-{}-{short}", input.node_id);
-            while state.servers.iter().any(|s| s.id == candidate) {
-                idx += 1;
-                candidate = format!("srv-{}-{idx}", input.node_id);
-            }
-            app.store
-                .add_server(
-                    ServerInput {
-                        id: candidate.clone(),
-                        node_id: input.node_id.clone(),
-                        customer_id: resolved_customer_id.clone(),
-                        pterodactyl_id: ptero_key.clone(),
-                        display_name: resolved_display_name.clone(),
-                        owner_email: resolved_owner_email.clone(),
-                    },
-                    &actor.label(),
-                )
-                .map_err(ApiError::from)?;
-            candidate
-        };
-
-    let public_port = match input.public_port.filter(|&p| p > 0) {
-        Some(p) => p,
-        None => app
-            .store
-            .suggest_free_public_port(&input.public_ip, input.backend_port, &proto)
-            .map_err(ApiError::from)?,
-    };
-
-    let mut map_id = input
-        .mapping_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("map-{}-{proto}-{public_port}", input.node_id));
-    while state.mappings.iter().any(|m| m.id == map_id) {
-        map_id = format!("{map_id}-{}", random_hex(2));
-    }
-
-    app.store
-        .add_mapping(
-            MappingInput {
-                id: map_id.clone(),
-                server_id: server_id.clone(),
-                public_ip: input.public_ip.trim().to_string(),
-                public_port,
+    let assigned = app
+        .store
+        .assign_port_atomic(
+            AtomicAssignRequest {
+                node_id: input.node_id.clone(),
+                pterodactyl_id: ptero_key,
+                display_name: resolved_display_name,
+                owner_email: resolved_owner_email,
+                customer_id: resolved_customer_id,
+                public_ip: input.public_ip.clone(),
+                public_port: input.public_port.filter(|&p| p > 0),
                 backend_port: input.backend_port,
                 protocol: proto.clone(),
+                mapping_id: input.mapping_id,
+                reuse_existing_for_port: false,
+                allow_node_move: false,
             },
             &actor.label(),
         )
         .map_err(ApiError::from)?;
 
-    let (reconciled, detail) = try_reconcile(&app).await;
+    let target_nodes = [input.node_id.clone()];
+    let (reconciled, detail) =
+        reconcile_gateway_and_nodes(&app, Some(&target_nodes), &actor.label()).await;
     let detected_image = input
         .container_image
         .as_deref()
@@ -2853,28 +3273,35 @@ async fn assign_port_handler(
         "INFO",
         "CONTROLLER",
         &format!(
-            "Auto-assigned {map_id}: {}:{} -> {} ({}:{}/{proto}; image={detected_image})",
-            input.public_ip.trim(),
-            public_port,
-            server_id,
+            "Auto-assigned {}: {}:{} -> {} ({}:{}/{}; image={detected_image})",
+            assigned.mapping_id,
+            assigned.public_ip,
+            assigned.public_port,
+            assigned.server_id,
             input.node_id,
-            input.backend_port
+            assigned.backend_port,
+            assigned.protocol,
         ),
     )
     .await;
 
     Ok((
-        StatusCode::CREATED,
+        if assigned.created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
         Json(serde_json::json!({
             "ok": true,
+            "created": assigned.created,
             "reconciled": reconciled,
             "detail": detail,
-            "mapping_id": map_id,
-            "server_id": server_id,
-            "public_ip": input.public_ip.trim(),
-            "public_port": public_port,
-            "backend_port": input.backend_port,
-            "protocol": proto,
+            "mapping_id": assigned.mapping_id,
+            "server_id": assigned.server_id,
+            "public_ip": assigned.public_ip,
+            "public_port": assigned.public_port,
+            "backend_port": assigned.backend_port,
+            "protocol": assigned.protocol,
         })),
     ))
 }
@@ -2889,7 +3316,7 @@ async fn create_mapping(
     app.store
         .add_mapping(input, &actor.label())
         .map_err(ApiError::from)?;
-    let (reconciled, detail) = try_reconcile(&app).await;
+    let (reconciled, detail) = reconcile_gateway_and_nodes(&app, None, &actor.label()).await;
     log_event(
         &app,
         "INFO",
@@ -2917,7 +3344,7 @@ async fn update_mapping_handler(
     app.store
         .update_mapping(&id, input, &actor.label())
         .map_err(ApiError::from)?;
-    let (reconciled, detail) = try_reconcile(&app).await;
+    let (reconciled, detail) = reconcile_gateway_and_nodes(&app, None, &actor.label()).await;
     log_event(
         &app,
         "INFO",
@@ -2941,7 +3368,7 @@ async fn enable_mapping(
     app.store
         .toggle_mapping(&id, true, &actor.label())
         .map_err(ApiError::from)?;
-    let (reconciled, detail) = try_reconcile(&app).await;
+    let (reconciled, detail) = reconcile_gateway_and_nodes(&app, None, &actor.label()).await;
     log_event(
         &app,
         "INFO",
@@ -2965,7 +3392,7 @@ async fn disable_mapping(
     app.store
         .toggle_mapping(&id, false, &actor.label())
         .map_err(ApiError::from)?;
-    let (reconciled, detail) = try_reconcile(&app).await;
+    let (reconciled, detail) = reconcile_gateway_and_nodes(&app, None, &actor.label()).await;
     log_event(
         &app,
         "WARN",
@@ -2989,7 +3416,7 @@ async fn delete_mapping(
     app.store
         .remove_mapping(&id, &actor.label())
         .map_err(ApiError::from)?;
-    let (reconciled, detail) = try_reconcile(&app).await;
+    let (reconciled, detail) = reconcile_gateway_and_nodes(&app, None, &actor.label()).await;
     log_event(
         &app,
         "WARN",
@@ -4928,6 +5355,94 @@ mod tests {
             .to_ascii_lowercase()
             .contains("content-type: image/png"));
         srv.abort();
+    }
+
+    #[test]
+    fn test_ptero_allocation_sync_single_ip_and_verified_delete() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let pk1 = "aGVsbG93b3JsZHByaXZhdGVrZXkxMjM0NTY3ODkwMTI=";
+        let pk2 = "bGVsbG93b3JsZHByaXZhdGVrZXkxMjM0NTY3ODkwMTI=";
+        for (id, name, ip, pk) in [
+            ("node-1", "AWS-Node-1-Ubuntu", "10.200.0.2", pk1),
+            ("node-2", "AWS-Node-2-Debian", "10.200.0.3", pk2),
+        ] {
+            store
+                .add_node(
+                    NodeInput {
+                        id: id.into(),
+                        name: name.into(),
+                        tunnel_ip: ip.into(),
+                        public_key: pk.into(),
+                    },
+                    "test",
+                )
+                .unwrap();
+        }
+
+        let gw_ips = vec!["198.51.100.10".to_string()];
+        let initial_allocs = vec![
+            PteroAllocationRow {
+                alloc_id: 1,
+                server_uuid: "11111111-1111-1111-1111-111111111111".into(),
+                server_name: "Lobby".into(),
+                owner_username: "admin".into(),
+                owner_email: "admin@example.invalid".into(),
+                ptero_node_name: "AWS-Node-1-Ubuntu".into(),
+                ptero_node_fqdn: "n1.example.invalid".into(),
+                alloc_ip: "0.0.0.0".into(),
+                alloc_port: 25565,
+                ip_alias: "".into(),
+                egg_name: "Paper".into(),
+            },
+            // Same backend port 25565 on node-2: single Gateway IP algorithm must assign 25566 automatically!
+            PteroAllocationRow {
+                alloc_id: 2,
+                server_uuid: "22222222-2222-2222-2222-222222222222".into(),
+                server_name: "Survival".into(),
+                owner_username: "player1".into(),
+                owner_email: "p1@example.invalid".into(),
+                ptero_node_name: "AWS-Node-2-Debian".into(),
+                ptero_node_fqdn: "n2.example.invalid".into(),
+                alloc_ip: "0.0.0.0".into(),
+                alloc_port: 25565,
+                ip_alias: "".into(),
+                egg_name: "Paper".into(),
+            },
+        ];
+
+        let out1 = reconcile_panel_allocations_with(&store, &gw_ips, &initial_allocs, |_, _| None)
+            .unwrap();
+        assert!(out1.state_changed);
+        assert_eq!(out1.created_logs.len(), 2);
+        let st = store.state().unwrap();
+        assert_eq!(st.mappings.len(), 2);
+        let mut ports: Vec<u16> = st.mappings.iter().map(|m| m.public_port).collect();
+        ports.sort_unstable();
+        assert_eq!(ports, vec![25565, 25566]);
+
+        // Suppose alloc #2 is removed from list, but DB point-verify returns None (transient error) -> must NOT delete!
+        let only_1 = vec![initial_allocs[0].clone()];
+        let out_err =
+            reconcile_panel_allocations_with(&store, &gw_ips, &only_1, |_, _| None).unwrap();
+        assert!(!out_err.state_changed);
+        assert_eq!(store.state().unwrap().mappings.len(), 2);
+
+        // Pass 1 verified missing (alloc_assigned=false, server_exists=false) -> streak=1, NOT deleted yet!
+        let out_v1 =
+            reconcile_panel_allocations_with(&store, &gw_ips, &only_1, |_, _| Some((false, false)))
+                .unwrap();
+        assert!(!out_v1.state_changed);
+        assert_eq!(store.state().unwrap().mappings.len(), 2);
+
+        // Pass 2 verified missing -> streak=2, deleted mapping + orphan server #2!
+        let out_v2 =
+            reconcile_panel_allocations_with(&store, &gw_ips, &only_1, |_, _| Some((false, false)))
+                .unwrap();
+        assert!(out_v2.state_changed);
+        assert_eq!(out_v2.deleted_logs.len(), 1);
+        let st_after = store.state().unwrap();
+        assert_eq!(st_after.mappings.len(), 1);
+        assert_eq!(st_after.servers.len(), 1);
     }
 
     async fn raw_http(

@@ -2960,7 +2960,28 @@ function renderStateTables(state) {
   }
 
   const nodeIpById = Object.fromEntries(nodes.map(n => [n.id, n.tunnel_ip]));
+  const srvById = Object.fromEntries(allSrvs.map(s => [s.id, s]));
   const maps = allMaps;
+
+  function containerRuntimeBadge(nodeId, backendPort, proto, srvUuid = null) {
+    const hb = hbs[nodeId];
+    if (!hb || !hb.online) {
+      return '<span class="pill err" style="font-size:10px;padding:1px 6px" title="Node control stream offline">NODE OFFLINE</span>';
+    }
+    const ports = hb.reported_ports || [];
+    const reqProto = String(proto || '').toLowerCase();
+    const match = ports.find(rp => {
+      if (backendPort != null && Number(rp.port) !== Number(backendPort)) return false;
+      if (srvUuid && rp.pterodactyl_uuid && rp.pterodactyl_uuid.toLowerCase() !== srvUuid.toLowerCase()) return false;
+      const rproto = String(rp.protocol || 'tcp').toLowerCase();
+      return !reqProto || reqProto === 'both' || rproto === 'both' || rproto === reqProto;
+    });
+    if (match) {
+      const cip = match.container_ip || '127.0.0.1';
+      return `<span class="pill ok mono" style="font-size:10px;padding:1px 6px" title="Container running and DNAT armed">RUNNING · ${esc(cip)}</span>`;
+    }
+    return '<span class="pill warn" style="font-size:10px;padding:1px 6px" title="Node online, Docker container is stopped or booting">STOPPED</span>';
+  }
 
   if (activeTab === 'ingress') {
     const mb = document.getElementById('mappingsBody');
@@ -2972,27 +2993,34 @@ function renderStateTables(state) {
       if (msf === 'ACTIVE' && !m.enabled) return false;
       if (msf === 'DISABLED' && m.enabled) return false;
       if (mq) {
-        const hay = `${m.id} ${m.server_id} ${m.node_id} ${m.public_ip}:${m.public_port} ${nodeIpById[m.node_id] || ''}:${m.backend_port} ${m.protocol}`.toLowerCase();
+        const msrv = srvById[m.server_id];
+        const hay = `${m.id} ${m.server_id} ${msrv?.display_name || ''} ${m.node_id} ${m.public_ip}:${m.public_port} ${nodeIpById[m.node_id] || ''}:${m.backend_port} ${m.protocol}`.toLowerCase();
         if (!hay.includes(mq)) return false;
       }
       return true;
     });
     const mbHtml = filtMaps.length === 0
       ? '<tr><td colspan="7" class="muted">No ingress mappings match filter.</td></tr>'
-      : filtMaps.map(m => `
+      : filtMaps.map(m => {
+        const msrv = srvById[m.server_id];
+        const mp = msrv && pteroServersByUuid.get(String(msrv.pterodactyl_id || '').toLowerCase());
+        const srvTitle = (msrv && msrv.display_name && msrv.display_name.toLowerCase() !== String(msrv.pterodactyl_id || '').toLowerCase()) ? msrv.display_name : (mp && mp.name) || '';
+        const rtPill = containerRuntimeBadge(m.node_id, m.backend_port, m.protocol);
+        return `
         <tr>
           <td class="mono">${esc(m.id)}</td>
-          <td class="mono">${esc(m.server_id)}</td>
+          <td><div class="mono">${esc(m.server_id)}</div>${srvTitle ? `<div class="muted" style="font-size:11px">${esc(srvTitle)}</div>` : ''}</td>
           <td class="mono">${esc(m.public_ip)}:${Number(m.public_port)}</td>
           <td class="mono">${esc(nodeIpById[m.node_id] || m.node_id)}:${Number(m.backend_port)}</td>
           <td><span class="pill accent mono">${esc(m.protocol.toUpperCase())}</span></td>
-          <td><span class="pill ${m.enabled ? 'ok' : 'err'}">${m.enabled ? 'ACTIVE' : 'DISABLED'}</span></td>
+          <td><div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center"><span class="pill ${m.enabled ? 'ok' : 'err'}">${m.enabled ? 'ACTIVE' : 'DISABLED'}</span>${rtPill}</div></td>
           <td class="row-actions">
             <button type="button" class="btn btn-secondary btn-sm" onclick="openMappingModal('${esc(m.id)}')">Edit</button>
             <button type="button" class="btn btn-secondary btn-sm" onclick="toggleMapping('${esc(m.id)}',${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>
             <button type="button" class="btn btn-danger btn-sm" onclick="deleteMapping('${esc(m.id)}')">Delete</button>
           </td>
-        </tr>`).join('');
+        </tr>`;
+      }).join('');
     setHtmlIfChanged(mb, mbHtml);
 
     const sb = document.getElementById('serversBody');
@@ -3010,13 +3038,15 @@ function renderStateTables(state) {
         const oUser = (s.customer_id && s.customer_id !== 'auto') ? s.customer_id : ((p && p.owner_username) || s.customer_id);
         const eggPill = p && p.egg_name ? ` <span class="pill accent" style="font-size:10px;padding:1px 6px">${esc(p.egg_name)}</span>` : '';
         const specs = formatPanelSpecs(p);
+        const srvMap = maps.find(m => m.server_id === s.id);
+        const srvRt = containerRuntimeBadge(s.node_id, srvMap ? srvMap.backend_port : null, srvMap ? srvMap.protocol : null, s.pterodactyl_id);
         return `
         <tr>
           <td class="mono">${esc(s.id)}</td>
           <td><div><strong>${esc(dName)}</strong>${eggPill}</div><div class="muted mono cell-wrap" style="font-size:11px">${esc(s.pterodactyl_id)}${specs ? ` · ${esc(specs)}` : ''}</div></td>
           <td class="mono">${esc(s.node_id)}</td>
           <td><div class="mono">${esc(oUser)}${p && p.owner_name ? ` <span class="muted">(${esc(p.owner_name)})</span>` : ''}</div><div class="muted cell-wrap" style="font-size:11px">${esc(oEmail || 'No owner email')}</div></td>
-          <td><span class="pill ${s.state === 'suspended' ? 'warn' : 'ok'}">${esc((s.state || 'active').toUpperCase())}</span></td>
+          <td><div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center"><span class="pill ${s.state === 'suspended' ? 'warn' : 'ok'}">${esc((s.state || 'active').toUpperCase())}</span>${srvRt}</div></td>
           <td class="row-actions">
             <button type="button" class="btn btn-secondary btn-sm" onclick="openServerModal('${esc(s.id)}')">Edit</button>
             <button type="button" class="btn btn-danger btn-sm" onclick="deleteServer('${esc(s.id)}')">Delete</button>

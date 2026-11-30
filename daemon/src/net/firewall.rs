@@ -859,6 +859,14 @@ impl FirewallEngine {
                 validated_rules.push((r, proto));
             }
         }
+        for (raw_proto, port) in &opts.extra_protected_ports {
+            if *port == 0 {
+                continue;
+            }
+            for proto in expand_protos(raw_proto)? {
+                protected_ports.insert((proto, *port));
+            }
+        }
 
         let mut s = String::new();
         s.push_str("#!/usr/sbin/nft -f\n");
@@ -881,10 +889,10 @@ impl FirewallEngine {
         ));
         s.push_str("    }\n\n");
 
-        // 2. Output Mangle: restore conntrack mark for host-networked game processes
+        // 2. Output Mangle: restore conntrack mark for host-networked games AND kernel RST/ICMP replies when stopped
         s.push_str("    chain mangle_output {\n");
         s.push_str("        type route hook output priority mangle; policy accept;\n");
-        s.push_str("        ct state established,related meta mark set ct mark\n");
+        s.push_str("        ct mark != 0 meta mark set ct mark\n");
         s.push_str("    }\n\n");
 
         // 3. Direct Container DNAT (only for packets arriving over WireGuard tunnel)
@@ -1002,6 +1010,8 @@ pub struct NodeFirewallOptions {
     pub mss_clamp: Option<u16>,
     pub block_icmp_ping: bool,
     pub protect_direct_wan: bool,
+    /// Assigned ports whose container is currently stopped still need WAN ingress blocking without a bogus 127.0.0.1 DNAT.
+    pub extra_protected_ports: Vec<(String, u16)>,
 }
 
 impl Default for NodeFirewallOptions {
@@ -1010,6 +1020,7 @@ impl Default for NodeFirewallOptions {
             mss_clamp: Some(1360),
             block_icmp_ping: true,
             protect_direct_wan: true,
+            extra_protected_ports: Vec::new(),
         }
     }
 }
@@ -1345,6 +1356,7 @@ table inet wirenet_gateway {
                 mss_clamp: Some(1320),
                 block_icmp_ping: false,
                 protect_direct_wan: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1352,6 +1364,23 @@ table inet wirenet_gateway {
         assert!(node_open.contains("udp dport 19132"));
         assert!(!node_open.contains("echo-request"));
         assert!(!node_open.contains("ct state new counter name \"wirenet_node_drop_direct\" drop"));
+
+        let node_stopped = FirewallEngine::render_node_nftables_with_opts(
+            &[],
+            "wg0",
+            &NodeFirewallOptions {
+                mss_clamp: Some(1360),
+                block_icmp_ping: true,
+                protect_direct_wan: true,
+                extra_protected_ports: vec![("tcp".into(), 25566)],
+            },
+        )
+        .unwrap();
+        assert!(!node_stopped.contains("dnat to 127.0.0.1"));
+        assert!(node_stopped.contains("ct mark != 0 meta mark set ct mark"));
+        assert!(node_stopped.contains(
+            "iifname != \"wg0\" tcp dport 25566 counter name \"wirenet_node_drop_direct\" drop"
+        ));
 
         // Verify per-vector HTTP/TCP/UDP counters, @loyal_ipv4, and Under-Attack Lockdown rules
         let lock_nft = FirewallEngine::render_gateway_nftables_with_policy(

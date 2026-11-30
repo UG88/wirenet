@@ -148,6 +148,44 @@ pub struct Server {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug)]
+pub struct AtomicAssignRequest {
+    pub node_id: String,
+    pub pterodactyl_id: String,
+    pub display_name: String,
+    pub owner_email: String,
+    pub customer_id: String,
+    pub public_ip: String,
+    pub public_port: Option<u16>,
+    pub backend_port: u16,
+    pub protocol: String,
+    pub mapping_id: Option<String>,
+    pub reuse_existing_for_port: bool,
+    pub allow_node_move: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomicAssignResult {
+    pub created: bool,
+    pub server_id: String,
+    pub mapping_id: String,
+    pub public_ip: String,
+    pub public_port: u16,
+    pub backend_port: u16,
+    pub protocol: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PteroSyncedAllocation {
+    pub alloc_id: i64,
+    pub mapping_id: String,
+    pub server_id: String,
+    pub ptero_uuid: String,
+    pub backend_port: u16,
+    pub missing_streak: u32,
+    pub updated_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Mapping {
     pub id: String,
@@ -405,6 +443,15 @@ impl Store {
                  id TEXT PRIMARY KEY, node_id TEXT NOT NULL, action_json TEXT NOT NULL,
                  status TEXT NOT NULL, output TEXT NOT NULL DEFAULT '',
                  created_at INTEGER NOT NULL, finished_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS ptero_synced_allocations (
+                 alloc_id INTEGER PRIMARY KEY,
+                 mapping_id TEXT NOT NULL,
+                 server_id TEXT NOT NULL,
+                 ptero_uuid TEXT NOT NULL,
+                 backend_port INTEGER NOT NULL,
+                 missing_streak INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL
              );",
         )?;
         ensure_column(
@@ -638,8 +685,16 @@ impl Store {
                 "UPDATE bans SET mapping_id=NULL WHERE mapping_id IN (SELECT id FROM mappings WHERE server_id=?1)",
                 [id],
             );
+            let _ = db.execute(
+                "DELETE FROM ptero_synced_allocations WHERE server_id=?1",
+                [id],
+            );
             db.execute("DELETE FROM mappings WHERE server_id=?1", [id])?;
         }
+        let _ = db.execute(
+            "DELETE FROM ptero_synced_allocations WHERE server_id=?1",
+            [id],
+        );
         if db.execute("DELETE FROM servers WHERE id=?1", [id])? == 0 {
             bail!("server {id} not found");
         }
@@ -775,6 +830,10 @@ impl Store {
         let now = now();
         let db = self.db()?;
         let _ = db.execute("UPDATE bans SET mapping_id=NULL WHERE mapping_id=?1", [id]);
+        let _ = db.execute(
+            "DELETE FROM ptero_synced_allocations WHERE mapping_id=?1",
+            [id],
+        );
         if db.execute("DELETE FROM mappings WHERE id=?1", [id])? == 0 {
             bail!("mapping {id} not found");
         }
@@ -786,6 +845,248 @@ impl Store {
             "mapping removed from desired state",
             now,
         )
+    }
+
+    /// Atomically matches/creates the parent server, selects the next free public port on a Gateway IP
+    /// under an IMMEDIATE write lock, and inserts the mapping with zero multi-node/multi-caller races.
+    pub fn assign_port_atomic(
+        &self,
+        req: AtomicAssignRequest,
+        actor: &str,
+    ) -> Result<AtomicAssignResult> {
+        validate_id(&req.node_id)?;
+        validate_public_ip(&req.public_ip)?;
+        if req.backend_port == 0 {
+            bail!("backend_port must be in 1..=65535");
+        }
+        let ptero_key = req.pterodactyl_id.trim().to_string();
+        if ptero_key.is_empty() {
+            bail!("pterodactyl_id is required");
+        }
+        let proto = normalize_protocol(&req.protocol)?;
+        let public_ip = req.public_ip.trim().to_string();
+        let display_name = normalize_server_display_name(&req.display_name)?;
+        let owner_email = normalize_owner_email(&req.owner_email)?;
+        let customer_id = if req.customer_id.trim().is_empty() {
+            "auto".to_string()
+        } else {
+            req.customer_id.trim().chars().take(128).collect()
+        };
+        let now = now();
+
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let node_exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM nodes WHERE id=?1",
+                [req.node_id.trim()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if node_exists.is_none() {
+            bail!("node {} is not registered", req.node_id);
+        }
+
+        let existing_srv: Option<(String, String, String, String, String)> = tx
+            .query_row(
+                "SELECT id, node_id, customer_id, display_name, owner_email
+                 FROM servers WHERE LOWER(pterodactyl_id)=LOWER(?1) LIMIT 1",
+                [&ptero_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        let server_id = if let Some((sid, cur_node, cur_cust, cur_name, cur_email)) = existing_srv {
+            if cur_node != req.node_id.trim() {
+                if req.allow_node_move {
+                    tx.execute(
+                        "UPDATE servers SET node_id=?1 WHERE id=?2",
+                        params![req.node_id.trim(), sid],
+                    )?;
+                } else {
+                    bail!(
+                        "pterodactyl server {ptero_key} is already registered on node {cur_node}"
+                    );
+                }
+            }
+            if !display_name.is_empty()
+                && !display_name.eq_ignore_ascii_case(&ptero_key)
+                && (cur_name.is_empty() || cur_name.eq_ignore_ascii_case(&ptero_key))
+            {
+                tx.execute(
+                    "UPDATE servers SET display_name=?1 WHERE id=?2",
+                    params![display_name, sid],
+                )?;
+            }
+            if !owner_email.is_empty() && cur_email.is_empty() {
+                tx.execute(
+                    "UPDATE servers SET owner_email=?1 WHERE id=?2",
+                    params![owner_email, sid],
+                )?;
+            }
+            if customer_id != "auto" && cur_cust == "auto" {
+                tx.execute(
+                    "UPDATE servers SET customer_id=?1 WHERE id=?2",
+                    params![customer_id, sid],
+                )?;
+            }
+            sid
+        } else {
+            let short: String = ptero_key
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(10)
+                .collect();
+            let prefix = format!("srv-{}-", req.node_id.trim());
+            let mut candidate: String = format!("{prefix}{short}").chars().take(64).collect();
+            let mut idx = 2usize;
+            while tx
+                .query_row(
+                    "SELECT 1 FROM servers WHERE id=?1",
+                    [&candidate],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+            {
+                let suffix = format!("-{idx}");
+                let keep = 64usize.saturating_sub(suffix.len());
+                candidate = format!(
+                    "{}{}",
+                    format!("{prefix}{short}")
+                        .chars()
+                        .take(keep)
+                        .collect::<String>(),
+                    suffix
+                );
+                idx += 1;
+            }
+            validate_id(&candidate)?;
+            tx.execute(
+                "INSERT INTO servers (id,node_id,customer_id,pterodactyl_id,display_name,owner_email,state,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,'active',?7)",
+                params![
+                    candidate,
+                    req.node_id.trim(),
+                    customer_id,
+                    ptero_key,
+                    display_name,
+                    owner_email,
+                    now
+                ],
+            )?;
+            audit(
+                &tx,
+                actor,
+                "server.create",
+                &candidate,
+                "server auto-registered in atomic assignment",
+                now,
+            )?;
+            candidate
+        };
+
+        if req.reuse_existing_for_port && req.public_port.unwrap_or(0) == 0 {
+            let mut stmt = tx.prepare(
+                "SELECT id, public_ip, public_port, protocol FROM mappings
+                 WHERE server_id=?1 AND backend_port=?2 ORDER BY created_at ASC, id ASC",
+            )?;
+            let existing_maps: Vec<(String, String, u16, String)> = stmt
+                .query_map(params![&server_id, req.backend_port], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            if let Some((mid, mip, mport, mproto)) = existing_maps
+                .into_iter()
+                .find(|(_, _, _, mp)| protocols_conflict(proto, mp))
+            {
+                tx.commit()?;
+                return Ok(AtomicAssignResult {
+                    created: false,
+                    server_id,
+                    mapping_id: mid,
+                    public_ip: mip,
+                    public_port: mport,
+                    backend_port: req.backend_port,
+                    protocol: mproto,
+                });
+            }
+        }
+
+        let public_port = match req.public_port.filter(|&p| p > 0) {
+            Some(p) => {
+                ensure_endpoint_available_in_db(&tx, &public_ip, p, proto, None)?;
+                p
+            }
+            None => {
+                let candidate =
+                    next_free_port_in_db(&tx, &public_ip, req.backend_port.max(1024), proto)?;
+                ensure_endpoint_available_in_db(&tx, &public_ip, candidate, proto, None)?;
+                candidate
+            }
+        };
+
+        let base_map_id = req
+            .mapping_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("map-{}-{proto}-{public_port}", req.node_id.trim()));
+        let mut map_id: String = base_map_id.chars().take(64).collect();
+        let mut midx = 2usize;
+        while tx
+            .query_row("SELECT 1 FROM mappings WHERE id=?1", [&map_id], |_| Ok(()))
+            .optional()?
+            .is_some()
+        {
+            let suffix = format!("-{midx}");
+            let keep = 64usize.saturating_sub(suffix.len());
+            map_id = format!(
+                "{}{}",
+                base_map_id.chars().take(keep).collect::<String>(),
+                suffix
+            );
+            midx += 1;
+        }
+        validate_id(&map_id)?;
+
+        tx.execute(
+            "INSERT INTO mappings (id,server_id,public_ip,public_port,backend_port,protocol,enabled,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,1,?7)",
+            params![
+                map_id,
+                server_id,
+                public_ip,
+                public_port,
+                req.backend_port,
+                proto,
+                now
+            ],
+        )?;
+        audit(
+            &tx,
+            actor,
+            "mapping.create",
+            &map_id,
+            &format!(
+                "atomic assign {public_ip}:{public_port} -> {server_id}:{}/{}",
+                req.backend_port, proto
+            ),
+            now,
+        )?;
+        tx.commit()?;
+
+        Ok(AtomicAssignResult {
+            created: true,
+            server_id,
+            mapping_id: map_id,
+            public_ip,
+            public_port,
+            backend_port: req.backend_port,
+            protocol: proto.to_string(),
+        })
     }
 
     pub fn add_ban(&self, input: BanInput, actor: &str) -> Result<()> {
@@ -853,30 +1154,7 @@ impl Store {
         protocol: &str,
         ignore_mapping_id: Option<&str>,
     ) -> Result<()> {
-        let mut s = db.prepare(
-            "SELECT id, server_id, protocol FROM mappings WHERE public_ip=?1 AND public_port=?2",
-        )?;
-        let rows = s
-            .query_map(params![public_ip, public_port], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (cid, sid, existing_proto) in rows {
-            if ignore_mapping_id == Some(cid.as_str()) {
-                continue;
-            }
-            if protocols_conflict(protocol, &existing_proto) {
-                let suggested = next_free_port_in_db(db, public_ip, public_port, protocol)?;
-                bail!(
-                    "{public_ip}:{public_port}/{protocol} is already in use by mapping '{cid}' ({existing_proto}, server '{sid}'). Assign another Public IP or next free port {suggested}."
-                );
-            }
-        }
-        Ok(())
+        ensure_endpoint_available_in_db(db, public_ip, public_port, protocol, ignore_mapping_id)
     }
 
     pub fn remove_ban(&self, id: i64, actor: &str) -> Result<()> {
@@ -1183,6 +1461,21 @@ impl Store {
             .filter(|m| (1280..=1500).contains(m))
     }
 
+    /// Marks a node online on control reconnect without wiping previously reported container ports.
+    pub fn mark_node_online(&self, node_id: &str, virtual_ip: &str) -> Result<()> {
+        let now = now();
+        let db = self.db()?;
+        db.execute(
+            "INSERT INTO node_heartbeats (node_id,virtual_ip,reported_ports_json,last_seen_at,metrics_json)
+             VALUES (?1,?2,'[]',?3,'{}')
+             ON CONFLICT(node_id) DO UPDATE SET
+               virtual_ip=excluded.virtual_ip,
+               last_seen_at=excluded.last_seen_at",
+            params![node_id, virtual_ip, now],
+        )?;
+        Ok(())
+    }
+
     pub fn record_node_heartbeat(
         &self,
         node_id: &str,
@@ -1356,6 +1649,202 @@ impl Store {
             params![status, output, now, cmd_id],
         )?;
         Ok(())
+    }
+
+    pub fn online_node_ids(&self, max_age_secs: i64) -> Vec<String> {
+        let cutoff = now().saturating_sub(max_age_secs);
+        let Ok(db) = self.db() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = db.prepare(
+            "SELECT h.node_id FROM node_heartbeats h
+             INNER JOIN nodes n ON n.id = h.node_id
+             WHERE h.last_seen_at >= ?1 AND n.status != 'disabled'
+             ORDER BY h.node_id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([cutoff], |r| r.get(0))
+            .map(|rows| rows.filter_map(|x| x.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Enqueues `NodeRemoteAction::Reconcile` only if no pending/running reconcile is already queued for that node.
+    pub fn enqueue_node_reconcile_if_idle(&self, node_id: &str, actor: &str) -> Result<bool> {
+        validate_id(node_id)?;
+        let db = self.db()?;
+        let active: Option<String> = db
+            .query_row(
+                "SELECT id FROM node_commands
+                 WHERE node_id=?1 AND status IN ('pending','running')
+                   AND action_json LIKE '%reconcile%' LIMIT 1",
+                [node_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active.is_some() {
+            return Ok(false);
+        }
+        let id = format!("cmd-rec-{}", now());
+        let suffix: u32 = rand::random();
+        let cmd_id: String = format!("{id}-{:04x}", suffix & 0xffff)
+            .chars()
+            .take(64)
+            .collect();
+        let action_json = serde_json::to_string(&NodeRemoteAction::Reconcile)?;
+        let ts = now();
+        db.execute(
+            "INSERT INTO node_commands (id,node_id,action_json,status,output,created_at,finished_at)
+             VALUES (?1,?2,?3,'pending','',?4,NULL)",
+            params![cmd_id, node_id, action_json, ts],
+        )?;
+        audit(
+            &db,
+            actor,
+            "node.command",
+            node_id,
+            &format!("queued reconcile {cmd_id}"),
+            ts,
+        )?;
+        Ok(true)
+    }
+
+    pub fn list_ptero_synced_allocations(&self) -> Result<Vec<PteroSyncedAllocation>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare(
+            "SELECT alloc_id, mapping_id, server_id, ptero_uuid, backend_port, missing_streak, updated_at
+             FROM ptero_synced_allocations ORDER BY alloc_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PteroSyncedAllocation {
+                    alloc_id: r.get(0)?,
+                    mapping_id: r.get(1)?,
+                    server_id: r.get(2)?,
+                    ptero_uuid: r.get(3)?,
+                    backend_port: r.get(4)?,
+                    missing_streak: r.get::<_, u32>(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_ptero_synced_allocation(
+        &self,
+        alloc_id: i64,
+        mapping_id: &str,
+        server_id: &str,
+        ptero_uuid: &str,
+        backend_port: u16,
+    ) -> Result<()> {
+        let now = now();
+        let db = self.db()?;
+        db.execute(
+            "INSERT INTO ptero_synced_allocations (alloc_id,mapping_id,server_id,ptero_uuid,backend_port,missing_streak,updated_at)
+             VALUES (?1,?2,?3,?4,?5,0,?6)
+             ON CONFLICT(alloc_id) DO UPDATE SET
+               mapping_id=excluded.mapping_id,
+               server_id=excluded.server_id,
+               ptero_uuid=excluded.ptero_uuid,
+               backend_port=excluded.backend_port,
+               missing_streak=0,
+               updated_at=excluded.updated_at",
+            params![alloc_id, mapping_id, server_id, ptero_uuid, backend_port, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn bump_ptero_missing_streak(&self, alloc_id: i64) -> Result<u32> {
+        let now = now();
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE ptero_synced_allocations SET missing_streak = missing_streak + 1, updated_at = ?2 WHERE alloc_id = ?1",
+            params![alloc_id, now],
+        )?;
+        let streak: u32 = tx
+            .query_row(
+                "SELECT missing_streak FROM ptero_synced_allocations WHERE alloc_id=?1",
+                [alloc_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        tx.commit()?;
+        Ok(streak)
+    }
+
+    /// Removes a verified-deleted Pterodactyl allocation's synced mapping (and its orphaned server if requested and empty).
+    pub fn delete_ptero_synced_allocation(
+        &self,
+        alloc_id: i64,
+        remove_orphan_server: bool,
+        actor: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let now = now();
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT mapping_id, server_id FROM ptero_synced_allocations WHERE alloc_id=?1",
+                [alloc_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((mapping_id, server_id)) = row else {
+            return Ok(None);
+        };
+        tx.execute(
+            "DELETE FROM ptero_synced_allocations WHERE alloc_id=?1",
+            [alloc_id],
+        )?;
+        let _ = tx.execute(
+            "UPDATE bans SET mapping_id=NULL WHERE mapping_id=?1",
+            [&mapping_id],
+        );
+        let removed_map = tx.execute("DELETE FROM mappings WHERE id=?1", [&mapping_id])?;
+        if removed_map > 0 {
+            audit(
+                &tx,
+                actor,
+                "mapping.delete",
+                &mapping_id,
+                &format!("verified Pterodactyl allocation #{alloc_id} removal"),
+                now,
+            )?;
+        }
+
+        let mut removed_server = None;
+        if remove_orphan_server {
+            let remaining_maps: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM mappings WHERE server_id=?1",
+                [&server_id],
+                |r| r.get(0),
+            )?;
+            let remaining_allocs: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM ptero_synced_allocations WHERE server_id=?1",
+                [&server_id],
+                |r| r.get(0),
+            )?;
+            if remaining_maps == 0
+                && remaining_allocs == 0
+                && tx.execute("DELETE FROM servers WHERE id=?1", [&server_id])? > 0
+            {
+                audit(
+                    &tx,
+                    actor,
+                    "server.delete",
+                    &server_id,
+                    "verified orphaned Pterodactyl server removed",
+                    now,
+                )?;
+                removed_server = Some(server_id);
+            }
+        }
+        tx.commit()?;
+        Ok(Some((mapping_id, removed_server)))
     }
 
     pub fn get_node_command(&self, cmd_id: &str) -> Result<Option<NodeCommandRecord>> {
@@ -1657,6 +2146,39 @@ fn audit(
 
 fn protocols_conflict(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || a.eq_ignore_ascii_case("both") || b.eq_ignore_ascii_case("both")
+}
+
+fn ensure_endpoint_available_in_db(
+    db: &Connection,
+    public_ip: &str,
+    public_port: u16,
+    protocol: &str,
+    ignore_mapping_id: Option<&str>,
+) -> Result<()> {
+    let mut s = db.prepare(
+        "SELECT id, server_id, protocol FROM mappings WHERE public_ip=?1 AND public_port=?2",
+    )?;
+    let rows = s
+        .query_map(params![public_ip, public_port], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (cid, sid, existing_proto) in rows {
+        if ignore_mapping_id == Some(cid.as_str()) {
+            continue;
+        }
+        if protocols_conflict(protocol, &existing_proto) {
+            let suggested = next_free_port_in_db(db, public_ip, public_port, protocol)?;
+            bail!(
+                "{public_ip}:{public_port}/{protocol} is already in use by mapping '{cid}' ({existing_proto}, server '{sid}'). Assign another Public IP or next free port {suggested}."
+            );
+        }
+    }
+    Ok(())
 }
 
 fn next_free_port_in_db(
@@ -2276,5 +2798,211 @@ mod tests {
         assert!(o_evict.set_changed);
         assert_eq!(o_evict.evicted_ips, vec!["198.51.100.77".to_string()]);
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn test_mark_node_online_preserves_reported_ports() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let valid_pk = "aGVsbG93b3JsZHByaXZhdGVrZXkxMjM0NTY3ODkwMTI=";
+        store
+            .add_node(
+                NodeInput {
+                    id: "node-1".into(),
+                    name: "Node One".into(),
+                    tunnel_ip: "10.200.0.2".into(),
+                    public_key: valid_pk.into(),
+                },
+                "test",
+            )
+            .unwrap();
+        store
+            .record_node_heartbeat(
+                "node-1",
+                "10.200.0.2",
+                &[PortMapping {
+                    port: 25565,
+                    protocol: crate::protocol::ProtocolType::Tcp,
+                    container_ip: Some("172.18.0.2".into()),
+                    container_port: 25565,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+
+        // Simulate TCP reconnect: mark_node_online must keep existing reported_ports until fresh PortSync arrives.
+        store.mark_node_online("node-1", "10.200.0.2").unwrap();
+        let st = store.state().unwrap();
+        assert_eq!(st.node_heartbeats[0].reported_ports.len(), 1);
+        assert_eq!(st.node_heartbeats[0].reported_ports[0].port, 25565);
+
+        // Once PortSync reports stopped container ([]), reported_ports updates to empty.
+        store
+            .record_node_heartbeat("node-1", "10.200.0.2", &[])
+            .unwrap();
+        assert!(store.state().unwrap().node_heartbeats[0]
+            .reported_ports
+            .is_empty());
+    }
+
+    #[test]
+    fn test_concurrent_single_gateway_assign_port_atomic() {
+        let db_path = std::env::temp_dir().join(format!(
+            "wirenet_concurrent_assign_{}_{}.db",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let store = Store::open(&db_path).unwrap();
+        let pk1 = "aGVsbG93b3JsZHByaXZhdGVrZXkxMjM0NTY3ODkwMTI=";
+        let pk2 = "bGVsbG93b3JsZHByaXZhdGVrZXkxMjM0NTY3ODkwMTI=";
+        for (id, ip, pk) in [("node-1", "10.200.0.2", pk1), ("node-2", "10.200.0.3", pk2)] {
+            store
+                .add_node(
+                    NodeInput {
+                        id: id.into(),
+                        name: id.into(),
+                        tunnel_ip: ip.into(),
+                        public_key: pk.into(),
+                    },
+                    "test",
+                )
+                .unwrap();
+        }
+
+        // Open independent SQLite handles per worker to verify cross-connection WAL IMMEDIATE queueing.
+        let mut handles = Vec::new();
+        for i in 0..10 {
+            let p = db_path.clone();
+            handles.push(std::thread::spawn(move || {
+                let s = Store::open(&p).unwrap();
+                let node_id = if i % 2 == 0 { "node-1" } else { "node-2" };
+                s.assign_port_atomic(
+                    AtomicAssignRequest {
+                        node_id: node_id.into(),
+                        pterodactyl_id: format!("11111111-0000-0000-0000-0000000000{i:02}"),
+                        display_name: format!("Server-{i}"),
+                        owner_email: format!("user{i}@example.invalid"),
+                        customer_id: format!("user{i}"),
+                        public_ip: "198.51.100.10".into(),
+                        public_port: None,
+                        backend_port: 25565,
+                        protocol: "tcp".into(),
+                        mapping_id: None,
+                        reuse_existing_for_port: true,
+                        allow_node_move: false,
+                    },
+                    "test-concurrent",
+                )
+            }));
+        }
+
+        let mut assigned_ports: Vec<u16> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().expect("atomic assign must succeed"))
+            .map(|res| {
+                assert!(res.created);
+                res.public_port
+            })
+            .collect();
+        assigned_ports.sort_unstable();
+        assert_eq!(assigned_ports, (25565..=25574).collect::<Vec<u16>>());
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn test_ptero_synced_allocation_verified_delete_lifecycle() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store
+            .add_node(
+                NodeInput {
+                    id: "node-1".into(),
+                    name: "AWS-Node-1".into(),
+                    tunnel_ip: "10.200.0.2".into(),
+                    public_key: "aGVsbG93b3JsZHByaXZhdGVrZXkxMjM0NTY3ODkwMTI=".into(),
+                },
+                "test",
+            )
+            .unwrap();
+        let a1 = store
+            .assign_port_atomic(
+                AtomicAssignRequest {
+                    node_id: "node-1".into(),
+                    pterodactyl_id: "aaaaaaaa-1111-2222-3333-444444444444".into(),
+                    display_name: "Lobby".into(),
+                    owner_email: "admin@example.invalid".into(),
+                    customer_id: "admin".into(),
+                    public_ip: "198.51.100.10".into(),
+                    public_port: None,
+                    backend_port: 25565,
+                    protocol: "tcp".into(),
+                    mapping_id: None,
+                    reuse_existing_for_port: true,
+                    allow_node_move: true,
+                },
+                "ptero-sync",
+            )
+            .unwrap();
+        let a2 = store
+            .assign_port_atomic(
+                AtomicAssignRequest {
+                    node_id: "node-1".into(),
+                    pterodactyl_id: "aaaaaaaa-1111-2222-3333-444444444444".into(),
+                    display_name: "Lobby".into(),
+                    owner_email: "admin@example.invalid".into(),
+                    customer_id: "admin".into(),
+                    public_ip: "198.51.100.10".into(),
+                    public_port: None,
+                    backend_port: 19132,
+                    protocol: "udp".into(),
+                    mapping_id: None,
+                    reuse_existing_for_port: true,
+                    allow_node_move: true,
+                },
+                "ptero-sync",
+            )
+            .unwrap();
+        assert_eq!(a1.server_id, a2.server_id);
+        store
+            .upsert_ptero_synced_allocation(
+                10,
+                &a1.mapping_id,
+                &a1.server_id,
+                "aaaaaaaa-1111-2222-3333-444444444444",
+                25565,
+            )
+            .unwrap();
+        store
+            .upsert_ptero_synced_allocation(
+                11,
+                &a2.mapping_id,
+                &a2.server_id,
+                "aaaaaaaa-1111-2222-3333-444444444444",
+                19132,
+            )
+            .unwrap();
+
+        assert_eq!(store.bump_ptero_missing_streak(11).unwrap(), 1);
+        assert_eq!(store.bump_ptero_missing_streak(11).unwrap(), 2);
+
+        // Removing second allocation preserves server because first mapping still exists.
+        let del11 = store
+            .delete_ptero_synced_allocation(11, true, "ptero-sync")
+            .unwrap()
+            .unwrap();
+        assert_eq!(del11.0, a2.mapping_id);
+        assert!(del11.1.is_none());
+        assert_eq!(store.state().unwrap().servers.len(), 1);
+
+        // Removing last allocation cleans up orphaned server when server no longer exists in Panel.
+        let del10 = store
+            .delete_ptero_synced_allocation(10, true, "ptero-sync")
+            .unwrap()
+            .unwrap();
+        assert_eq!(del10.0, a1.mapping_id);
+        assert_eq!(del10.1.as_deref(), Some(a1.server_id.as_str()));
+        assert!(store.state().unwrap().servers.is_empty());
+        assert!(store.state().unwrap().mappings.is_empty());
     }
 }
