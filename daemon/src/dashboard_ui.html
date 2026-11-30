@@ -2858,13 +2858,18 @@ function renderOverviewScopeOptions(sel, maps) {
   }
   for (const [serverId, serverMaps] of [...byServer.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const srv = serverById.get(serverId);
-    const title = (srv && srv.display_name) || serverId;
-    html.push(`<optgroup label="${esc(title)} · ${serverMaps.length} network(s)">`);
-    html.push(`<option value="server:${esc(serverId)}">All networks for ${esc(title)}</option>`);
-    for (const m of serverMaps.sort((a, b) => `${a.public_ip}:${a.public_port}/${a.protocol}`.localeCompare(`${b.public_ip}:${b.public_port}/${b.protocol}`))) {
-      const n = nodeById.get(m.node_id);
-      const sec = n && n.tunnel_ip ? `${n.tunnel_ip}:${Number(m.backend_port)}` : `${m.node_id}:${Number(m.backend_port)}`;
-      html.push(`<option value="mapping:${esc(m.id)}">${esc(m.public_ip)}:${Number(m.public_port)}/${esc(String(m.protocol).toUpperCase())} &rarr; ${esc(sec)}</option>`);
+    const ptero = srv ? pteroServersByUuid.get(String(srv.pterodactyl_id || '').toLowerCase()) : null;
+    const title = (srv && srv.display_name) || (ptero && ptero.name) || serverId;
+    const priPort = ptero && ptero.primary_port ? Number(ptero.primary_port) : null;
+    html.push(`<optgroup label="${esc(title)} · ${serverMaps.length} allocation(s)">`);
+    html.push(`<option value="server:${esc(serverId)}">All allocations for ${esc(title)}</option>`);
+    for (const m of serverMaps.sort((a, b) => {
+      const aPri = priPort && Number(a.backend_port) === priPort ? 0 : 1;
+      const bPri = priPort && Number(b.backend_port) === priPort ? 0 : 1;
+      return aPri - bPri || `${a.public_ip}:${a.public_port}/${a.protocol}`.localeCompare(`${b.public_ip}:${b.public_port}/${b.protocol}`);
+    })) {
+      const role = priPort && Number(m.backend_port) === priPort ? 'Primary' : 'Secondary';
+      html.push(`<option value="mapping:${esc(m.id)}">${role}: ${esc(m.public_ip)}:${Number(m.public_port)}/${esc(String(m.protocol).toUpperCase())}</option>`);
     }
     html.push('</optgroup>');
   }
@@ -5026,7 +5031,6 @@ function renderMcLiveStrip(probes) {
     return;
   }
   const srvMap = Object.fromEntries(((latestSnap.state && latestSnap.state.servers) || []).map(s => [s.id, s]));
-  const nodeMap = Object.fromEntries(((latestSnap.state && latestSnap.state.nodes) || []).map(n => [n.id, n]));
   const selectedScope = parseOverviewFlowScope();
   const visibleProbes = probes.filter(p => {
     if (selectedScope.kind === 'node') return p.node_id === selectedScope.id;
@@ -5034,21 +5038,37 @@ function renderMcLiveStrip(probes) {
     if (selectedScope.kind === 'mapping') return p.mapping_id === selectedScope.id;
     return true;
   });
-  const html = visibleProbes.map(p => {
-    const st = p.status || {};
-    const srv = srvMap[p.server_id];
-    const node = nodeMap[p.node_id];
+
+  // Group probes by server_id so each server shows its Primary port first and Secondary network allocations below.
+  const byServer = new Map();
+  for (const p of visibleProbes) {
+    if (!byServer.has(p.server_id)) byServer.set(p.server_id, []);
+    byServer.get(p.server_id).push(p);
+  }
+
+  const html = [...byServer.entries()].map(([serverId, srvProbes]) => {
+    const srv = srvMap[serverId];
     const ptero = srv ? pteroServersByUuid.get(String(srv.pterodactyl_id || '').toLowerCase()) : null;
     const title = (srv && srv.display_name && srv.display_name.toLowerCase() !== String(srv.pterodactyl_id || '').toLowerCase())
       ? srv.display_name
-      : ((ptero && ptero.name) || p.server_id);
-    const addr = `${p.public_ip}:${Number(p.public_port)}`;
-    const secIp = (node && node.tunnel_ip) ? node.tunnel_ip : p.node_id;
-    const secAddr = `${secIp}:${Number(p.backend_port)}`;
-    const selected = selectedScope.kind === 'mapping'
-      ? selectedScope.id === p.mapping_id
-      : (selectedScope.kind === 'server' && selectedScope.id === p.server_id)
-        || (selectedScope.kind === 'node' && selectedScope.id === p.node_id);
+      : ((ptero && ptero.name) || serverId);
+    const priPort = ptero && ptero.primary_port ? Number(ptero.primary_port) : null;
+    const sorted = [...srvProbes].sort((a, b) => {
+      const aPri = priPort && Number(a.backend_port) === priPort ? 0 : 1;
+      const bPri = priPort && Number(b.backend_port) === priPort ? 0 : 1;
+      const aOn = a.status && a.status.online ? 0 : 1;
+      const bOn = b.status && b.status.online ? 0 : 1;
+      const aTcp = String(a.protocol || '').toLowerCase() === 'tcp' ? 0 : 1;
+      const bTcp = String(b.protocol || '').toLowerCase() === 'tcp' ? 0 : 1;
+      return aPri - bPri || aOn - bOn || aTcp - bTcp || Number(a.public_port) - Number(b.public_port);
+    });
+    const primary = sorted[0];
+    const secondaries = sorted.slice(1);
+    const st = primary.status || {};
+    const addr = `${primary.public_ip}:${Number(primary.public_port)}`;
+    const selected = (selectedScope.kind === 'server' && selectedScope.id === serverId)
+      || (selectedScope.kind === 'node' && selectedScope.id === primary.node_id)
+      || (selectedScope.kind === 'mapping' && sorted.some(x => x.mapping_id === selectedScope.id));
     const playersHtml = renderMcSampleSummary(st);
     const motdHtml = st.online
       ? mcToSafeHtml(st.motd || st.motd_clean || 'Minecraft Server')
@@ -5057,17 +5077,28 @@ function renderMcLiveStrip(probes) {
       ? '<span class="pill-dot pulse-live"></span>'
       : '<span class="pill-dot"></span>';
     const edBadge = st.edition ? `<span class="pill accent" style="font-size:9.5px;padding:1px 5px">${esc(st.edition)}</span>` : '';
+    const secHtml = secondaries.length > 0
+      ? `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-top:4px">
+           <span class="muted" style="font-size:10.5px">Secondary:</span>
+           ${secondaries.map(sp => {
+             const sOn = sp.status && sp.status.online;
+             const sAddr = `${sp.public_ip}:${Number(sp.public_port)}`;
+             return `<button type="button" class="pill ${sOn ? 'ok' : 'accent'} mono mc-chip-action" style="font-size:10.5px;padding:1px 7px;cursor:pointer" onclick="selectOverviewServer('mapping:${esc(sp.mapping_id)}')">${esc(sAddr)}/${esc(String(sp.protocol).toUpperCase())}</button>`;
+           }).join('')}
+         </div>`
+      : '';
     return `<article class="mc-live-chip${selected ? ' selected' : ''}">
       <div class="mc-live-top">
         <div style="min-width:0;flex:1">
           <div style="font-weight:700;font-size:12.5px;display:flex;align-items:center;flex-wrap:wrap;gap:5px">
-            <button type="button" class="mc-chip-btn" aria-pressed="${selected ? 'true' : 'false'}" onclick="selectOverviewServer('mapping:${esc(p.mapping_id)}')">${esc(title)}</button>
-            <span class="muted mono" style="font-size:10.5px">(${esc(p.node_id)})</span>
+            <button type="button" class="mc-chip-btn" aria-pressed="${selected ? 'true' : 'false'}" onclick="selectOverviewServer('server:${esc(serverId)}')">${esc(title)}</button>
+            <span class="muted mono" style="font-size:10.5px">(${esc(primary.node_id)})</span>
             ${edBadge}
           </div>
-          <div class="muted mono" style="font-size:11px;margin-top:2px;word-break:break-all">
-            <span>Primary: ${esc(addr)}</span> <span style="color:var(--brand-orange)">&#10140;</span> <span>Secondary: ${esc(secAddr)}</span>
+          <div class="muted mono" style="font-size:11px;margin-top:2px">
+            <span>Primary: <strong>${esc(addr)}</strong>/${esc(String(primary.protocol).toUpperCase())}</span>
           </div>
+          ${secHtml}
         </div>
         <div class="row-actions" style="flex-shrink:0">
           <span class="pill ${st.online ? 'ok' : 'err'}" style="font-size:10.5px">${dotHtml} ${st.online ? `${Number(st.online_players || 0)}/${Number(st.max_players || 0)} &bull; ${Number(st.latency_ms || 0)}ms` : 'OFFLINE'}</span>

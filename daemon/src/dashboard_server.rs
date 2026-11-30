@@ -130,6 +130,8 @@ pub struct PterodactylServerInfo {
     pub disk_mb: u64,
     pub cpu_percent: u64,
     pub status: String,
+    #[serde(default)]
+    pub primary_port: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -3307,6 +3309,10 @@ fn parse_panel_tsv_rows(raw: &str) -> Vec<PterodactylServerInfo> {
             disk_mb: cols[10].trim().parse::<u64>().unwrap_or(0),
             cpu_percent: cols[11].trim().parse::<u64>().unwrap_or(0),
             status: cols[12].trim().to_string(),
+            primary_port: cols
+                .get(13)
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0),
         });
     }
     out
@@ -3479,11 +3485,13 @@ fn query_local_panel_db_blocking() -> (bool, Vec<PterodactylServerInfo>) {
         COALESCE(s.memory, 0), \
         COALESCE(s.disk, 0), \
         COALESCE(s.cpu, 0), \
-        COALESCE(s.status, 'ready') \
+        COALESCE(s.status, 'ready'), \
+        COALESCE(pa.port, 0) \
         FROM servers s \
         LEFT JOIN users u ON s.owner_id = u.id \
         LEFT JOIN eggs e ON s.egg_id = e.id \
-        LEFT JOIN nodes n ON s.node_id = n.id;";
+        LEFT JOIN nodes n ON s.node_id = n.id \
+        LEFT JOIN allocations pa ON s.allocation_id = pa.id;";
 
     match run_panel_sql_blocking(PANEL_SQL) {
         Ok(stdout) => (true, parse_panel_tsv_rows(&stdout)),
