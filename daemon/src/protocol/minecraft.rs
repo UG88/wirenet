@@ -367,43 +367,112 @@ fn write_string(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(bytes);
 }
 
+fn color_name_to_legacy(color: &str) -> Option<String> {
+    let trimmed = color.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Some(format!("&{trimmed}"));
+    }
+    let code = match trimmed.to_ascii_lowercase().as_str() {
+        "black" => "0",
+        "dark_blue" => "1",
+        "dark_green" => "2",
+        "dark_aqua" => "3",
+        "dark_red" => "4",
+        "dark_purple" => "5",
+        "gold" => "6",
+        "gray" => "7",
+        "dark_gray" => "8",
+        "blue" => "9",
+        "green" => "a",
+        "aqua" => "b",
+        "red" => "c",
+        "light_purple" => "d",
+        "yellow" => "e",
+        "white" => "f",
+        _ => return None,
+    };
+    Some(format!("§{code}"))
+}
+
 fn extract_motd_text(desc: &serde_json::Value) -> String {
     if let Some(s) = desc.as_str() {
         return s.to_string();
     }
+    if let Some(arr) = desc.as_array() {
+        return arr.iter().map(extract_motd_text).collect();
+    }
     if let Some(obj) = desc.as_object() {
-        let mut text = obj
+        let mut text = String::new();
+        if let Some(color_str) = obj.get("color").and_then(|c| c.as_str()) {
+            if let Some(pref) = color_name_to_legacy(color_str) {
+                text.push_str(&pref);
+            }
+        }
+        for (key, flag) in [
+            ("bold", "§l"),
+            ("italic", "§o"),
+            ("underlined", "§n"),
+            ("strikethrough", "§m"),
+            ("obfuscated", "§k"),
+        ] {
+            if obj.get(key).and_then(|v| v.as_bool()) == Some(true) {
+                text.push_str(flag);
+            }
+        }
+        if let Some(t) = obj
             .get("text")
             .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .to_string();
+            .or_else(|| obj.get("translate").and_then(|t| t.as_str()))
+        {
+            text.push_str(t);
+        }
         if let Some(extra) = obj.get("extra").and_then(|e| e.as_array()) {
             for item in extra {
-                if let Some(t) = item.get("text").and_then(|s| s.as_str()) {
-                    text.push_str(t);
-                } else if let Some(s) = item.as_str() {
-                    text.push_str(s);
-                }
+                text.push_str(&extract_motd_text(item));
             }
         }
         return text;
     }
-    "".to_string()
+    String::new()
 }
 
 pub fn strip_minecraft_colors(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '§' || c == '&' {
-            if let Some(&next) = chars.peek() {
-                if next.is_ascii_hexdigit() || "klmnoKLMNOrR".contains(next) {
-                    chars.next();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if (c == '§' || c == '&') && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            // CleanMOTD hex format: &#RRGGBB or §#RRGGBB
+            if next == '#'
+                && i + 7 < chars.len()
+                && chars[i + 2..i + 8].iter().all(|ch| ch.is_ascii_hexdigit())
+            {
+                i += 8;
+                continue;
+            }
+            // BungeeCord / Paper hex format: §x§R§R§G§G§B§B
+            if (next == 'x' || next == 'X') && i + 13 < chars.len() {
+                let is_bungee_hex = (0..6).all(|pair| {
+                    let p = i + 2 + pair * 2;
+                    (chars[p] == '§' || chars[p] == '&') && chars[p + 1].is_ascii_hexdigit()
+                });
+                if is_bungee_hex {
+                    i += 14;
                     continue;
                 }
             }
+            if next.is_ascii_hexdigit() || "klmnoKLMNOrRxX".contains(next) {
+                i += 2;
+                continue;
+            }
         }
         out.push(c);
+        i += 1;
     }
     out
 }
@@ -461,5 +530,31 @@ mod tests {
             ]
         });
         assert_eq!(extract_motd_text(&v), "Hypixel Network [1.20.4]");
+    }
+
+    #[test]
+    fn test_motd_hex_and_nested_extra() {
+        assert_eq!(
+            strip_minecraft_colors("&#5BF630&lMANTRA SMP §7┃ &6【1.8-26.1】"),
+            "MANTRA SMP ┃ 【1.8-26.1】"
+        );
+        assert_eq!(
+            strip_minecraft_colors("§x§5§b§f§6§3§0§lMANTRA §rSMP"),
+            "MANTRA SMP"
+        );
+        let rich = serde_json::json!({
+            "text": "",
+            "extra": [
+                {
+                    "color": "#5BF630",
+                    "bold": true,
+                    "text": "MANTRA",
+                    "extra": [{ "color": "gray", "bold": false, "text": " SMP" }]
+                }
+            ]
+        });
+        let extracted = extract_motd_text(&rich);
+        assert!(extracted.contains("&#5BF630§lMANTRA§7 SMP"));
+        assert_eq!(strip_minecraft_colors(&extracted), "MANTRA SMP");
     }
 }

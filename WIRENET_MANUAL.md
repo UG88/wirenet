@@ -242,10 +242,12 @@ Kernel-level packet filtering applied in `table inet wirenet_gateway` before DNA
      - Existing **TCP** players (`ct state established,related`) and existing **UDP** players (`ct status assured`) stay **100% online** in both modes, and **Loyal** (`loyal_ipv4`) + **Whitelisted** (`whitelist_ipv4`) IPs always pass before Lockdown.
      - **`smart` Mode (`Smart Real-Traffic Gate`):** Drops all unsolicited non-SYN TCP packets (`ACK`/`RST`/`FIN`/`PSH` floods), drops blind non-RakNet UDP flood garbage (allowing genuine RakNet `0x01`/`0x02`/`0x05` payloads capped safely on `19132/19133`), and strictly throttles new unknown IPs (`2 SYN/s` + max `3 conns`, or `8/s` + `15 conns` on HTTP) so genuine real players still join cleanly while floods get blocked (`wirenet_gw_drop_lockdown`).
      - **`strict` Mode (`Strict Whitelist-Only`):** Drops every brand-new connection (`ct state new` / un-assured UDP) from un-whitelisted IPs immediately (`wirenet_gw_drop_lockdown`).
+     - **`emergency` Mode (`Drop Every Non-Trusted Flow`):** Drops all mapped TCP and UDP packets not already whitelisted, marked loyal, or recognized as a WireGuard mesh peer, including previously established/assured flows. Use only to preserve the VPS during an active flood; it deliberately disconnects untrusted players.
   7. **3-Vector Anti-DDoS Shield Meters:**
      - **HTTP Vector (`wirenet_gw_drop_http`):** Protects Gateway web/proxy ports `{ 80, 443 }` and mapped HTTP ports (`80, 443, 3000, 8000, 8080, 8443`) using `http_rate_per_sec` & `http_max_conns_per_ip`.
      - **TCP / SYN Vector (`wirenet_gw_drop_tcp`):** Protects mapped TCP ports using `syn_rate_per_sec` (`syn_burst`) & `max_conns_per_ip`.
      - **UDP Flood Vector (`wirenet_gw_drop_udp`):** Protects mapped UDP ports (`19132`, `24454`, etc.) using `udp_rate_per_sec` (`udp_burst`).
+     - **Distributed-flood ceilings:** Separate aggregate SYN and UDP limits cover all mapped ports together. They close the gap where a botnet keeps every individual IP below its own meter; their live ingress counters also drive attack detection and auto-lockdown.
 
 - **Loyal Player Continuous Whitelist (`1h -> 24h -> 10m Grace`) & Lockdown Gate:**
   - **Enable Loyal Auto-Whitelist:** Tracks established client IPv4 sessions continuously via `nf_conntrack`.

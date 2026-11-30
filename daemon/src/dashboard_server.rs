@@ -1,8 +1,8 @@
 use crate::config::{DEFAULT_WG_CONF_PATH, DEFAULT_WG_IFACE};
 use crate::controller::{
-    AtomicAssignRequest, AuditEvent, BanInput, LoyalClientEntry, LoyalWhitelistConfig,
-    MappingInput, MappingUpdateInput, Node, NodeHeartbeat, NodeInput, NodeUpdateInput, Server,
-    ServerInput, ServerUpdateInput, StateView, Store,
+    AtomicAssignRequest, AuditEvent, BanInput, DashboardAclPolicy, LoyalClientEntry,
+    LoyalWhitelistConfig, MappingInput, MappingUpdateInput, Node, NodeHeartbeat, NodeInput,
+    NodeUpdateInput, Server, ServerInput, ServerUpdateInput, StateView, Store,
 };
 use crate::gateway::GatewayReconciler;
 use crate::net::firewall::{is_http_port, CustomFirewallRule, FirewallEngine, ShieldCustomConfig};
@@ -13,8 +13,8 @@ use crate::net::sys::{
     sha256_hex, tail_file_lines, validate_ipv4, write_secret_file, CpuSample, KernelTuningConfig,
 };
 use crate::net::telemetry::{
-    aggregate_source_ip_stats, read_protection_status, scan_real_connections, SystemTelemetry,
-    TelemetryCollector,
+    aggregate_source_ip_stats, read_protection_status, scan_real_connections, ConnectedPlayer,
+    SystemTelemetry, TelemetryCollector, WireGuardPeerStats,
 };
 use crate::net::ShieldProfile;
 use crate::ops::doctor::{DoctorManager, DoctorReport};
@@ -161,6 +161,9 @@ struct AppState {
     snapshot_cache: Arc<Mutex<Option<CachedSnapshot>>>,
     mc_cache: Arc<Mutex<HashMap<McProbeKey, McProbeEntry>>>,
     ptero_cache: Arc<Mutex<Option<PteroPanelCache>>>,
+    /// Bounded, short-lived deduplication for player-request audit lines. Keeping this
+    /// in memory avoids turning a packet flood into an unbounded SQLite write workload.
+    request_log_seen: Arc<Mutex<HashMap<String, i64>>>,
     reconcile_lock: Arc<Mutex<()>>,
 }
 
@@ -355,6 +358,7 @@ struct WhitelistInput {
 pub struct VectorAttackStats {
     pub dropped_total: u64,
     pub drop_pps: u64,
+    pub ingress_pps: u64,
     pub active_conns: u32,
     pub suspect_count: u32,
     pub status: String,
@@ -365,6 +369,7 @@ pub struct AttackDiagnostics {
     pub overall_status: String,
     pub dominant_vector: String,
     pub total_drop_pps: u64,
+    pub total_ingress_pps: u64,
     pub diagnosis: String,
     pub lockdown_active: bool,
     pub auto_lockdown_engaged: bool,
@@ -385,6 +390,7 @@ impl Default for AttackDiagnostics {
             overall_status: "NORMAL".to_string(),
             dominant_vector: "NONE".to_string(),
             total_drop_pps: 0,
+            total_ingress_pps: 0,
             diagnosis: "All ingress vectors (HTTP, TCP, UDP) operating normally.".to_string(),
             lockdown_active: false,
             auto_lockdown_engaged: false,
@@ -424,6 +430,7 @@ struct DashboardSnapshot {
     shield_logs: Vec<SystemLogEntry>,
     optimizations: OptimizationsView,
     node_agent_configs: HashMap<String, NodeAgentConfig>,
+    managed_node_ips: Vec<String>,
     attack_status: AttackDiagnostics,
     loyal_whitelist: LoyalView,
 }
@@ -516,6 +523,7 @@ fn create_app_state(
         snapshot_cache: Arc::new(Mutex::new(None)),
         mc_cache: Arc::new(Mutex::new(HashMap::new())),
         ptero_cache: Arc::new(Mutex::new(None)),
+        request_log_seen: Arc::new(Mutex::new(HashMap::new())),
         reconcile_lock: Arc::new(Mutex::new(())),
     }
 }
@@ -538,6 +546,10 @@ fn router_from_state(app: AppState) -> Router {
         .route(
             "/api/auth/domain",
             get(get_domain_policy_handler).post(set_domain_policy_handler),
+        )
+        .route(
+            "/api/auth/acl",
+            get(get_acl_policy_handler).post(set_acl_policy_handler),
         )
         .route("/api/stream", get(stream_handler))
         .route("/api/snapshot", get(snapshot_handler))
@@ -620,6 +632,7 @@ pub async fn serve_with_token_file(
     token: String,
     token_file: Option<PathBuf>,
 ) -> Result<()> {
+    let _ = store.set_dashboard_port(listen.port(), "system:dashboard");
     let state = create_app_state(
         store,
         database_path,
@@ -704,12 +717,85 @@ fn host_allowed_by_policy(host: &str, policy: &DashboardDomainPolicy) -> bool {
         .any(|h| h.eq_ignore_ascii_case(host))
 }
 
+fn resolved_client_ip(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    behind_tls_proxy: bool,
+) -> Option<IpAddr> {
+    let forwarded = || {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    };
+    match peer_ip {
+        Some(ip) if ip.is_loopback() && behind_tls_proxy => forwarded().or(Some(ip)),
+        Some(ip) => Some(ip),
+        None => forwarded(),
+    }
+}
+
+fn dashboard_acl_allows(
+    client_ip: Option<IpAddr>,
+    acl: &DashboardAclPolicy,
+    mesh_ips: &[String],
+) -> bool {
+    let mode = acl.mode.trim().to_ascii_lowercase();
+    if mode == "neutral" {
+        return true;
+    }
+    let Some(ip) = client_ip else {
+        return true;
+    };
+    let ip = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    if ip.is_loopback() {
+        return acl.allow_loopback;
+    }
+    let ip_str = ip.to_string();
+    let is_mesh = mesh_ips.iter().any(|m| m == &ip_str)
+        || matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 10 && v4.octets()[1] == 200 && v4.octets()[2] == 0);
+    if is_mesh && acl.allow_mesh {
+        return true;
+    }
+    let in_list = acl.ips.iter().any(|entry| entry == &ip_str);
+    match mode.as_str() {
+        "whitelist" => in_list,
+        "blacklist" => !in_list,
+        _ => true,
+    }
+}
+
 async fn host_and_security_middleware(
     State(app): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
     let policy = current_domain_policy(&app);
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let client_ip = resolved_client_ip(req.headers(), peer_ip, policy.behind_tls_proxy);
+    let acl = app.store.get_dashboard_acl();
+    if acl.mode != "neutral" {
+        let mut mesh_ips = Vec::new();
+        if let Ok(st) = app.store.state() {
+            for n in &st.nodes {
+                mesh_ips.push(n.tunnel_ip.clone());
+            }
+        }
+        if !dashboard_acl_allows(client_ip, &acl, &mesh_ips) {
+            return (StatusCode::FORBIDDEN, "").into_response();
+        }
+    }
+
     let host = extract_host_only(req.headers());
     let is_https = is_https_request(req.headers(), &policy);
     let is_sse = req.uri().path() == "/api/stream";
@@ -1501,6 +1587,70 @@ async fn set_domain_policy_handler(
     Ok(Json(saved))
 }
 
+#[derive(Serialize)]
+struct DashboardAclView {
+    #[serde(flatten)]
+    policy: DashboardAclPolicy,
+    caller_ip: String,
+}
+
+async fn apply_dashboard_acl(
+    app: &AppState,
+    policy: DashboardAclPolicy,
+    actor: &str,
+) -> ApiResult<(DashboardAclPolicy, bool, String)> {
+    let saved = app
+        .store
+        .set_dashboard_acl(&policy, actor)
+        .map_err(ApiError::from)?;
+    let (reconciled, detail) = try_reconcile(app).await;
+    log_event(
+        app,
+        "SECURITY",
+        "ACL",
+        &format!(
+            "{actor} set dashboard ACL mode={} ({} IP(s), loopback={}, mesh={}) — {detail}",
+            saved.mode,
+            saved.ips.len(),
+            saved.allow_loopback,
+            saved.allow_mesh
+        ),
+    )
+    .await;
+    Ok((saved, reconciled, detail))
+}
+
+async fn get_acl_policy_handler(
+    headers: HeaderMap,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    State(app): State<AppState>,
+) -> ApiResult<Json<DashboardAclView>> {
+    authorize_request(&headers, &app, false).await?;
+    let dom = current_domain_policy(&app);
+    let caller_ip = resolved_client_ip(&headers, connect.map(|c| c.0.ip()), dom.behind_tls_proxy)
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    Ok(Json(DashboardAclView {
+        policy: app.store.get_dashboard_acl(),
+        caller_ip,
+    }))
+}
+
+async fn set_acl_policy_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<DashboardAclPolicy>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let (saved, reconciled, detail) = apply_dashboard_acl(&app, input, &actor.label()).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "reconciled": reconciled,
+        "detail": detail,
+        "policy": saved,
+    })))
+}
+
 async fn cached_slow_host_info(app: &AppState) -> (String, (f32, f32), Vec<String>) {
     let wan_iface = app.store.get_setting("wan_iface").ok().flatten();
     {
@@ -1599,7 +1749,7 @@ async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
         .map(|m| m.public_port)
         .collect();
     let mut collector = app.telemetry.lock().await;
-    let tele = collector.collect(&tracked_ports, Some(&st.shield_mode));
+    let mut tele = collector.collect(&tracked_ports, Some(&st.shield_mode));
     drop(collector);
 
     let logs: Vec<SystemLogEntry> = {
@@ -1625,6 +1775,13 @@ async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
             .collect()
     };
     let (os_name, disk_gb, gateway_ips) = cached_slow_host_info(app).await;
+    let managed_node_ips = managed_node_ips(&st, &tele.peers);
+    let managed_node_set: HashSet<&str> = managed_node_ips.iter().map(String::as_str).collect();
+    // Mesh endpoint traffic is operational traffic, not a player login. Do not let it
+    // inflate player count, offender statistics, auto-ban, or Loyal-Whitelist learning.
+    tele.active_players
+        .retain(|flow| !managed_node_set.contains(flow.client_ip.as_str()));
+    tele.source_stats = aggregate_source_ip_stats(&tele.active_players);
     let gateway_host = collect_gateway_host_snapshot(app, os_name, disk_gb).await;
     let optimizations = current_optimizations_with_ips(app, gateway_ips);
     let mut node_agent_configs = HashMap::new();
@@ -1646,9 +1803,89 @@ async fn build_snapshot(app: &AppState) -> ApiResult<DashboardSnapshot> {
         shield_logs,
         optimizations,
         node_agent_configs,
+        managed_node_ips,
         attack_status,
         loyal_whitelist,
     })
+}
+
+/// Returns WireNet tunnel addresses, heartbeat virtual addresses, and active WireGuard WAN
+/// endpoints. Only explicitly managed addresses are hidden from player-facing telemetry.
+fn managed_node_ips(state: &StateView, peers: &[WireGuardPeerStats]) -> Vec<String> {
+    let mut ips = BTreeSet::new();
+    for node in &state.nodes {
+        let ip = node.tunnel_ip.trim();
+        if !ip.is_empty() {
+            ips.insert(ip.to_string());
+        }
+    }
+    for heartbeat in &state.node_heartbeats {
+        let ip = heartbeat.virtual_ip.trim();
+        if !ip.is_empty() {
+            ips.insert(ip.to_string());
+        }
+    }
+    for peer in peers {
+        if let Some((host, _port)) = peer.endpoint.rsplit_once(':') {
+            let ip = host.trim_matches(|ch| ch == '[' || ch == ']').trim();
+            if ip.parse::<Ipv4Addr>().is_ok() {
+                ips.insert(ip.to_string());
+            }
+        }
+    }
+    ips.into_iter().collect()
+}
+
+/// Logs the first observed request from an IP to a mapped endpoint during a ten-minute window.
+/// It is bounded both by deduplication state and by 30 emitted lines per monitor cycle.
+async fn record_new_player_requests(app: &AppState, conns: &[ConnectedPlayer]) {
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let fresh = {
+        let mut seen = app.request_log_seen.lock().await;
+        seen.retain(|_, seen_at| now_ts.saturating_sub(*seen_at) < 600);
+        let mut out = Vec::new();
+        for flow in conns {
+            let key = format!(
+                "{}|{}|{}|{}",
+                flow.client_ip, flow.public_ip, flow.game_port, flow.protocol
+            );
+            if !seen.contains_key(&key) && seen.len() < 4096 {
+                seen.insert(key, now_ts);
+                out.push(flow.clone());
+            }
+        }
+        out
+    };
+    let omitted = fresh.len().saturating_sub(30);
+    for flow in fresh.into_iter().take(30) {
+        log_event(
+            app,
+            "INFO",
+            "REQUEST",
+            &format!(
+                "Player request {}:{} -> {}:{}/{} ({})",
+                flow.client_ip,
+                flow.client_port,
+                flow.public_ip,
+                flow.game_port,
+                flow.protocol,
+                flow.state
+            ),
+        )
+        .await;
+    }
+    if omitted > 0 {
+        log_event(
+            app,
+            "WARN",
+            "REQUEST",
+            &format!("Request log rate limit: {omitted} new player requests omitted this cycle"),
+        )
+        .await;
+    }
 }
 
 async fn build_snapshot_cached_json(app: &AppState) -> ApiResult<Arc<String>> {
@@ -1993,10 +2230,10 @@ async fn toggle_lockdown_handler(
     cfg.lockdown_active = input.active;
     if let Some(m) = input.mode {
         let norm = m.trim().to_ascii_lowercase();
-        if !matches!(norm.as_str(), "smart" | "strict") {
+        if !matches!(norm.as_str(), "smart" | "strict" | "emergency") {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
-                "lockdown_mode must be 'smart' or 'strict'".into(),
+                "lockdown_mode must be 'smart', 'strict', or 'emergency'".into(),
             ));
         }
         cfg.lockdown_mode = norm;
@@ -2012,18 +2249,22 @@ async fn toggle_lockdown_handler(
         }
     }
     let (reconciled, detail) = try_reconcile(&app).await;
+    let mut purged_flows = 0usize;
+    if input.active && cfg.lockdown_mode.eq_ignore_ascii_case("emergency") {
+        let app_clone = app.clone();
+        purged_flows = tokio::task::spawn_blocking(move || purge_untrusted_conntrack(&app_clone))
+            .await
+            .unwrap_or(0);
+    }
     let active_cnt = app.store.active_loyal_ips().len();
-    log_event(
-        &app,
-        "SECURITY",
-        "LOCKDOWN",
-        &format!(
-            "{} Under-Attack Gate (existing ESTABLISHED/ASSURED flows + {active_cnt} loyal IPs remain permitted; {})",
-            if input.active { "ACTIVATED" } else { "DEACTIVATED" },
-            detail
-        ),
-    )
-    .await;
+    let msg = if !input.active {
+        format!("DEACTIVATED Under-Attack Gate ({detail})")
+    } else if cfg.lockdown_mode.eq_ignore_ascii_case("emergency") {
+        format!("ACTIVATED EMERGENCY LOCKDOWN (dropped non-trusted flows, purged {purged_flows} active untrusted flow(s); {detail})")
+    } else {
+        format!("ACTIVATED Under-Attack Gate (mode={}, existing ESTABLISHED/ASSURED flows + {active_cnt} loyal IPs remain permitted; {detail})", cfg.lockdown_mode)
+    };
+    log_event(&app, "SECURITY", "LOCKDOWN", &msg).await;
     Ok(Json(MutationResult {
         ok: true,
         reconciled,
@@ -2099,6 +2340,9 @@ async fn set_whitelist_handler(
             cleaned.push(s);
         }
     }
+    let previous = app.store.get_whitelist_ips();
+    let added = cleaned.iter().filter(|ip| !previous.contains(ip)).count();
+    let removed = previous.iter().filter(|ip| !cleaned.contains(ip)).count();
     app.store
         .set_setting_json("whitelist_ips", &cleaned, &actor.label())
         .map_err(ApiError::from)?;
@@ -2107,7 +2351,10 @@ async fn set_whitelist_handler(
         &app,
         "SECURITY",
         "FIREWALL",
-        &format!("Updated trusted IPv4 whitelist ({} IPs)", cleaned.len()),
+        &format!(
+            "Updated trusted IPv4 whitelist ({} IPs; +{added}, -{removed})",
+            cleaned.len()
+        ),
     )
     .await;
     Ok(Json(MutationResult {
@@ -3641,10 +3888,47 @@ pub fn resolve_console_command(raw: &str) -> Result<ConsoleAction> {
             ],
         )),
         ["wg", "show"] => Ok(ConsoleAction::System("wg", vec!["show".into()])),
+        ["dashboard", "acl", rest @ ..] | ["acl", rest @ ..] => {
+            parse_dashboard_acl_console(rest)
+        }
         _ => bail!(
             "unsupported console command {trimmed:?}. Type `help` for safe diagnostic commands or prefix with `mc:` for RCON."
         ),
     }
+}
+
+fn parse_dashboard_acl_console(rest: &[&str]) -> Result<ConsoleAction> {
+    let args: Vec<String> = match rest {
+        [] | ["status"] | ["show"] => vec!["status".into()],
+        ["mode", mode] => {
+            let norm = mode.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "neutral" | "whitelist" | "blacklist") {
+                bail!("ACL mode must be neutral, whitelist, or blacklist");
+            }
+            vec!["mode".into(), norm]
+        }
+        ["allow", ip] | ["add", ip] | ["whitelist", ip] => {
+            let v = validate_ipv4(ip.trim())?.to_string();
+            vec![rest[0].to_ascii_lowercase(), v]
+        }
+        ["deny", ip] | ["block", ip] | ["blacklist", ip] => {
+            let v = validate_ipv4(ip.trim())?.to_string();
+            vec![rest[0].to_ascii_lowercase(), v]
+        }
+        ["remove", ip] | ["del", ip] | ["rm", ip] => {
+            let v = validate_ipv4(ip.trim())?.to_string();
+            vec!["remove".into(), v]
+        }
+        ["clear"] => vec!["clear".into()],
+        ["loopback", flag] if matches!(flag.to_ascii_lowercase().as_str(), "on" | "off" | "true" | "false") => {
+            vec!["loopback".into(), flag.to_ascii_lowercase()]
+        }
+        ["mesh", flag] if matches!(flag.to_ascii_lowercase().as_str(), "on" | "off" | "true" | "false") => {
+            vec!["mesh".into(), flag.to_ascii_lowercase()]
+        }
+        _ => bail!("usage: dashboard acl <status | mode neutral|whitelist|blacklist | allow <ip> | deny <ip> | remove <ip> | clear | loopback on|off | mesh on|off>"),
+    };
+    Ok(ConsoleAction::DashboardAcl(args))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3653,6 +3937,7 @@ pub enum ConsoleAction {
     Rcon(String),
     Wirenet(Vec<String>),
     System(&'static str, Vec<String>),
+    DashboardAcl(Vec<String>),
 }
 
 async fn exec_command_handler(
@@ -3660,11 +3945,15 @@ async fn exec_command_handler(
     State(app): State<AppState>,
     Json(input): Json<CommandInput>,
 ) -> ApiResult<Json<CommandOutput>> {
-    authorize_request(&headers, &app, true).await?;
+    let actor = authorize_request(&headers, &app, true).await?;
     let start = Instant::now();
     let cmd = input.command.trim();
 
-    if input.password.is_some() && !cmd.starts_with("wirenet ") && !cmd.eq_ignore_ascii_case("help")
+    if input.password.is_some()
+        && !cmd.starts_with("wirenet ")
+        && !cmd.starts_with("dashboard ")
+        && !cmd.starts_with("acl ")
+        && !cmd.eq_ignore_ascii_case("help")
     {
         let rcon_cmd = cmd
             .strip_prefix("mc:")
@@ -3704,6 +3993,12 @@ async fn exec_command_handler(
                 "  wirenet shield <mode>        Set DDoS shield (standard | strict | off)\n",
                 "  wirenet controller show      Print nodes, servers, mappings, and bans\n",
                 "  wirenet ping <host> [port]   Probe Minecraft Java SLP / Bedrock RakNet server\n",
+                "  dashboard acl status         Show Dashboard IP ACL mode & rules\n",
+                "  dashboard acl mode <m>       Set ACL mode (neutral | whitelist | blacklist)\n",
+                "  dashboard acl allow <ip>     Allow/whitelist IPv4 (or un-blacklist if in blacklist mode)\n",
+                "  dashboard acl deny <ip>      Block/blacklist IPv4 (or remove from whitelist)\n",
+                "  dashboard acl remove <ip>    Remove IPv4 from ACL list\n",
+                "  dashboard acl clear          Clear all ACL IPs\n",
                 "  wg show                      Show WireGuard interfaces and peer handshakes\n",
                 "  nft list ruleset             Inspect active nftables tables and counters\n",
                 "  conntrack -L                 List active kernel conntrack sessions\n",
@@ -3740,7 +4035,89 @@ async fn exec_command_handler(
             let bin = resolve_bin(bin_name);
             run_bounded_command(&app, cmd, bin, args, start).await
         }
+        ConsoleAction::DashboardAcl(args) => {
+            run_acl_console_command(&app, &args, &actor.label(), start).await
+        }
     }
+}
+
+async fn run_acl_console_command(
+    app: &AppState,
+    args: &[String],
+    actor: &str,
+    start: Instant,
+) -> ApiResult<Json<CommandOutput>> {
+    let mut policy = app.store.get_dashboard_acl();
+    let op = args.first().map(String::as_str).unwrap_or("status");
+    if op == "status" {
+        let ips_str = if policy.ips.is_empty() {
+            "(none)".to_string()
+        } else {
+            policy.ips.join(", ")
+        };
+        return Ok(Json(CommandOutput {
+            success: true,
+            output: format!(
+                "Dashboard ACL Mode : {}\nAllow Loopback     : {}\nAllow WG Mesh      : {}\nACL IPv4 List ({}) : {}",
+                policy.mode,
+                policy.allow_loopback,
+                policy.allow_mesh,
+                policy.ips.len(),
+                ips_str
+            ),
+            duration_ms: start.elapsed().as_millis() as u64,
+        }));
+    }
+
+    match (op, args.get(1).map(String::as_str)) {
+        ("mode", Some(m)) => policy.mode = m.to_string(),
+        ("allow" | "add", Some(ip)) => {
+            if policy.mode == "blacklist" {
+                policy.ips.retain(|x| x != ip);
+            } else if !policy.ips.iter().any(|x| x == ip) {
+                policy.ips.push(ip.to_string());
+            }
+        }
+        ("whitelist", Some(ip)) => {
+            policy.mode = "whitelist".to_string();
+            if !policy.ips.iter().any(|x| x == ip) {
+                policy.ips.push(ip.to_string());
+            }
+        }
+        ("deny" | "block", Some(ip)) => {
+            if policy.mode == "whitelist" {
+                policy.ips.retain(|x| x != ip);
+            } else {
+                if policy.mode == "neutral" {
+                    policy.mode = "blacklist".to_string();
+                }
+                if !policy.ips.iter().any(|x| x == ip) {
+                    policy.ips.push(ip.to_string());
+                }
+            }
+        }
+        ("blacklist", Some(ip)) => {
+            policy.mode = "blacklist".to_string();
+            if !policy.ips.iter().any(|x| x == ip) {
+                policy.ips.push(ip.to_string());
+            }
+        }
+        ("remove", Some(ip)) => policy.ips.retain(|x| x != ip),
+        ("clear", _) => policy.ips.clear(),
+        ("loopback", Some(flag)) => policy.allow_loopback = matches!(flag, "on" | "true"),
+        ("mesh", Some(flag)) => policy.allow_mesh = matches!(flag, "on" | "true"),
+        _ => {}
+    }
+
+    let (saved, reconciled, detail) = apply_dashboard_acl(app, policy, actor).await?;
+    Ok(Json(CommandOutput {
+        success: true,
+        output: format!(
+            "Updated Dashboard ACL -> mode={}, ips={:?}, loopback={}, mesh={}\nKernel Apply ({reconciled}): {detail}",
+            saved.mode, saved.ips, saved.allow_loopback, saved.allow_mesh
+        ),
+        duration_ms: start.elapsed().as_millis() as u64,
+    }))
 }
 
 async fn run_bounded_command(
@@ -3954,6 +4331,36 @@ async fn drop_ip_connections_handler(
     Ok(Json(
         serde_json::json!({ "ok": true, "dropped": dropped, "detail": detail }),
     ))
+}
+
+fn purge_untrusted_conntrack(app: &AppState) -> usize {
+    let Ok(st) = app.store.state() else {
+        return 0;
+    };
+    let tracked: Vec<u16> = st
+        .mappings
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.public_port)
+        .collect();
+    if tracked.is_empty() {
+        return 0;
+    }
+    let wl = app.store.get_whitelist_ips();
+    let loyal = app.store.active_loyal_ips();
+    let peers = crate::net::telemetry::read_wireguard_peers(DEFAULT_WG_IFACE);
+    let mesh = managed_node_ips(&st, &peers);
+    let trusted: HashSet<String> = wl.into_iter().chain(loyal).chain(mesh).collect();
+    let mut purged = 0usize;
+    for c in scan_real_connections(&tracked) {
+        if !trusted.contains(&c.client_ip)
+            && crate::net::telemetry::drop_connection(&c.client_ip, c.client_port, &c.protocol)
+                .is_ok()
+        {
+            purged += 1;
+        }
+    }
+    purged
 }
 
 async fn cached_mc_probe(
@@ -4187,6 +4594,13 @@ async fn run_shield_monitor(app: AppState) {
         let lock_d = curr
             .dropped_lockdown_packets
             .saturating_sub(prev.dropped_lockdown_packets);
+        let lock_tcp_d = curr
+            .dropped_lockdown_tcp_packets
+            .saturating_sub(prev.dropped_lockdown_tcp_packets);
+        let lock_udp_d = curr
+            .dropped_lockdown_udp_packets
+            .saturating_sub(prev.dropped_lockdown_udp_packets);
+        let lock_other_d = lock_d.saturating_sub(lock_tcp_d + lock_udp_d);
         let rl_d = curr
             .dropped_ratelimit_packets
             .saturating_sub(prev.dropped_ratelimit_packets);
@@ -4199,7 +4613,12 @@ async fn run_shield_monitor(app: AppState) {
         let node_d = curr
             .dropped_direct_node_packets
             .saturating_sub(prev.dropped_direct_node_packets);
-        let total_d = ban_d + inv_d + rl_d + cust_d + unmap_d + node_d + lock_d;
+        let ingress_tcp_d = curr
+            .ingress_tcp_packets
+            .saturating_sub(prev.ingress_tcp_packets);
+        let ingress_udp_d = curr
+            .ingress_udp_packets
+            .saturating_sub(prev.ingress_udp_packets);
         prev = curr.clone();
 
         let Ok(st) = app.store.state() else {
@@ -4211,15 +4630,53 @@ async fn run_shield_monitor(app: AppState) {
             .filter(|m| m.enabled)
             .map(|m| m.public_port)
             .collect();
-        let conns = tokio::task::spawn_blocking(move || scan_real_connections(&tracked_ports))
+        let mut conns = tokio::task::spawn_blocking(move || scan_real_connections(&tracked_ports))
             .await
             .unwrap_or_default();
+        let peer_stats = tokio::task::spawn_blocking(|| {
+            crate::net::telemetry::read_wireguard_peers(DEFAULT_WG_IFACE)
+        })
+        .await
+        .unwrap_or_default();
+        let managed_node_set: HashSet<String> =
+            managed_node_ips(&st, &peer_stats).into_iter().collect();
+        conns.retain(|flow| !managed_node_set.contains(&flow.client_ip));
+        record_new_player_requests(&app, &conns).await;
         let src_stats = aggregate_source_ip_stats(&conns);
 
-        let tcp_pps = if tcp_d > 0 { (tcp_d / 2).max(1) } else { 0 };
-        let udp_pps = if udp_d > 0 { (udp_d / 2).max(1) } else { 0 };
+        let tcp_eff_d = tcp_d + lock_tcp_d;
+        let udp_eff_d = udp_d + lock_udp_d;
+        let tcp_pps = if tcp_eff_d > 0 {
+            (tcp_eff_d / 2).max(1)
+        } else {
+            0
+        };
+        let udp_pps = if udp_eff_d > 0 {
+            (udp_eff_d / 2).max(1)
+        } else {
+            0
+        };
         let http_pps = if http_d > 0 { (http_d / 2).max(1) } else { 0 };
-        let rate_pps = tcp_pps + udp_pps + http_pps;
+        let lock_other_pps = if lock_other_d > 0 {
+            (lock_other_d / 2).max(1)
+        } else {
+            0
+        };
+        // Counters are sampled every two seconds. `ingress_*` tracks ONLY new TCP SYNs
+        // and unanswered UDP flows so normal established gameplay never triggers false alarms.
+        let tcp_ingress_pps = if ingress_tcp_d > 0 {
+            (ingress_tcp_d / 2).max(1)
+        } else {
+            0
+        };
+        let udp_ingress_pps = if ingress_udp_d > 0 {
+            (ingress_udp_d / 2).max(1)
+        } else {
+            0
+        };
+        let drop_pps = tcp_pps + udp_pps + http_pps + lock_other_pps;
+        let ingress_pps = tcp_ingress_pps + udp_ingress_pps;
+        let rate_pps = drop_pps.max(ingress_pps);
 
         let mut http_conns = 0u32;
         let mut tcp_conns = 0u32;
@@ -4247,18 +4704,19 @@ async fn run_shield_monitor(app: AppState) {
             .count() as u32;
         let udp_suspects = src_stats.iter().filter(|s| s.udp_flows >= 8).count() as u32;
 
-        let vec_status = |pps: u64, suspects: u32, extra_elev: bool| -> String {
-            if pps >= 20 || (pps > 0 && suspects >= 2) {
-                "UNDER_ATTACK".to_string()
-            } else if pps > 0 || suspects > 0 || extra_elev {
-                "ELEVATED".to_string()
-            } else {
-                "CALM".to_string()
-            }
-        };
-        let http_st = vec_status(http_pps, http_suspects, false);
-        let tcp_st = vec_status(tcp_pps, tcp_suspects, syn_recv >= 10);
-        let udp_st = vec_status(udp_pps, udp_suspects, false);
+        let vec_status =
+            |drop_pps_v: u64, ingress_pps_v: u64, suspects: u32, extra_elev: bool| -> String {
+                if drop_pps_v >= 20 || (drop_pps_v > 0 && suspects >= 2) || ingress_pps_v >= 40 {
+                    "UNDER_ATTACK".to_string()
+                } else if drop_pps_v > 0 || ingress_pps_v >= 15 || suspects > 0 || extra_elev {
+                    "ELEVATED".to_string()
+                } else {
+                    "CALM".to_string()
+                }
+            };
+        let http_st = vec_status(http_pps, 0, http_suspects, false);
+        let tcp_st = vec_status(tcp_pps, tcp_ingress_pps, tcp_suspects, syn_recv >= 10);
+        let udp_st = vec_status(udp_pps, udp_ingress_pps, udp_suspects, false);
 
         let top_offenders: Vec<String> = src_stats
             .iter()
@@ -4357,7 +4815,7 @@ async fn run_shield_monitor(app: AppState) {
                 &app,
                 "SECURITY",
                 "TCP",
-                &format!("TCP/SYN Shield blocked +{tcp_d} pkt(s) ({tcp_pps}/s, SYN_RECV={syn_recv}){off_note}"),
+                &format!("TCP/SYN Shield blocked +{tcp_d} pkt(s) ({tcp_pps}/s dropped, {tcp_ingress_pps}/s ingress, SYN_RECV={syn_recv}){off_note}"),
             )
             .await;
         }
@@ -4366,7 +4824,7 @@ async fn run_shield_monitor(app: AppState) {
                 &app,
                 "SECURITY",
                 "UDP",
-                &format!("UDP Flood Shield blocked +{udp_d} pkt(s) ({udp_pps}/s){off_note}"),
+                &format!("UDP Flood Shield blocked +{udp_d} pkt(s) ({udp_pps}/s dropped, {udp_ingress_pps}/s ingress){off_note}"),
             )
             .await;
         }
@@ -4412,7 +4870,7 @@ async fn run_shield_monitor(app: AppState) {
                         "SECURITY",
                         "LOCKDOWN",
                         &format!(
-                            "Auto-engaged Under-Attack Gate ({dominant_vector} flood at {rate_pps} drop/s >= {}): existing sessions & {lc} loyal IPs stay online",
+                            "Auto-engaged Under-Attack Gate ({dominant_vector} pressure at {rate_pps}/s >= {}): existing sessions & {lc} loyal IPs stay online",
                             loyal_cfg.auto_lockdown_trigger_pps
                         ),
                     )
@@ -4437,30 +4895,34 @@ async fn run_shield_monitor(app: AppState) {
             }
         }
 
+        let real_pressure = ban_d + inv_d + lock_d + cust_d;
         let overall_status = if loyal_cfg.lockdown_active {
             "LOCKDOWN".to_string()
         } else if http_st == "UNDER_ATTACK" || tcp_st == "UNDER_ATTACK" || udp_st == "UNDER_ATTACK"
         {
             "UNDER_ATTACK".to_string()
-        } else if !active_vectors.is_empty() || total_d > 0 {
+        } else if !active_vectors.is_empty() || real_pressure >= 5 || rl_d >= 10 || unmap_d >= 20 {
             "ELEVATED".to_string()
         } else {
             "NORMAL".to_string()
         };
 
         let diagnosis = match overall_status.as_str() {
+            "LOCKDOWN" if loyal_cfg.lockdown_mode.eq_ignore_ascii_case("emergency") => format!(
+                "EMERGENCY LOCKDOWN ACTIVE (pressure={rate_pps}/s, ingress={ingress_pps}/s, dropped={drop_pps}/s, vector={}). Every mapped flow except whitelisted, loyal, or trusted-mesh sources is dropped in kernel; untrusted players will disconnect.",
+                dominant_vector,
+            ),
             "LOCKDOWN" => format!(
-                "UNDER-ATTACK LOCKDOWN ACTIVE (trigger={} drop/s, vector={}). Existing connected players & {} loyal IPs pass normally; all brand-new unknown IPs are dropped in kernel.",
-                rate_pps,
+                "UNDER-ATTACK LOCKDOWN ACTIVE (pressure={rate_pps}/s, ingress={ingress_pps}/s, dropped={drop_pps}/s, vector={}). Existing connected players & {} loyal IPs pass normally; all brand-new unknown IPs are dropped in kernel.",
                 dominant_vector,
                 loyal_entries.iter().filter(|e| e.whitelisted_at.is_some()).count()
             ),
             "UNDER_ATTACK" => format!(
-                "{dominant_vector} flood detected ({rate_pps} drop/s: HTTP {http_pps}/s, TCP {tcp_pps}/s, UDP {udp_pps}/s). Kernel meters active{}",
+                "{dominant_vector} flood detected ({rate_pps}/s pressure: TCP {tcp_ingress_pps}/s ingress / {tcp_pps}/s dropped, UDP {udp_ingress_pps}/s ingress / {udp_pps}/s dropped, HTTP {http_pps}/s dropped). Kernel meters active{}",
                 if top_hint.is_empty() { String::new() } else { format!(" — {top_hint}") }
             ),
             "ELEVATED" => format!(
-                "Minor {dominant_vector} pressure ({rate_pps} drop/s, SYN_RECV={syn_recv}). Kernel shield mitigating cleanly."
+                "Minor {dominant_vector} pressure ({rate_pps}/s, ingress={ingress_pps}/s, dropped={drop_pps}/s, SYN_RECV={syn_recv}). Kernel shield mitigating cleanly."
             ),
             _ => "All ingress vectors (HTTP, TCP, UDP) operating normally.".to_string(),
         };
@@ -4470,13 +4932,15 @@ async fn run_shield_monitor(app: AppState) {
             *diag = AttackDiagnostics {
                 overall_status,
                 dominant_vector,
-                total_drop_pps: rate_pps,
+                total_drop_pps: drop_pps,
+                total_ingress_pps: ingress_pps,
                 diagnosis,
                 lockdown_active: loyal_cfg.lockdown_active,
                 auto_lockdown_engaged: auto_lockdown_until.is_some(),
                 http: VectorAttackStats {
                     dropped_total: curr.dropped_http_packets,
                     drop_pps: http_pps,
+                    ingress_pps: 0,
                     active_conns: http_conns,
                     suspect_count: http_suspects,
                     status: http_st,
@@ -4484,6 +4948,7 @@ async fn run_shield_monitor(app: AppState) {
                 tcp: VectorAttackStats {
                     dropped_total: curr.dropped_tcp_packets,
                     drop_pps: tcp_pps,
+                    ingress_pps: tcp_ingress_pps,
                     active_conns: tcp_conns,
                     suspect_count: tcp_suspects,
                     status: tcp_st,
@@ -4491,6 +4956,7 @@ async fn run_shield_monitor(app: AppState) {
                 udp: VectorAttackStats {
                     dropped_total: curr.dropped_udp_packets,
                     drop_pps: udp_pps,
+                    ingress_pps: udp_ingress_pps,
                     active_conns: udp_conns,
                     suspect_count: udp_suspects,
                     status: udp_st,
@@ -4504,6 +4970,8 @@ async fn run_shield_monitor(app: AppState) {
         if cfg.auto_ban_enabled && cfg.auto_ban_conns_threshold > 0 {
             let wl = app.store.get_whitelist_ips();
             let loyal_wl = app.store.active_loyal_ips();
+            let mesh_ips =
+                crate::net::telemetry::read_wireguard_endpoint_ipv4s(DEFAULT_WG_IFACE, &[]);
             let expires_at =
                 (cfg.auto_ban_ttl_secs > 0).then_some(now_ts + cfg.auto_ban_ttl_secs as i64);
 
@@ -4515,6 +4983,7 @@ async fn run_shield_monitor(app: AppState) {
                 }
                 if wl.iter().any(|w| w == &src.ip)
                     || loyal_wl.iter().any(|w| w == &src.ip)
+                    || mesh_ips.contains(&src.ip)
                     || st.bans.iter().any(|b| b.ip == src.ip)
                 {
                     continue;
@@ -4770,7 +5239,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         // 1. First load has no password configured -> Token Only gate
@@ -5043,7 +5516,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let bh = format!("Authorization: Bearer {token}");
@@ -5206,7 +5683,7 @@ mod tests {
             "POST",
             "/api/firewall/loyal/lockdown",
             &[&bh],
-            Some(r#"{"active":true}"#),
+            Some(r#"{"active":true,"mode":"emergency"}"#),
         )
         .await;
         assert!(llock.starts_with("HTTP/1.1 200"));
@@ -5222,6 +5699,7 @@ mod tests {
         .await;
         assert!(lget.contains("203.0.113.42"));
         assert!(lget.contains("\"lockdown_active\":true"));
+        assert!(lget.contains("\"lockdown_mode\":\"emergency\""));
 
         let lrem = raw_http_with_host(
             addr,
@@ -5252,7 +5730,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let bh = format!("Authorization: Bearer {token}");
@@ -5338,7 +5820,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let unauth = raw_http(addr, "GET", "/api/pterodactyl/servers", &[], None).await;
@@ -5354,6 +5840,41 @@ mod tests {
         assert!(icon_resp
             .to_ascii_lowercase()
             .contains("content-type: image/png"));
+
+        // Dashboard IP ACL: blacklist blocks listed IP with empty 403; whitelist blocks others with empty 403
+        let acl_get = raw_http(addr, "GET", "/api/auth/acl", &[&auth_hdr], None).await;
+        assert!(acl_get.starts_with("HTTP/1.1 200"));
+        assert!(acl_get.contains("\"mode\":\"neutral\""));
+
+        let acl_blk = raw_http(
+            addr,
+            "POST",
+            "/api/auth/acl",
+            &[&auth_hdr],
+            Some(r#"{"mode":"blacklist","ips":["127.0.0.1"],"allow_loopback":false,"allow_mesh":true}"#),
+        )
+        .await;
+        assert!(acl_blk.starts_with("HTTP/1.1 200"));
+
+        let denied = raw_http(addr, "GET", "/", &[], None).await;
+        assert!(denied.starts_with("HTTP/1.1 403"));
+        assert!(!denied.contains("WireNet"));
+
+        // Re-open loopback cleanly via console API? Wait: since 127.0.0.1 is currently blacklisted with allow_loopback=false,
+        // verify Store-based switch to whitelist mode also blocks authenticated Bearer calls from non-whitelisted IPs!
+        let denied_api = raw_http(addr, "GET", "/api/state", &[&auth_hdr], None).await;
+        assert!(denied_api.starts_with("HTTP/1.1 403"));
+        assert!(!denied_api.contains("mappings"));
+
+        // Console command resolution for dashboard acl
+        assert_eq!(
+            resolve_console_command("dashboard acl status").unwrap(),
+            ConsoleAction::DashboardAcl(vec!["status".into()])
+        );
+        assert_eq!(
+            resolve_console_command("acl deny 203.0.113.5").unwrap(),
+            ConsoleAction::DashboardAcl(vec!["deny".into(), "203.0.113.5".into()])
+        );
         srv.abort();
     }
 

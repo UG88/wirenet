@@ -579,6 +579,9 @@ pub fn apply_kernel_tuning(cfg: &KernelTuningConfig) -> Result<KernelApplyReport
             "net.ipv4.tcp_congestion_control",
             cfg.tcp_congestion_control.clone(),
         ),
+        // Prevent false out-of-window drops when WireGuard reorders bursts across multi-core queues.
+        ("net.netfilter.nf_conntrack_tcp_be_liberal", "1".to_string()),
+        ("net.ipv4.tcp_mtu_probing", "1".to_string()),
     ];
 
     for (key, val) in params {

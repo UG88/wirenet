@@ -24,6 +24,8 @@ const TRACKED_SYSCTLS: &[&str] = &[
     "net.ipv4.tcp_tw_reuse",
     "net.core.default_qdisc",
     "net.ipv4.tcp_congestion_control",
+    "net.netfilter.nf_conntrack_tcp_be_liberal",
+    "net.ipv4.tcp_mtu_probing",
 ];
 
 fn read_sysctl_value(key: &str) -> Option<String> {
@@ -198,6 +200,7 @@ impl PolicyRoutingManager {
         let table_str = table_id.to_string();
         if let Some(gw) = gateway_ip {
             let gw_cidr = format!("{gw}/32");
+            let mesh_cidr = tunnel_subnet_24(gw);
             run_checked("ip", &["route", "replace", &gw_cidr, "dev", dev])?;
             run_checked(
                 "ip",
@@ -205,6 +208,13 @@ impl PolicyRoutingManager {
                     "route", "replace", &gw_cidr, "dev", dev, "table", &table_str,
                 ],
             )?;
+            if let Some(ref sub) = mesh_cidr {
+                run_checked("ip", &["route", "replace", sub, "dev", dev])?;
+                run_checked(
+                    "ip",
+                    &["route", "replace", sub, "dev", dev, "table", &table_str],
+                )?;
+            }
         }
 
         let mut route_args = vec!["route", "replace", "default"];
@@ -254,6 +264,14 @@ impl PolicyRoutingManager {
     }
 }
 
+/// Derives the `/24` WireGuard mesh CIDR from the Gateway tunnel IP so cross-node mesh traffic
+/// reaches `wg0` even when `Table = off` is configured on the node WireGuard interface.
+pub fn tunnel_subnet_24(gateway_ip: &str) -> Option<String> {
+    let ip = validate_ipv4(gateway_ip).ok()?;
+    let [a, b, c, _] = ip.octets();
+    Some(format!("{a}.{b}.{c}.0/24"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +280,10 @@ mod tests {
     fn test_rule_formatting() {
         assert_eq!(format!("{:#x}", 0x1), "0x1");
         assert_eq!(format!("{}", 100), "100");
+        assert_eq!(
+            tunnel_subnet_24("10.200.0.1").as_deref(),
+            Some("10.200.0.0/24")
+        );
     }
 
     #[test]

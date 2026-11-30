@@ -285,6 +285,16 @@ fn merge_firewall_counters(
             &mut prev_raw.accepted_bytes,
             &mut offset.accepted_bytes,
         ),
+        ingress_tcp_packets: acc_u64(
+            curr.ingress_tcp_packets,
+            &mut prev_raw.ingress_tcp_packets,
+            &mut offset.ingress_tcp_packets,
+        ),
+        ingress_udp_packets: acc_u64(
+            curr.ingress_udp_packets,
+            &mut prev_raw.ingress_udp_packets,
+            &mut offset.ingress_udp_packets,
+        ),
         dropped_banned_packets: acc_u64(
             curr.dropped_banned_packets,
             &mut prev_raw.dropped_banned_packets,
@@ -339,6 +349,16 @@ fn merge_firewall_counters(
             curr.dropped_lockdown_packets,
             &mut prev_raw.dropped_lockdown_packets,
             &mut offset.dropped_lockdown_packets,
+        ),
+        dropped_lockdown_tcp_packets: acc_u64(
+            curr.dropped_lockdown_tcp_packets,
+            &mut prev_raw.dropped_lockdown_tcp_packets,
+            &mut offset.dropped_lockdown_tcp_packets,
+        ),
+        dropped_lockdown_udp_packets: acc_u64(
+            curr.dropped_lockdown_udp_packets,
+            &mut prev_raw.dropped_lockdown_udp_packets,
+            &mut offset.dropped_lockdown_udp_packets,
         ),
     }
 }
@@ -727,6 +747,26 @@ pub fn read_wireguard_peers(iface: &str) -> Vec<WireGuardPeerStats> {
     }
 
     peers
+}
+
+/// Extracts unique valid non-loopback IPv4 WAN endpoint addresses of active WireGuard peers.
+pub fn read_wireguard_endpoint_ipv4s(iface: &str, exclude_ips: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for peer in read_wireguard_peers(iface) {
+        if let Some((ip_part, _)) = peer.endpoint.rsplit_once(':') {
+            let ip = ip_part.trim_matches(|c| c == '[' || c == ']').trim();
+            if let Ok(parsed) = ip.parse::<std::net::Ipv4Addr>() {
+                if !parsed.is_loopback()
+                    && !parsed.is_unspecified()
+                    && !exclude_ips.iter().any(|e| e == ip)
+                    && !out.iter().any(|m| m == ip)
+                {
+                    out.push(ip.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn read_protection_status(configured_shield: Option<&str>) -> ProtectionStats {

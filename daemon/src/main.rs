@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -149,6 +149,16 @@ enum DashboardCommands {
     Enable,
     Disable,
     ServiceStatus,
+    /// Manage Dashboard IPv4 Access Control (neutral | whitelist | blacklist)
+    Acl {
+        /// Action: status | mode | allow | deny | remove | clear
+        #[arg(default_value = "status")]
+        action: String,
+        /// Mode name or IPv4 argument
+        value: Option<String>,
+        #[arg(long, default_value = DEFAULT_DATABASE_PATH)]
+        database: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -622,6 +632,67 @@ async fn main() -> Result<()> {
             DashboardCommands::ServiceStatus => {
                 let status = dashboard_server::service_status()?;
                 println!("wirenet-dashboard.service: {status}");
+            }
+            DashboardCommands::Acl {
+                action,
+                value,
+                database,
+            } => {
+                let store = controller::Store::open(&database)?;
+                let mut policy = store.get_dashboard_acl();
+                match action.trim().to_ascii_lowercase().as_str() {
+                    "status" | "show" => {
+                        println!(
+                            "mode={} allow_loopback={} allow_mesh={} ips={:?}",
+                            policy.mode, policy.allow_loopback, policy.allow_mesh, policy.ips
+                        );
+                    }
+                    "mode" => {
+                        policy.mode = value.context("usage: wirenet dashboard acl mode <neutral|whitelist|blacklist>")?;
+                        let saved = store.set_dashboard_acl(&policy, "cli")?;
+                        let _ = GatewayReconciler::apply_desired_state(&store, std::path::Path::new(DEFAULT_WG_CONF_PATH), None);
+                        println!("ACL updated: mode={} ips={:?}", saved.mode, saved.ips);
+                    }
+                    "allow" | "add" => {
+                        let ip = value.context("usage: wirenet dashboard acl allow <ipv4>")?;
+                        if policy.mode == "blacklist" {
+                            policy.ips.retain(|x| x != ip.trim());
+                        } else {
+                            policy.ips.push(ip);
+                        }
+                        let saved = store.set_dashboard_acl(&policy, "cli")?;
+                        let _ = GatewayReconciler::apply_desired_state(&store, std::path::Path::new(DEFAULT_WG_CONF_PATH), None);
+                        println!("ACL updated: mode={} ips={:?}", saved.mode, saved.ips);
+                    }
+                    "deny" | "block" => {
+                        let ip = value.context("usage: wirenet dashboard acl deny <ipv4>")?;
+                        if policy.mode == "whitelist" {
+                            policy.ips.retain(|x| x != ip.trim());
+                        } else {
+                            if policy.mode == "neutral" {
+                                policy.mode = "blacklist".into();
+                            }
+                            policy.ips.push(ip);
+                        }
+                        let saved = store.set_dashboard_acl(&policy, "cli")?;
+                        let _ = GatewayReconciler::apply_desired_state(&store, std::path::Path::new(DEFAULT_WG_CONF_PATH), None);
+                        println!("ACL updated: mode={} ips={:?}", saved.mode, saved.ips);
+                    }
+                    "remove" | "del" => {
+                        let ip = value.context("usage: wirenet dashboard acl remove <ipv4>")?;
+                        policy.ips.retain(|x| x != ip.trim());
+                        let saved = store.set_dashboard_acl(&policy, "cli")?;
+                        let _ = GatewayReconciler::apply_desired_state(&store, std::path::Path::new(DEFAULT_WG_CONF_PATH), None);
+                        println!("ACL updated: mode={} ips={:?}", saved.mode, saved.ips);
+                    }
+                    "clear" => {
+                        policy.ips.clear();
+                        let saved = store.set_dashboard_acl(&policy, "cli")?;
+                        let _ = GatewayReconciler::apply_desired_state(&store, std::path::Path::new(DEFAULT_WG_CONF_PATH), None);
+                        println!("ACL updated: mode={} ips={:?}", saved.mode, saved.ips);
+                    }
+                    other => anyhow::bail!("unknown ACL action {other:?}; expected status, mode, allow, deny, remove, or clear"),
+                }
             }
         },
         Some(Commands::Controller { sub }) => match sub {

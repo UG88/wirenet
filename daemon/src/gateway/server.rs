@@ -141,10 +141,20 @@ impl GatewayReconciler {
         let firewall_rules = store.get_firewall_rules();
         let loyal_cfg = store.get_loyal_config();
         let loyal_ips = store.active_loyal_ips();
+        let trusted_mesh_ips =
+            crate::net::telemetry::read_wireguard_endpoint_ipv4s(wg_iface_name, &local_ips);
+        let dash_acl = store.get_dashboard_acl();
         let shield_policy = GatewayShieldPolicy {
             lockdown_enabled: loyal_cfg.lockdown_active,
             lockdown_mode: loyal_cfg.lockdown_mode,
             loyal_ips,
+            trusted_mesh_ips,
+            dashboard_acl_mode: dash_acl.mode,
+            dashboard_acl_ips: dash_acl.ips,
+            dashboard_allow_loopback: dash_acl.allow_loopback,
+            dashboard_allow_mesh: dash_acl.allow_mesh,
+            dashboard_port: store.get_dashboard_port(),
+            wg_port,
         };
         let wg_rendered = wg_iface.render_config();
         let nft_rendered = FirewallEngine::render_gateway_nftables_with_policy(

@@ -223,13 +223,71 @@ fn default_lockdown_mode() -> String {
     "smart".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_acl_mode() -> String {
+    "neutral".to_string()
+}
+
+/// IPv4 access policy protecting the WireNet control dashboard (`neutral` | `whitelist` | `blacklist`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DashboardAclPolicy {
+    #[serde(default = "default_acl_mode")]
+    pub mode: String,
+    pub ips: Vec<String>,
+    #[serde(default = "default_true")]
+    pub allow_loopback: bool,
+    #[serde(default = "default_true")]
+    pub allow_mesh: bool,
+}
+
+impl Default for DashboardAclPolicy {
+    fn default() -> Self {
+        Self {
+            mode: default_acl_mode(),
+            ips: Vec::new(),
+            allow_loopback: true,
+            allow_mesh: true,
+        }
+    }
+}
+
+impl DashboardAclPolicy {
+    pub fn normalized(&self) -> Result<Self> {
+        let mode = self.mode.trim().to_ascii_lowercase();
+        if !matches!(mode.as_str(), "neutral" | "whitelist" | "blacklist") {
+            bail!("dashboard ACL mode must be 'neutral', 'whitelist', or 'blacklist'");
+        }
+        let mut ips = Vec::new();
+        for raw in &self.ips {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            validate_ipv4(trimmed)?;
+            if !ips.iter().any(|existing| existing == trimmed) {
+                ips.push(trimmed.to_string());
+            }
+        }
+        Ok(Self {
+            mode,
+            ips,
+            allow_loopback: self.allow_loopback,
+            allow_mesh: self.allow_mesh,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoyalWhitelistConfig {
     pub enabled: bool,
     pub lockdown_active: bool,
     #[serde(default = "default_lockdown_mode")]
-    pub lockdown_mode: String, // "smart" | "strict"
+    pub lockdown_mode: String, // "smart" | "strict" | "emergency"
     pub auto_lockdown_on_attack: bool,
     pub auto_lockdown_trigger_pps: u64,
     pub auto_lockdown_cooldown_secs: u64,
@@ -258,9 +316,9 @@ impl LoyalWhitelistConfig {
     pub fn validate(&self) -> Result<()> {
         if !matches!(
             self.lockdown_mode.trim().to_ascii_lowercase().as_str(),
-            "smart" | "strict"
+            "smart" | "strict" | "emergency"
         ) {
-            bail!("lockdown_mode must be 'smart' or 'strict'");
+            bail!("lockdown_mode must be 'smart', 'strict', or 'emergency'");
         }
         if !(10..=86_400).contains(&self.min_continuous_secs) {
             bail!("min_continuous_secs must be between 10 and 86400 seconds");
@@ -1267,6 +1325,38 @@ impl Store {
 
     pub fn get_whitelist_ips(&self) -> Vec<String> {
         self.get_setting_json("whitelist_ips").unwrap_or_default()
+    }
+
+    pub fn get_dashboard_acl(&self) -> DashboardAclPolicy {
+        self.get_setting_json::<DashboardAclPolicy>("dashboard_acl_policy")
+            .and_then(|p| p.normalized().ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_dashboard_acl(
+        &self,
+        policy: &DashboardAclPolicy,
+        actor: &str,
+    ) -> Result<DashboardAclPolicy> {
+        let norm = policy.normalized()?;
+        self.set_setting_json("dashboard_acl_policy", &norm, actor)?;
+        Ok(norm)
+    }
+
+    pub fn get_dashboard_port(&self) -> u16 {
+        self.get_setting("dashboard_port")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(8080)
+    }
+
+    pub fn set_dashboard_port(&self, port: u16, actor: &str) -> Result<()> {
+        if port == 0 {
+            bail!("dashboard_port must be 1..=65535");
+        }
+        self.set_setting("dashboard_port", &port.to_string(), actor)
     }
 
     pub fn get_firewall_rules(&self) -> Vec<CustomFirewallRule> {
@@ -2798,6 +2888,39 @@ mod tests {
         assert!(o_evict.set_changed);
         assert_eq!(o_evict.evicted_ips, vec!["198.51.100.77".to_string()]);
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn test_emergency_lockdown_mode_is_valid() {
+        let cfg = LoyalWhitelistConfig {
+            lockdown_mode: "emergency".into(),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_dashboard_acl_policy_validation_and_persistence() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        assert_eq!(store.get_dashboard_acl().mode, "neutral");
+
+        let bad = DashboardAclPolicy {
+            mode: "invalid".into(),
+            ..Default::default()
+        };
+        assert!(store.set_dashboard_acl(&bad, "test").is_err());
+
+        let wl = DashboardAclPolicy {
+            mode: "whitelist".into(),
+            ips: vec![" 203.0.113.10 ".into(), "203.0.113.10".into(), "".into()],
+            allow_loopback: true,
+            allow_mesh: false,
+        };
+        let saved = store.set_dashboard_acl(&wl, "test").unwrap();
+        assert_eq!(saved.mode, "whitelist");
+        assert_eq!(saved.ips, vec!["203.0.113.10".to_string()]);
+        assert!(!saved.allow_mesh);
+        assert_eq!(store.get_dashboard_acl(), saved);
     }
 
     #[test]

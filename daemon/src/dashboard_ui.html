@@ -692,17 +692,79 @@ body {
 }
 
 /* Live Minecraft Strip & Insights */
-.mc-live-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.mc-live-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+  max-height: 245px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px 4px 2px 2px;
+}
 .mc-live-chip {
+  position: relative;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 12px 14px;
-  display: flex; flex-direction: column; gap: 7px;
-  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  display: flex; flex-direction: column; gap: 6px;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+  transition: border-color 0.2s ease, outline-color 0.15s ease, box-shadow 0.2s ease;
 }
 .mc-live-chip:hover { border-color: var(--accent-border); box-shadow: var(--shadow-sm); }
+.mc-live-chip.selected {
+  outline-color: var(--brand-orange);
+  border-color: var(--accent-border);
+  background: light-dark(rgba(243, 128, 32, 0.06), rgba(243, 128, 32, 0.09));
+}
+.mc-chip-btn {
+  appearance: none; background: none; border: 0; padding: 0; margin: 0;
+  color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.mc-chip-btn::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
+.mc-chip-btn:focus-visible { outline: none; }
+.mc-live-chip:has(.mc-chip-btn:focus-visible) { outline: 2px solid var(--brand-orange); outline-offset: 1px; }
+.mc-live-chip .mc-chip-action { position: relative; z-index: 1; }
 .mc-live-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mc-motd-inline {
+  background: var(--term-bg);
+  color: var(--term-text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 54px;
+  overflow: hidden;
+}
+.mc-selected-panel {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 11px 13px;
+  margin-bottom: 12px;
+  display: grid;
+  gap: 8px;
+}
+.mc-selected-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+  font-size: 11.5px;
+}
+.mc-selected-cell {
+  background: light-dark(#FFFFFF, rgba(13, 13, 15, 0.45));
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 9px;
+}
+.mc-selected-k { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; color: var(--text-muted); font-weight: 600; }
+.mc-selected-v { font-family: var(--font-mono); font-size: 11.5px; margin-top: 2px; overflow-wrap: anywhere; }
 .mc-player-list { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .player-tag {
   font-family: var(--font-mono); font-size: 11px; font-weight: 600;
@@ -732,11 +794,19 @@ body {
   background: light-dark(#FFFFFF, rgba(13, 13, 15, 0.55));
   contain: layout style;
 }
+.table-scroll-panel {
+  max-block-size: min(360px, 52vh);
+  overscroll-behavior: contain;
+}
+.table-scroll-panel table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
 table { width: 100%; border-collapse: collapse; }
 th {
   position: sticky;
   inset-block-start: 0;
-  z-index: 1;
+  z-index: 2;
   text-align: left; font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em;
   color: var(--text-muted); background: var(--surface-2);
   padding: 9px 12px; border-bottom: 1px solid var(--border);
@@ -829,7 +899,7 @@ dialog.glass-dialog::backdrop {
 }
 
 .mc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
-.mc-motd { background: var(--term-bg); color: var(--term-text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; font-family: var(--font-mono); font-size: 12.5px; min-height: 46px; }
+.mc-motd { background: var(--term-bg); color: var(--term-text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; font-family: var(--font-mono); font-size: 12.5px; min-height: 46px; white-space: pre-wrap; word-break: break-word; line-height: 1.45; }
 .code-copy {
   background: var(--term-bg); color: var(--term-text); border: 1px solid var(--border);
   border-radius: var(--radius-sm); padding: 10px 12px; font-family: var(--font-mono); font-size: 12px;
@@ -1072,13 +1142,16 @@ dialog.glass-dialog::backdrop {
                 <div class="card-desc">Real-time SLP/RakNet player presence plus kernel conntrack sessions mapped to backend servers</div>
               </div>
               <div class="row-actions">
-                <input id="ovPlayerSearch" class="input mono" style="width:165px;padding:4px 8px;font-size:12px" placeholder="Search IP / port / srv..." oninput="renderPlayersTable()">
-                <select id="ovPlayerProto" class="input" style="width:85px;padding:4px 8px;font-size:12px" onchange="renderPlayersTable()">
+                <select id="ovPlayerServer" class="input" style="max-width:245px;padding:4px 8px;font-size:12px" aria-label="Select server or network" onchange="selectOverviewServer(this.value)">
+                  <option value="ALL">All Servers &amp; Networks</option>
+                </select>
+                <input id="ovPlayerSearch" class="input mono" style="width:155px;padding:4px 8px;font-size:12px" placeholder="Search IP / port / srv..." oninput="renderPlayersTable()">
+                <select id="ovPlayerProto" class="input" style="width:82px;padding:4px 8px;font-size:12px" onchange="renderPlayersTable()">
                   <option value="ALL">Proto</option>
                   <option value="TCP">TCP</option>
                   <option value="UDP">UDP</option>
                 </select>
-                <select id="ovPlayerState" class="input" style="width:120px;padding:4px 8px;font-size:12px" onchange="renderPlayersTable()">
+                <select id="ovPlayerState" class="input" style="width:115px;padding:4px 8px;font-size:12px" onchange="renderPlayersTable()">
                   <option value="ALL">All States</option>
                   <option value="ESTABLISHED">ESTABLISHED</option>
                   <option value="SYN_RECV">SYN_RECV</option>
@@ -1089,7 +1162,9 @@ dialog.glass-dialog::backdrop {
               </div>
             </div>
             <div id="ovMcPlayersStrip" class="mc-live-strip" aria-live="polite"></div>
-            <div class="table-wrap" tabindex="0" role="region" aria-label="Live connected player sessions">
+            <div id="ovSelectedServerPanel" class="mc-selected-panel hidden" aria-live="polite"></div>
+            <div id="ovRequestLog" class="mc-selected-panel" aria-live="polite" style="margin-bottom:12px"></div>
+            <div id="ovPlayersTableWrap" class="table-wrap table-scroll-panel" tabindex="0" role="region" aria-label="Live connected player sessions">
               <table>
                 <thead>
                   <tr><th>Client</th><th>Endpoint &amp; Server</th><th>Proto</th><th>State</th><th>Traffic</th><th>Actions</th></tr>
@@ -1109,7 +1184,7 @@ dialog.glass-dialog::backdrop {
               </div>
               <button type="button" class="btn btn-secondary btn-sm" onclick="switchTab('nodes')">Manage Fleet</button>
             </div>
-            <div class="table-wrap" tabindex="0" role="region" aria-label="Connected node health">
+            <div id="ovFleetTableWrap" class="table-wrap table-scroll-panel" style="max-block-size:280px" tabindex="0" role="region" aria-label="Connected node health">
               <table>
                 <thead>
                   <tr><th>Node</th><th>State</th><th>CPU / RAM</th><th>Handshake</th></tr>
@@ -1426,11 +1501,11 @@ dialog.glass-dialog::backdrop {
             </div>
             <div style="padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2)">
               <div style="display:flex; justify-content:space-between; align-items:center"><strong style="font-size:12.5px">TCP / SYN Vector</strong><span id="attTcpSt" class="pill ok">CALM</span></div>
-              <div id="attTcpSub" class="muted mono" style="font-size:11.5px; margin-top:6px">0 drop/s | 0 conns | 0 suspects</div>
+              <div id="attTcpSub" class="muted mono" style="font-size:11.5px; margin-top:6px">0 in/s | 0 drop/s | 0 conns | 0 suspects</div>
             </div>
             <div style="padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2)">
               <div style="display:flex; justify-content:space-between; align-items:center"><strong style="font-size:12.5px">UDP / Bedrock / Voice</strong><span id="attUdpSt" class="pill ok">CALM</span></div>
-              <div id="attUdpSub" class="muted mono" style="font-size:11.5px; margin-top:6px">0 drop/s | 0 flows | 0 suspects</div>
+              <div id="attUdpSub" class="muted mono" style="font-size:11.5px; margin-top:6px">0 in/s | 0 drop/s | 0 flows | 0 suspects</div>
             </div>
           </div>
           <div style="padding:12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2)">
@@ -1443,7 +1518,7 @@ dialog.glass-dialog::backdrop {
             </div>
             <div class="form-grid">
               <div class="field"><label>Enable Loyal Auto-Whitelist</label><select id="loyalEnabled" class="input"><option value="false">Disabled</option><option value="true">Enabled (Auto-Learn Players)</option></select></div>
-              <div class="field"><label>Lockdown Gate Mode</label><select id="loyalLockMode" class="input"><option value="smart">Smart Real-Traffic Gate (Allow Clean Players, Drop Floods)</option><option value="strict">Strict Whitelist-Only (Trusted &amp; Connected Only)</option></select></div>
+              <div class="field"><label>Lockdown Gate Mode</label><select id="loyalLockMode" class="input"><option value="smart">Smart Real-Traffic Gate (Allow Clean Players, Drop Floods)</option><option value="strict">Strict Whitelist-Only (Trusted &amp; Connected Only)</option><option value="emergency">Emergency (Drop Every Non-Trusted Flow)</option></select></div>
               <div class="field"><label>Auto-Engage Lockdown On Massive Attack</label><select id="loyalAutoLock" class="input"><option value="false">Manual Control Only</option><option value="true">Enabled (Auto-Gate Floods)</option></select></div>
               <div class="field"><label>Auto-Lock Trigger (drop/s)</label><input id="loyalTrigPps" class="input mono" type="number" min="10" max="1000000" value="300"></div>
               <div class="field"><label>Auto-Lock Cooldown (s)</label><input id="loyalCooldown" class="input mono" type="number" min="10" max="3600" value="180"></div>
@@ -1477,16 +1552,20 @@ dialog.glass-dialog::backdrop {
             <div class="field">
               <label>Preset Profile</label>
               <select id="fwProfile" class="input" onchange="applyShieldPresetDefaults()">
-                <option value="standard">Standard (15 SYN/s, 25 conns/IP, 150 UDP/s, 60 HTTP/s)</option>
-                <option value="strict">Strict (5 SYN/s, 10 conns/IP, 60 UDP/s, 25 HTTP/s + Auto-Ban)</option>
+                <option value="standard">Standard (15 SYN/IP, 150 global SYN, 150 UDP/IP, 2k global UDP)</option>
+                <option value="strict">Strict (5 SYN/IP, 35 global SYN, 60 UDP/IP, 500 global UDP + Auto-Ban)</option>
                 <option value="off">Off (Custom Rules &amp; IP Bans Only)</option>
               </select>
             </div>
             <div class="field"><label>TCP SYN Rate / sec</label><input id="fwSynRate" class="input mono" type="number" min="0" max="10000"></div>
             <div class="field"><label>TCP SYN Burst</label><input id="fwSynBurst" class="input mono" type="number" min="0" max="50000"></div>
             <div class="field"><label>Max Conns / IP</label><input id="fwMaxConns" class="input mono" type="number" min="0" max="10000"></div>
+            <div class="field"><label>Global TCP SYN / sec (all mapped ports)</label><input id="fwGlobalSynRate" class="input mono" type="number" min="0" max="100000"></div>
+            <div class="field"><label>Global TCP SYN Burst</label><input id="fwGlobalSynBurst" class="input mono" type="number" min="0" max="200000"></div>
             <div class="field"><label>UDP Rate / sec</label><input id="fwUdpRate" class="input mono" type="number" min="0" max="100000"></div>
             <div class="field"><label>UDP Burst</label><input id="fwUdpBurst" class="input mono" type="number" min="0" max="200000"></div>
+            <div class="field"><label>Global UDP / sec (all mapped ports)</label><input id="fwGlobalUdpRate" class="input mono" type="number" min="0" max="100000"></div>
+            <div class="field"><label>Global UDP Burst</label><input id="fwGlobalUdpBurst" class="input mono" type="number" min="0" max="200000"></div>
             <div class="field"><label>HTTP Rate / sec</label><input id="fwHttpRate" class="input mono" type="number" min="0" max="100000"></div>
             <div class="field"><label>HTTP Max Conns / IP</label><input id="fwHttpConns" class="input mono" type="number" min="0" max="10000"></div>
             <div class="field">
@@ -1814,12 +1893,13 @@ dialog.glass-dialog::backdrop {
             <button class="btn btn-secondary btn-sm" onclick="runCli('wg show')">wg show</button>
             <button class="btn btn-secondary btn-sm" onclick="runCli('nft list ruleset')">nft list ruleset</button>
             <button class="btn btn-secondary btn-sm" onclick="runCli('conntrack -L')">conntrack -L</button>
+            <button class="btn btn-secondary btn-sm" onclick="runCli('dashboard acl status')">dashboard acl status</button>
             <button class="btn btn-secondary btn-sm" onclick="runSniff()">sniff wg0</button>
           </div>
           <div id="cliOut" class="terminal-box" style="height:300px">wirenet@gateway:~$ Ready. Type 'help' for allowlisted commands.
 </div>
           <div style="display:flex; gap:8px; margin-top:10px">
-            <input id="cliInput" class="input mono" placeholder="wirenet status | wg show | nft list ruleset | mc: list" onkeydown="if(event.key==='Enter')submitCli()">
+            <input id="cliInput" class="input mono" placeholder="wirenet status | dashboard acl mode whitelist | acl deny &lt;ip&gt; | mc: list" onkeydown="if(event.key==='Enter')submitCli()">
             <button class="btn" onclick="submitCli()">Execute</button>
             <button class="btn btn-secondary" onclick="document.getElementById('cliOut').textContent=''">Clear</button>
           </div>
@@ -1902,6 +1982,51 @@ dialog.glass-dialog::backdrop {
             <button class="btn btn-secondary btn-sm" onclick="copyText('nginxProxySnippet')">Copy Nginx Config</button>
           </div>
           <pre id="nginxProxySnippet" class="code-copy" style="margin-top:12px; white-space:pre-wrap"></pre>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div>
+              <div class="card-title">Dashboard IPv4 Access Control (Whitelist / Blacklist / Neutral)</div>
+              <div class="card-desc">Enforced at both kernel nftables (`:8080`) and HTTP middleware so blocked IPs receive zero data</div>
+            </div>
+            <span id="aclModeBadge" class="pill ok">Neutral</span>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="aclMode">Access Mode</label>
+              <select id="aclMode" class="input">
+                <option value="neutral">Neutral (Token / Password Auth Only)</option>
+                <option value="whitelist">Whitelist Only (Drop Everyone Not Listed)</option>
+                <option value="blacklist">Blacklist (Drop Listed IPs, Allow Others)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Your Detected IPv4</label>
+              <div style="display:flex; gap:8px; align-items:center">
+                <input id="aclCallerIp" class="input mono" readonly value="-" aria-label="Detected caller IP">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="addCallerIpToAcl()">Add My IP</button>
+              </div>
+            </div>
+          </div>
+          <div class="field" style="margin-top:10px">
+            <label for="aclIpsText">IPv4 List (comma or newline separated)</label>
+            <textarea id="aclIpsText" class="input mono" rows="3" placeholder="203.0.113.10&#10;198.51.100.25"></textarea>
+          </div>
+          <div style="margin-top:10px; padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2); display:grid; gap:8px">
+            <label style="display:flex; align-items:center; justify-content:space-between; gap:12px; cursor:pointer; font-size:12.5px">
+              <span><strong>Allow Loopback (`127.0.0.1` / Local SSH Tunnel)</strong><br><span class="muted" style="font-weight:400; font-size:11.5px">Keeps SSH tunnel and local gateway CLI access always working</span></span>
+              <input id="aclAllowLoopback" type="checkbox" style="width:16px; height:16px" checked>
+            </label>
+            <label style="display:flex; align-items:center; justify-content:space-between; gap:12px; cursor:pointer; font-size:12.5px">
+              <span><strong>Allow WireGuard Mesh Nodes (`10.200.0.0/24`)</strong><br><span class="muted" style="font-weight:400; font-size:11.5px">Permits enrolled WireNet nodes inside the private tunnel</span></span>
+              <input id="aclAllowMesh" type="checkbox" style="width:16px; height:16px" checked>
+            </label>
+          </div>
+          <div class="row-actions" style="margin-top:12px; flex-wrap:wrap">
+            <button type="button" class="btn" onclick="saveAclPolicy()">Save &amp; Enforce Dashboard ACL</button>
+            <span class="muted mono" style="font-size:11.5px">Console: dashboard acl status | mode whitelist|blacklist|neutral | allow &lt;ip&gt; | deny &lt;ip&gt;</span>
+          </div>
         </div>
 
         <div class="card" style="margin-top:16px">
@@ -2586,6 +2711,88 @@ function switchTab(tab) {
   }
 }
 
+let selectedOverviewFlowScope = 'ALL';
+
+function parseOverviewFlowScope(value = selectedOverviewFlowScope) {
+  if (!value || value === 'ALL') return { kind: 'all', id: '' };
+  const [kind, ...rest] = String(value).split(':');
+  const id = rest.join(':');
+  return (kind === 'server' || kind === 'mapping') && id ? { kind, id } : { kind: 'all', id: '' };
+}
+
+function overviewActiveMappings() {
+  return ((latestSnap.state && latestSnap.state.mappings) || []).filter(m => m.enabled);
+}
+
+function managedNodeIpSet() {
+  const ips = new Set(latestSnap.managed_node_ips || []);
+  for (const n of ((latestSnap.state && latestSnap.state.nodes) || [])) if (n.tunnel_ip) ips.add(n.tunnel_ip);
+  for (const hb of ((latestSnap.state && latestSnap.state.node_heartbeats) || [])) if (hb.virtual_ip) ips.add(hb.virtual_ip);
+  return ips;
+}
+
+function findFlowMapping(flow, maps) {
+  const proto = String(flow.protocol || '').toLowerCase();
+  const candidates = maps.filter(m => Number(m.public_port) === Number(flow.game_port) &&
+    (String(m.protocol || '').toLowerCase() === proto || String(m.protocol || '').toLowerCase() === 'both'));
+  const exact = candidates.filter(m => flow.public_ip && m.public_ip === flow.public_ip);
+  if (exact.length === 1) return exact[0];
+  if (candidates.length === 1) return candidates[0];
+  // When conntrack only reports a local gateway address, do not attribute a duplicate
+  // port to an arbitrary "primary" mapping. The network must remain explicit.
+  return null;
+}
+
+function flowMatchesOverviewScope(mapping) {
+  const scope = parseOverviewFlowScope();
+  if (scope.kind === 'all') return true;
+  if (!mapping) return false;
+  return scope.kind === 'server' ? mapping.server_id === scope.id : mapping.id === scope.id;
+}
+
+function renderOverviewScopeOptions(sel, maps) {
+  const servers = (latestSnap.state && latestSnap.state.servers) || [];
+  const serverById = new Map(servers.map(s => [s.id, s]));
+  const byServer = new Map();
+  for (const m of maps) {
+    if (!byServer.has(m.server_id)) byServer.set(m.server_id, []);
+    byServer.get(m.server_id).push(m);
+  }
+  const html = ['<option value="ALL">All Servers &amp; Networks</option>'];
+  for (const [serverId, serverMaps] of [...byServer.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const srv = serverById.get(serverId);
+    const title = (srv && srv.display_name) || serverId;
+    html.push(`<optgroup label="${esc(title)} · ${serverMaps.length} network(s)">`);
+    html.push(`<option value="server:${esc(serverId)}">All networks for ${esc(title)}</option>`);
+    for (const m of serverMaps.sort((a, b) => `${a.public_ip}:${a.public_port}/${a.protocol}`.localeCompare(`${b.public_ip}:${b.public_port}/${b.protocol}`))) {
+      html.push(`<option value="mapping:${esc(m.id)}">${esc(m.public_ip)}:${Number(m.public_port)}/${esc(String(m.protocol).toUpperCase())} · ${esc(m.id)}</option>`);
+    }
+    html.push('</optgroup>');
+  }
+  const opts = html.join('');
+  if (domRenderCache.get('__ovPlayerServer') !== opts) {
+    domRenderCache.set('__ovPlayerServer', opts);
+    sel.innerHTML = opts;
+  }
+  const scope = parseOverviewFlowScope();
+  const stillValid = scope.kind === 'all'
+    || (scope.kind === 'server' && maps.some(m => m.server_id === scope.id))
+    || (scope.kind === 'mapping' && maps.some(m => m.id === scope.id));
+  if (!stillValid) selectedOverviewFlowScope = 'ALL';
+  sel.value = selectedOverviewFlowScope;
+}
+
+function selectOverviewServer(scope) {
+  selectedOverviewFlowScope = scope || 'ALL';
+  const sel = document.getElementById('ovPlayerServer');
+  if (sel && sel.value !== selectedOverviewFlowScope) {
+    sel.value = selectedOverviewFlowScope;
+  }
+  renderMcLiveStrip(latestMcProbes);
+  renderSelectedServerPanel();
+  renderPlayersTable();
+}
+
 function updatePlayersKpiHeader(flowCount) {
   const onlineMcPlayers = (latestMcProbes || []).reduce((sum, p) => sum + (p.status && p.status.online ? Number(p.status.online_players || 0) : 0), 0);
   const label = onlineMcPlayers > 0 ? `${flowCount} Flows · ${onlineMcPlayers} MC` : `${flowCount} Flows`;
@@ -2673,9 +2880,11 @@ function renderPlayersTable() {
   const pb = document.getElementById('ovPlayersBody');
   const badge = document.getElementById('ovPlayersCountBadge');
   if (!pb) return;
-  const players = (latestSnap.telemetry && latestSnap.telemetry.active_players) || [];
-  const maps = (latestSnap.state && latestSnap.state.mappings) || [];
-  const gwIps = new Set((latestSnap.optimizations && latestSnap.optimizations.gateway_ips) || []);
+  const rawPlayers = (latestSnap.telemetry && latestSnap.telemetry.active_players) || [];
+  const nodeIps = managedNodeIpSet();
+  const players = rawPlayers.filter(p => !nodeIps.has(p.client_ip));
+  const hiddenNodeFlows = rawPlayers.length - players.length;
+  const maps = overviewActiveMappings();
   const loyalSet = new Set((latestSnap.loyal_whitelist && latestSnap.loyal_whitelist.active_loyal_ips) || []);
   const wlSet = new Set((latestSnap.optimizations && latestSnap.optimizations.whitelist_ips) || []);
   const banSet = new Set(((latestSnap.state && latestSnap.state.bans) || []).map(b => b.ip));
@@ -2687,15 +2896,16 @@ function renderPlayersTable() {
   const pf = (document.getElementById('ovPlayerProto')?.value || 'ALL').toUpperCase();
   const sf = (document.getElementById('ovPlayerState')?.value || 'ALL').toUpperCase();
 
+  const srvSel = document.getElementById('ovPlayerServer');
+  if (srvSel) {
+    renderOverviewScopeOptions(srvSel, maps);
+  }
+
   const rows = players.map(p => {
     const ep = p.public_ip ? `${p.public_ip}:${Number(p.game_port)}` : `:${Number(p.game_port)}`;
-    const matched = maps.find(m =>
-      Number(m.public_port) === Number(p.game_port) &&
-      ((m.protocol || '').toLowerCase() === (p.protocol || '').toLowerCase() || (m.protocol || '').toLowerCase() === 'both') &&
-      (!p.public_ip || m.public_ip === p.public_ip || gwIps.has(p.public_ip))
-    ) || maps.find(m => Number(m.public_port) === Number(p.game_port) && m.enabled);
-    const targetText = matched ? `${matched.server_id} (${matched.node_id})` : 'Gateway Direct';
-    const mapText = matched ? `${matched.id} · ${matched.public_ip}:${Number(matched.public_port)}` : '-';
+    const matched = findFlowMapping(p, maps);
+    const targetText = matched ? `${matched.server_id} (${matched.node_id})` : 'Unattributed / ambiguous network';
+    const mapText = matched ? `${matched.id} · ${matched.public_ip}:${Number(matched.public_port)}` : 'Select an exact network to inspect';
     const fkey = `${p.client_ip}:${p.client_port}/${p.protocol}:${p.game_port}`;
     seenKeys.add(fkey);
     const prev = flowPrevBytes.get(fkey);
@@ -2705,8 +2915,9 @@ function renderPlayersTable() {
       rateBps = ((curBytes - prev.bytes) * 1000) / (nowMs - prev.ts);
     }
     flowPrevBytes.set(fkey, { bytes: curBytes, ts: nowMs });
-    return { p, ep, targetText, mapText, rateBps };
-  }).filter(({ p, ep, targetText, mapText }) => {
+    return { p, ep, matched, targetText, mapText, rateBps };
+  }).filter(({ p, ep, matched, targetText, mapText }) => {
+    if (!flowMatchesOverviewScope(matched)) return false;
     if (pf !== 'ALL' && (p.protocol || '').toUpperCase() !== pf) return false;
     if (sf !== 'ALL' && (p.state || '').toUpperCase() !== sf) return false;
     if (q) {
@@ -2715,6 +2926,9 @@ function renderPlayersTable() {
     }
     return true;
   });
+
+  renderSelectedServerPanel(rows);
+  renderRequestLog();
 
   for (const k of flowPrevBytes.keys()) {
     if (!seenKeys.has(k)) flowPrevBytes.delete(k);
@@ -2726,7 +2940,7 @@ function renderPlayersTable() {
 
   const html = rows.length === 0
     ? (players.length === 0
-      ? '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px 12px"><div style="display:inline-flex;flex-direction:column;align-items:center;gap:6px"><svg class="ico spin-wait" viewBox="0 0 24 24" style="color:var(--brand-orange)"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2.5" stroke-dasharray="32 16" opacity="0.85"/></svg><span>No active player socket flows on gateway right now. Live MC query cards above update in real-time.</span></div></td></tr>'
+      ? `<tr><td colspan="6" class="muted" style="text-align:center;padding:24px 12px"><div style="display:inline-flex;flex-direction:column;align-items:center;gap:6px"><svg class="ico spin-wait" viewBox="0 0 24 24" style="color:var(--brand-orange)"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2.5" stroke-dasharray="32 16" opacity="0.85"/></svg><span>No active player socket flows on gateway right now.${hiddenNodeFlows ? ` ${hiddenNodeFlows} managed node flow(s) excluded.` : ''}</span></div></td></tr>`
       : '<tr><td colspan="6" class="muted">No sessions match current search/filter.</td></tr>')
     : rows.map(({ p, ep, targetText, mapText, rateBps }) => {
       const trustBadge = banSet.has(p.client_ip)
@@ -2735,6 +2949,9 @@ function renderPlayersTable() {
           ? '<span class="pill ok" style="font-size:10px">LOYAL</span>'
           : (wlSet.has(p.client_ip) ? '<span class="pill ok" style="font-size:10px">ALLOW</span>' : ''));
       const stCls = (p.state || '').toUpperCase() === 'ESTABLISHED' || (p.state || '').toUpperCase() === 'ACTIVE' ? 'ok' : 'warn';
+      const allowBtn = (!wlSet.has(p.client_ip) && !banSet.has(p.client_ip))
+        ? `<button type="button" class="btn btn-secondary btn-sm" onclick="allowFlowIp('${esc(p.client_ip)}')">Allow</button>`
+        : '';
       return `
       <tr>
         <td class="mono"><div style="font-weight:600">${esc(p.client_ip)}</div><div class="muted" style="font-size:11px">:${Number(p.client_port)}</div></td>
@@ -2743,12 +2960,59 @@ function renderPlayersTable() {
         <td><div class="row-actions"><span class="pill ${stCls} mono">${esc(p.state)}</span>${trustBadge}</div></td>
         <td class="mono"><div>${fmtBytes(p.bytes)}</div><div class="muted" style="font-size:11px">${esc(fmtRate(rateBps))}</div></td>
         <td class="row-actions">
+          ${allowBtn}
           <button type="button" class="btn btn-danger btn-sm" onclick="dropFlow('${esc(p.client_ip)}',${Number(p.client_port)},'${esc(p.protocol)}','${esc(ep)}')">Drop</button>
           <button type="button" class="btn btn-secondary btn-sm" onclick="quickBan('${esc(p.client_ip)}')">Ban</button>
         </td>
       </tr>`;
     }).join('');
   setHtmlIfChanged(pb, html);
+}
+
+function renderRequestLog() {
+  const box = document.getElementById('ovRequestLog');
+  if (!box) return;
+  const requests = (latestSnap.logs || []).filter(l => l.source === 'REQUEST').slice(-12).reverse();
+  const entries = requests.length
+    ? requests.map(l => `<div class="log-row"><span class="log-ts">[${esc(l.timestamp)}]</span><span class="log-lvl-${esc(l.level)}">[${esc(l.level)}]</span><span>${esc(l.message)}</span></div>`).join('')
+    : '<div class="muted" style="padding:4px 0">No new player requests captured yet.</div>';
+  setHtmlIfChanged(box, `
+    <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
+      <strong style="font-size:12.5px">Recent Player Requests</strong>
+      <span class="pill mono" style="font-size:10px">${requests.length}/12 shown</span>
+    </div>
+    <div class="muted" style="font-size:11px;margin:4px 0 7px">First request per client and public endpoint is retained for 10 minutes. Logging is capped during floods to protect the dashboard.</div>
+    <div style="max-height:132px;overflow:auto;font-family:var(--font-mono);font-size:11px">${entries}</div>`);
+}
+
+function allowFlowIp(ip) {
+  const trusted = new Set((latestSnap.optimizations && latestSnap.optimizations.whitelist_ips) || []);
+  if (trusted.has(ip)) {
+    showToast(`${ip} is already on the trusted IPv4 whitelist`, true);
+    return;
+  }
+  confirmActionCard({
+    title: `Trust Source IPv4: ${ip}`,
+    message: 'Allow this client through the gateway whitelist. Trusted IPs are exempt from automatic mitigation decisions, so only use this for known players or services.',
+    details: [
+      { k: 'Source IPv4', v: ip },
+      { k: 'Scope', v: 'Gateway-wide trusted IPv4 whitelist' }
+    ],
+    confirmText: 'Add to Whitelist',
+    onConfirm: async () => {
+      const ips = [...trusted, ip];
+      const r = await apiFetch('/api/optimizations/whitelist', { method: 'POST', body: JSON.stringify({ ips }) });
+      if (!r.ok) {
+        showToast(await errMsg(r), false);
+        return;
+      }
+      const input = document.getElementById('whitelistText');
+      if (input) input.value = ips.join('\n');
+      closeModal();
+      showToast(`Added ${ip} to the trusted IPv4 whitelist`, true);
+      refreshSnapshot();
+    }
+  });
 }
 
 function renderSourceStatsTable(sources, state) {
@@ -4071,9 +4335,9 @@ function deleteBan(id, ip = '') {
 
 /* Shield Custom Limits & Optimizations */
 const PRESET_SHIELD = {
-  standard: { syn_rate_per_sec: 15, syn_burst: 30, max_conns_per_ip: 25, udp_rate_per_sec: 150, udp_burst: 300, http_rate_per_sec: 60, http_max_conns_per_ip: 60, block_invalid_tcp: true, drop_fragments: true, block_icmp: false, icmp_rate_limit_per_sec: 0, auto_ban_enabled: false, auto_ban_conns_threshold: 45, auto_ban_ttl_secs: 600 },
-  strict:   { syn_rate_per_sec: 5,  syn_burst: 12, max_conns_per_ip: 10, udp_rate_per_sec: 60,  udp_burst: 120, http_rate_per_sec: 25, http_max_conns_per_ip: 25, block_invalid_tcp: true, drop_fragments: true, block_icmp: false, icmp_rate_limit_per_sec: 5, auto_ban_enabled: true,  auto_ban_conns_threshold: 25, auto_ban_ttl_secs: 900 },
-  off:      { syn_rate_per_sec: 0,  syn_burst: 0,  max_conns_per_ip: 0,  udp_rate_per_sec: 0,   udp_burst: 0,   http_rate_per_sec: 0,  http_max_conns_per_ip: 0,  block_invalid_tcp: false, drop_fragments: false, block_icmp: false, icmp_rate_limit_per_sec: 0, auto_ban_enabled: false, auto_ban_conns_threshold: 0, auto_ban_ttl_secs: 600 }
+  standard: { syn_rate_per_sec: 15, syn_burst: 30, max_conns_per_ip: 25, global_syn_rate_per_sec: 150, global_syn_burst: 300, udp_rate_per_sec: 150, udp_burst: 300, global_udp_rate_per_sec: 2000, global_udp_burst: 4000, http_rate_per_sec: 60, http_max_conns_per_ip: 60, block_invalid_tcp: true, drop_fragments: true, block_icmp: false, icmp_rate_limit_per_sec: 0, auto_ban_enabled: false, auto_ban_conns_threshold: 45, auto_ban_ttl_secs: 600 },
+  strict:   { syn_rate_per_sec: 5,  syn_burst: 12, max_conns_per_ip: 10, global_syn_rate_per_sec: 35,  global_syn_burst: 70,  udp_rate_per_sec: 60,  udp_burst: 120, global_udp_rate_per_sec: 500,  global_udp_burst: 1000, http_rate_per_sec: 25, http_max_conns_per_ip: 25, block_invalid_tcp: true, drop_fragments: true, block_icmp: false, icmp_rate_limit_per_sec: 5, auto_ban_enabled: true,  auto_ban_conns_threshold: 25, auto_ban_ttl_secs: 900 },
+  off:      { syn_rate_per_sec: 0,  syn_burst: 0,  max_conns_per_ip: 0, global_syn_rate_per_sec: 0, global_syn_burst: 0, udp_rate_per_sec: 0, udp_burst: 0, global_udp_rate_per_sec: 0, global_udp_burst: 0, http_rate_per_sec: 0, http_max_conns_per_ip: 0, block_invalid_tcp: false, drop_fragments: false, block_icmp: false, icmp_rate_limit_per_sec: 0, auto_ban_enabled: false, auto_ban_conns_threshold: 0, auto_ban_ttl_secs: 600 }
 };
 
 function applyShieldPresetDefaults() {
@@ -4081,8 +4345,12 @@ function applyShieldPresetDefaults() {
   document.getElementById('fwSynRate').value = p.syn_rate_per_sec;
   document.getElementById('fwSynBurst').value = p.syn_burst;
   document.getElementById('fwMaxConns').value = p.max_conns_per_ip;
+  document.getElementById('fwGlobalSynRate').value = p.global_syn_rate_per_sec;
+  document.getElementById('fwGlobalSynBurst').value = p.global_syn_burst;
   document.getElementById('fwUdpRate').value = p.udp_rate_per_sec;
   document.getElementById('fwUdpBurst').value = p.udp_burst;
+  document.getElementById('fwGlobalUdpRate').value = p.global_udp_rate_per_sec;
+  document.getElementById('fwGlobalUdpBurst').value = p.global_udp_burst;
   document.getElementById('fwHttpRate').value = p.http_rate_per_sec;
   document.getElementById('fwHttpConns').value = p.http_max_conns_per_ip;
   document.getElementById('fwBlockInvalid').value = p.block_invalid_tcp ? 'true' : 'false';
@@ -4109,8 +4377,12 @@ function syncOptimizationForms(opt, forceSync) {
     document.getElementById('fwSynRate').value = sc.syn_rate_per_sec ?? 15;
     document.getElementById('fwSynBurst').value = sc.syn_burst ?? 30;
     document.getElementById('fwMaxConns').value = sc.max_conns_per_ip ?? 25;
+    document.getElementById('fwGlobalSynRate').value = sc.global_syn_rate_per_sec ?? 150;
+    document.getElementById('fwGlobalSynBurst').value = sc.global_syn_burst ?? 300;
     document.getElementById('fwUdpRate').value = sc.udp_rate_per_sec ?? 150;
     document.getElementById('fwUdpBurst').value = sc.udp_burst ?? 300;
+    document.getElementById('fwGlobalUdpRate').value = sc.global_udp_rate_per_sec ?? 2000;
+    document.getElementById('fwGlobalUdpBurst').value = sc.global_udp_burst ?? 4000;
     document.getElementById('fwHttpRate').value = sc.http_rate_per_sec ?? 60;
     document.getElementById('fwHttpConns').value = sc.http_max_conns_per_ip ?? 60;
     document.getElementById('fwBlockInvalid').value = sc.block_invalid_tcp === false ? 'false' : 'true';
@@ -4145,8 +4417,12 @@ async function saveShieldCustom() {
       syn_rate_per_sec: parseInt(document.getElementById('fwSynRate').value || '15', 10),
       syn_burst: parseInt(document.getElementById('fwSynBurst').value || '30', 10),
       max_conns_per_ip: parseInt(document.getElementById('fwMaxConns').value || '25', 10),
+      global_syn_rate_per_sec: parseInt(document.getElementById('fwGlobalSynRate').value || '150', 10),
+      global_syn_burst: parseInt(document.getElementById('fwGlobalSynBurst').value || '300', 10),
       udp_rate_per_sec: parseInt(document.getElementById('fwUdpRate').value || '150', 10),
       udp_burst: parseInt(document.getElementById('fwUdpBurst').value || '300', 10),
+      global_udp_rate_per_sec: parseInt(document.getElementById('fwGlobalUdpRate').value || '2000', 10),
+      global_udp_burst: parseInt(document.getElementById('fwGlobalUdpBurst').value || '4000', 10),
       http_rate_per_sec: parseInt(document.getElementById('fwHttpRate').value || '60', 10),
       http_max_conns_per_ip: parseInt(document.getElementById('fwHttpConns').value || '60', 10),
       block_invalid_tcp: document.getElementById('fwBlockInvalid').value === 'true',
@@ -4236,7 +4512,9 @@ function renderAttackAndLoyal(att, loyal, forceFormSync = false) {
       const vst = v.status || 'CALM';
       pEl.className = 'pill ' + (vst === 'CALM' ? 'ok' : (vst === 'ELEVATED' ? 'warn' : 'err'));
       pEl.textContent = vst;
-      document.getElementById(idSub).textContent = `${Number(v.drop_pps || 0)} drop/s | ${Number(v.active_conns || 0)} ${unitLabel} | ${Number(v.suspect_count || 0)} suspects`;
+      const ingress = Number(v.ingress_pps || 0);
+      const ingressText = (idSub === 'attHttpSub') ? '' : `${ingress} in/s | `;
+      document.getElementById(idSub).textContent = `${ingressText}${Number(v.drop_pps || 0)} drop/s | ${Number(v.active_conns || 0)} ${unitLabel} | ${Number(v.suspect_count || 0)} suspects`;
     };
     applyVec('attHttpSt', 'attHttpSub', att.http, 'conns');
     applyVec('attTcpSt', 'attTcpSub', att.tcp, 'conns');
@@ -4454,42 +4732,237 @@ function copyRawValue(text, msg = 'Copied join address', btnEl = null) {
   );
 }
 
+const MC_LEGACY_HEX = {
+  '0': '#94A3B8', '1': '#3B82F6', '2': '#22C55E', '3': '#06B6D4',
+  '4': '#EF4444', '5': '#A855F7', '6': '#F59E0B', '7': '#CBD5E1',
+  '8': '#64748B', '9': '#60A5FA', 'a': '#4ADE80', 'b': '#38BDF8',
+  'c': '#F87171', 'd': '#E879F9', 'e': '#FACC15', 'f': '#F8FAFC'
+};
+
+function stripMcFormatting(raw) {
+  const s = String(raw || '');
+  return s
+    .replace(/[§&]x(?:[§&][0-9a-fA-F]){6}/gi, '')
+    .replace(/[§&]#[0-9a-fA-F]{6}/g, '')
+    .replace(/[§&][0-9a-fA-Fk-oK-OrRxX]/g, '')
+    .trim();
+}
+
+function isDividerLine(cleanText) {
+  return !cleanText || /^[\s─━═\-_*·•|]+$/.test(cleanText);
+}
+
+function mcToSafeHtml(raw) {
+  const input = String(raw || '');
+  if (!input.trim()) return '<span class="muted">Minecraft Server</span>';
+  let out = '';
+  let color = '';
+  let bold = false, italic = false, under = false, strike = false;
+  let i = 0;
+  let buf = '';
+
+  const flush = () => {
+    if (!buf) return;
+    const styles = [];
+    if (color) styles.push(`color:${color}`);
+    if (bold) styles.push('font-weight:700');
+    if (italic) styles.push('font-style:italic');
+    const dec = [under ? 'underline' : '', strike ? 'line-through' : ''].filter(Boolean).join(' ');
+    if (dec) styles.push(`text-decoration:${dec}`);
+    const safeText = esc(buf).replace(/\r?\n/g, '<br>');
+    out += styles.length ? `<span style="${styles.join(';')}">${safeText}</span>` : safeText;
+    buf = '';
+  };
+
+  while (i < input.length) {
+    const ch = input[i];
+    if ((ch === '§' || ch === '&') && i + 1 < input.length) {
+      const next = input[i + 1];
+      if (next === '#' && /^[0-9a-fA-F]{6}$/.test(input.slice(i + 2, i + 8))) {
+        flush();
+        color = '#' + input.slice(i + 2, i + 8);
+        bold = italic = under = strike = false;
+        i += 8;
+        continue;
+      }
+      if ((next === 'x' || next === 'X') && /^([§&][0-9a-fA-F]){6}$/.test(input.slice(i + 2, i + 14))) {
+        flush();
+        const hex = [3, 5, 7, 9, 11, 13].map(off => input[i + off]).join('');
+        color = '#' + hex;
+        bold = italic = under = strike = false;
+        i += 14;
+        continue;
+      }
+      const low = next.toLowerCase();
+      if (MC_LEGACY_HEX[low]) {
+        flush();
+        color = MC_LEGACY_HEX[low];
+        bold = italic = under = strike = false;
+        i += 2;
+        continue;
+      }
+      if (low === 'l') { flush(); bold = true; i += 2; continue; }
+      if (low === 'o') { flush(); italic = true; i += 2; continue; }
+      if (low === 'n') { flush(); under = true; i += 2; continue; }
+      if (low === 'm') { flush(); strike = true; i += 2; continue; }
+      if (low === 'k') { i += 2; continue; }
+      if (low === 'r') {
+        flush();
+        color = '';
+        bold = italic = under = strike = false;
+        i += 2;
+        continue;
+      }
+    }
+    buf += ch;
+    i += 1;
+  }
+  flush();
+  return out || '<span class="muted">Minecraft Server</span>';
+}
+
+function renderMcSampleSummary(st) {
+  if (!st || !st.online) {
+    return '<span class="muted" style="font-size:11.5px">Endpoint unreachable</span>';
+  }
+  const onlineN = Number(st.online_players || 0);
+  const sample = Array.isArray(st.player_sample) ? st.player_sample : [];
+  if (onlineN > 0) {
+    const cleanNames = sample.map(stripMcFormatting).filter(n => !isDividerLine(n));
+    if (cleanNames.length > 0) {
+      return cleanNames.map(name => `<span class="player-tag">${esc(name)}</span>`).join('');
+    }
+    return `<span class="muted" style="font-size:11.5px">${onlineN} player(s) online (roster hidden by server)</span>`;
+  }
+  return '<span class="muted" style="font-size:11.5px">Server idle &middot; 0 players online</span>';
+}
+
 function renderMcLiveStrip(probes) {
   const strip = document.getElementById('ovMcPlayersStrip');
   if (!strip) return;
   if (!probes || probes.length === 0) {
     setHtmlIfChanged(strip, '');
+    renderSelectedServerPanel();
     return;
   }
+  const srvMap = Object.fromEntries(((latestSnap.state && latestSnap.state.servers) || []).map(s => [s.id, s]));
   const html = probes.map(p => {
     const st = p.status || {};
+    const srv = srvMap[p.server_id];
+    const ptero = srv ? pteroServersByUuid.get(String(srv.pterodactyl_id || '').toLowerCase()) : null;
+    const title = (srv && srv.display_name && srv.display_name.toLowerCase() !== String(srv.pterodactyl_id || '').toLowerCase())
+      ? srv.display_name
+      : ((ptero && ptero.name) || p.server_id);
     const addr = `${p.public_ip}:${Number(p.public_port)}`;
-    const sample = Array.isArray(st.player_sample) ? st.player_sample : [];
-    const playersHtml = !st.online
-      ? '<span class="muted" style="font-size:11.5px">Endpoint unreachable</span>'
-      : (sample.length > 0
-        ? sample.map(name => `<span class="player-tag">${esc(name)}</span>`).join('')
-        : (Number(st.online_players || 0) > 0
-          ? `<span class="muted" style="font-size:11.5px">${Number(st.online_players)} connected (names hidden by server)</span>`
-          : '<span class="muted" style="font-size:11.5px">Server idle &middot; 0 players logged in</span>'));
+    const selectedScope = parseOverviewFlowScope();
+    const selected = selectedScope.kind === 'mapping'
+      ? selectedScope.id === p.mapping_id
+      : selectedScope.kind === 'server' && selectedScope.id === p.server_id;
+    const playersHtml = renderMcSampleSummary(st);
+    const motdHtml = st.online
+      ? mcToSafeHtml(st.motd || st.motd_clean || 'Minecraft Server')
+      : '<span class="muted">Waiting for server status...</span>';
     const dotHtml = st.online
       ? '<span class="pill-dot pulse-live"></span>'
       : '<span class="pill-dot"></span>';
-    return `<div class="mc-live-chip">
+    const edBadge = st.edition ? `<span class="pill accent" style="font-size:9.5px;padding:1px 5px">${esc(st.edition)}</span>` : '';
+    return `<article class="mc-live-chip${selected ? ' selected' : ''}">
       <div class="mc-live-top">
         <div style="min-width:0">
-          <div style="font-weight:700;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p.server_id)} <span class="muted mono" style="font-size:11px">(${esc(p.node_id)})</span></div>
+          <div style="font-weight:700;font-size:12.5px;display:flex;align-items:center;gap:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+            <button type="button" class="mc-chip-btn" aria-pressed="${selected ? 'true' : 'false'}" onclick="selectOverviewServer('mapping:${esc(p.mapping_id)}')">${esc(title)}</button>
+            <span class="muted mono" style="font-size:10.5px">(${esc(p.node_id)})</span>
+            ${edBadge}
+          </div>
           <div class="muted mono" style="font-size:11px">${esc(addr)} <span style="color:var(--brand-orange)">&#10140;</span> :${Number(p.backend_port)}</div>
         </div>
         <div class="row-actions" style="flex-shrink:0">
           <span class="pill ${st.online ? 'ok' : 'err'}" style="font-size:10.5px">${dotHtml} ${st.online ? `${Number(st.online_players || 0)}/${Number(st.max_players || 0)} &bull; ${Number(st.latency_ms || 0)}ms` : 'OFFLINE'}</span>
-          <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 8px;font-size:11px" onclick="copyRawValue('${esc(addr)}','Copied ${esc(addr)}',this)">Copy IP</button>
+          <button type="button" class="btn btn-secondary btn-sm mc-chip-action" style="padding:2px 8px;font-size:11px" onclick="copyRawValue('${esc(addr)}','Copied ${esc(addr)}',this)">Copy IP</button>
         </div>
       </div>
+      <div class="mc-motd-inline">${motdHtml}</div>
       <div class="mc-player-list">${playersHtml}</div>
-    </div>`;
+    </article>`;
   }).join('');
   setHtmlIfChanged(strip, html);
+  renderSelectedServerPanel();
+}
+
+function renderSelectedServerPanel(filteredFlowRows = null) {
+  const panel = document.getElementById('ovSelectedServerPanel');
+  if (!panel) return;
+  const scope = parseOverviewFlowScope();
+  if (scope.kind === 'all') {
+    panel.classList.add('hidden');
+    setHtmlIfChanged(panel, '');
+    return;
+  }
+  const maps = overviewActiveMappings();
+  const selectedMaps = scope.kind === 'server'
+    ? maps.filter(m => m.server_id === scope.id)
+    : maps.filter(m => m.id === scope.id);
+  if (!selectedMaps.length) {
+    panel.classList.add('hidden');
+    setHtmlIfChanged(panel, '');
+    return;
+  }
+  panel.classList.remove('hidden');
+
+  const firstMap = selectedMaps[0];
+  const selectedMapIds = new Set(selectedMaps.map(m => m.id));
+  const probes = (latestMcProbes || []).filter(p => selectedMapIds.has(p.mapping_id));
+  const srv = ((latestSnap.state && latestSnap.state.servers) || []).find(s => s.id === firstMap.server_id);
+  const ptero = srv ? pteroServersByUuid.get(String(srv.pterodactyl_id || '').toLowerCase()) : null;
+  const title = (srv && srv.display_name && srv.display_name.toLowerCase() !== String(srv.pterodactyl_id || '').toLowerCase())
+    ? srv.display_name
+    : ((ptero && ptero.name) || firstMap.server_id);
+  const owner = (srv && (srv.owner_email || srv.customer_id)) || (ptero && (ptero.owner_email || ptero.owner_username)) || 'unassigned';
+  const hbs = (latestSnap.state && latestSnap.state.node_heartbeats) || [];
+  const nodes = (latestSnap.state && latestSnap.state.nodes) || [];
+  const onlineMaps = selectedMaps.filter(m => hbs.some(h => h.node_id === m.node_id && h.online));
+  const primaryProbe = probes.find(p => p.status && p.status.online) || probes[0];
+  const st = (primaryProbe && primaryProbe.status) || {};
+
+  const srvFlows = filteredFlowRows
+    ? filteredFlowRows.map(r => r.p)
+    : ((latestSnap.telemetry && latestSnap.telemetry.active_players) || []).filter(fl =>
+      flowMatchesOverviewScope(findFlowMapping(fl, maps))
+    );
+  const totalBytes = srvFlows.reduce((acc, fl) => acc + Number(fl.bytes || 0), 0);
+  const endpointHtml = selectedMaps.map(m => {
+    const node = nodes.find(n => n.id === m.node_id);
+    const hb = hbs.find(h => h.node_id === m.node_id);
+    const mappedProbe = probes.find(p => p.mapping_id === m.id);
+    const status = mappedProbe && mappedProbe.status;
+    const availability = !hb || !hb.online ? 'node offline' : (status && status.online ? 'probe online' : 'probe pending/offline');
+    return `<div class="mono" style="font-size:11px;margin-top:3px">${esc(m.public_ip)}:${Number(m.public_port)}/${esc(String(m.protocol).toUpperCase())} &rarr; ${esc((node && node.tunnel_ip) || m.node_id)}:${Number(m.backend_port)} <span class="muted">· ${esc(m.id)} · ${esc(availability)}</span></div>`;
+  }).join('');
+  const probeText = primaryProbe
+    ? (st.online ? `${esc(st.edition || 'Game')} · ${esc(st.version_name || 'online')} (${Number(st.latency_ms || 0)}ms)` : 'Endpoint probe offline / unreachable')
+    : 'No application probe for this protocol';
+
+  const html = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <strong style="font-size:13.5px">${esc(title)}</strong>
+        ${ptero && ptero.egg_name ? `<span class="pill accent" style="font-size:10px;padding:1px 6px">${esc(ptero.egg_name)}</span>` : ''}
+        <span class="pill ${onlineMaps.length ? 'ok' : 'err'} mono" style="font-size:10px;padding:1px 6px">${onlineMaps.length}/${selectedMaps.length} NETWORK NODE(S) ONLINE</span>
+      </div>
+      <div class="row-actions">
+        <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 8px;font-size:11px" onclick="switchTab('ingress')">Manage Mappings</button>
+        <button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px" onclick="selectOverviewServer('ALL')">Show All Servers</button>
+      </div>
+    </div>
+    <div class="mc-selected-grid">
+      <div class="mc-selected-cell"><div class="mc-selected-k">Managed ID / UUID</div><div class="mc-selected-v">${esc(firstMap.server_id)}${srv ? ` · ${esc(srv.pterodactyl_id)}` : ''}</div></div>
+      <div class="mc-selected-cell"><div class="mc-selected-k">Owner &amp; Network Scope</div><div class="mc-selected-v">${esc(owner)} · ${scope.kind === 'server' ? 'All server networks' : 'One exact network'}</div></div>
+      <div class="mc-selected-cell"><div class="mc-selected-k">Probe</div><div class="mc-selected-v">${probeText}</div></div>
+      <div class="mc-selected-cell"><div class="mc-selected-k">Filtered Flows &amp; Traffic</div><div class="mc-selected-v">${srvFlows.length} flow(s) · ${fmtBytes(totalBytes)}</div></div>
+      <div class="mc-selected-cell" style="grid-column:1 / -1"><div class="mc-selected-k">Managed Public Networks (${selectedMaps.length})</div><div class="mc-selected-v">${endpointHtml}</div></div>
+      ${st.online ? `<div class="mc-selected-cell" style="grid-column:1 / -1"><div class="mc-selected-k">Formatted MOTD</div><div class="mc-motd" style="margin-top:4px;min-height:0">${mcToSafeHtml(st.motd || st.motd_clean || 'Minecraft Server')}</div></div>` : ''}
+    </div>`;
+  setHtmlIfChanged(panel, html);
 }
 
 let mcProbesInFlight = false;
@@ -4502,7 +4975,10 @@ async function refreshMinecraftProbes(silent = false) {
     latestMcProbes = await r.json();
     const flowCount = ((latestSnap.telemetry && latestSnap.telemetry.active_players) || []).length;
     updatePlayersKpiHeader(flowCount);
-    if (activeTab === 'overview') renderMcLiveStrip(latestMcProbes);
+    if (activeTab === 'overview') {
+      renderMcLiveStrip(latestMcProbes);
+      renderPlayersTable();
+    }
     if (activeTab === 'minecraft') renderMinecraftGrid(latestMcProbes, silent);
     return latestMcProbes;
   } catch (_) {
@@ -4535,10 +5011,8 @@ function renderMinecraftGrid(probes, preserveInputs = false) {
   }
   const html = probes.map(p => {
     const st = p.status || { online: false };
-    const sample = Array.isArray(st.player_sample) ? st.player_sample : [];
-    const playersChips = sample.length
-      ? `<div class="mc-player-list" style="margin-top:8px">${sample.map(n => `<span class="player-tag">${esc(n)}</span>`).join('')}</div>`
-      : '';
+    const playersHtml = renderMcSampleSummary(st);
+    const playersChips = `<div class="mc-player-list" style="margin-top:8px">${playersHtml}</div>`;
     return `<div class="card" style="margin-bottom:0">
       <div class="card-head">
         <div>
@@ -4547,7 +5021,7 @@ function renderMinecraftGrid(probes, preserveInputs = false) {
         </div>
         <span class="pill ${st.online ? 'ok' : 'err'}"><span class="pill-dot"></span> ${st.online ? 'ONLINE' : 'OFFLINE'}</span>
       </div>
-      <div class="mc-motd">${st.online ? esc(st.motd_clean || st.motd || 'Minecraft Server') : 'Unreachable via SLP/RakNet probe'}</div>
+      <div class="mc-motd">${st.online ? mcToSafeHtml(st.motd || st.motd_clean || 'Minecraft Server') : 'Unreachable via SLP/RakNet probe'}</div>
       <div style="display:flex;justify-content:space-between;margin-top:10px;font-size:12.5px" class="mono">
         <span>${esc(st.edition || p.protocol.toUpperCase())} ${esc(st.version_name || '')}</span>
         <span>${st.online ? `${Number(st.online_players)}/${Number(st.max_players)} players (${Number(st.latency_ms)}ms)` : '-'}</span>
@@ -4703,6 +5177,71 @@ async function loadAccessSessions() {
     renderSessionsTable();
   }
   loadDomainPolicy();
+  loadAclPolicy();
+}
+
+async function loadAclPolicy() {
+  const r = await apiFetch('/api/auth/acl');
+  if (!r.ok) return;
+  const p = await r.json();
+  const mode = (p.mode || 'neutral').toLowerCase();
+  const sel = document.getElementById('aclMode');
+  if (sel) sel.value = mode;
+  const caller = document.getElementById('aclCallerIp');
+  if (caller) caller.value = p.caller_ip || '-';
+  const ta = document.getElementById('aclIpsText');
+  if (ta) ta.value = (p.ips || []).join('\n');
+  const lb = document.getElementById('aclAllowLoopback');
+  if (lb) lb.checked = p.allow_loopback !== false;
+  const ms = document.getElementById('aclAllowMesh');
+  if (ms) ms.checked = p.allow_mesh !== false;
+  const badge = document.getElementById('aclModeBadge');
+  if (badge) {
+    const cnt = (p.ips || []).length;
+    if (mode === 'whitelist') {
+      badge.className = 'pill warn';
+      badge.textContent = `Whitelist Only (${cnt} IP)`;
+    } else if (mode === 'blacklist') {
+      badge.className = 'pill err';
+      badge.textContent = `Blacklist Active (${cnt} IP)`;
+    } else {
+      badge.className = 'pill ok';
+      badge.textContent = 'Neutral';
+    }
+  }
+}
+
+function addCallerIpToAcl() {
+  const ip = (document.getElementById('aclCallerIp')?.value || '').trim();
+  if (!ip || ip === '-') return;
+  const ta = document.getElementById('aclIpsText');
+  if (!ta) return;
+  const list = ta.value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  if (!list.includes(ip)) list.push(ip);
+  ta.value = list.join('\n');
+}
+
+async function saveAclPolicy() {
+  const mode = document.getElementById('aclMode')?.value || 'neutral';
+  const ips = (document.getElementById('aclIpsText')?.value || '')
+    .split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  const caller = (document.getElementById('aclCallerIp')?.value || '').trim();
+  if (mode === 'whitelist' && caller && caller !== '-' && caller !== '127.0.0.1' && !ips.includes(caller)) {
+    if (!confirm(`Your current IP (${caller}) is NOT in the whitelist! Save anyway? Click Cancel to add your IP first.`)) {
+      return;
+    }
+  }
+  const payload = {
+    mode,
+    ips,
+    allow_loopback: document.getElementById('aclAllowLoopback')?.checked !== false,
+    allow_mesh: document.getElementById('aclAllowMesh')?.checked !== false
+  };
+  const r = await apiFetch('/api/auth/acl', { method: 'POST', body: JSON.stringify(payload) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { showToast(data.error || 'ACL update failed', false); return; }
+  await loadAclPolicy();
+  showToast(`Dashboard ACL enforced: ${mode} (${(data.policy?.ips || []).length} IPs)`, true);
 }
 
 async function loadDomainPolicy() {
