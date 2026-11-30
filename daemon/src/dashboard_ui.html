@@ -5087,15 +5087,21 @@ function renderMinecraftGrid(probes, preserveInputs = false) {
       };
     }
   }
+  const srvMap = Object.fromEntries(((latestSnap.state && latestSnap.state.servers) || []).map(s => [s.id, s]));
   const html = probes.map(p => {
     const st = p.status || { online: false };
+    const srv = srvMap[p.server_id];
+    const ptero = srv ? pteroServersByUuid.get(String(srv.pterodactyl_id || '').toLowerCase()) : null;
+    const title = (srv && srv.display_name && srv.display_name.toLowerCase() !== String(srv.pterodactyl_id || '').toLowerCase())
+      ? srv.display_name
+      : ((ptero && ptero.name) || p.server_id);
     const playersHtml = renderMcSampleSummary(st);
     const playersChips = `<div class="mc-player-list" style="margin-top:8px">${playersHtml}</div>`;
     return `<div class="card" style="margin-bottom:0">
       <div class="card-head">
         <div>
-          <div class="card-title">${esc(p.server_id)} (${esc(p.mapping_id)})</div>
-          <div class="card-desc mono">${esc(p.public_ip)}:${Number(p.public_port)} &rarr; ${esc(p.tunnel_ip)}:${Number(p.backend_port)} (${esc(p.protocol.toUpperCase())})</div>
+          <div class="card-title">${esc(title)}</div>
+          <div class="card-desc mono">${esc(p.public_ip)}:${Number(p.public_port)} (${esc(p.protocol.toUpperCase())})</div>
         </div>
         <span class="pill ${st.online ? 'ok' : 'err'}"><span class="pill-dot"></span> ${st.online ? 'ONLINE' : 'OFFLINE'}</span>
       </div>
