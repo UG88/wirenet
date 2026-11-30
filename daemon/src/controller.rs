@@ -105,6 +105,19 @@ pub struct DashboardSessionView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct AttackReportEntry {
+    pub id: i64,
+    pub timestamp_unix: i64,
+    pub source_ip: String,
+    pub attack_type: String,
+    pub severity: String,
+    pub target_ports: String,
+    pub metrics: String,
+    pub action_taken: String,
+    pub notes: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct NodeCommandRecord {
     pub id: String,
     pub node_id: String,
@@ -510,6 +523,17 @@ impl Store {
                  backend_port INTEGER NOT NULL,
                  missing_streak INTEGER NOT NULL DEFAULT 0,
                  updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS attack_reports (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 timestamp_unix INTEGER NOT NULL,
+                 source_ip TEXT NOT NULL,
+                 attack_type TEXT NOT NULL,
+                 severity TEXT NOT NULL,
+                 target_ports TEXT NOT NULL,
+                 metrics TEXT NOT NULL,
+                 action_taken TEXT NOT NULL,
+                 notes TEXT NOT NULL
              );",
         )?;
         ensure_column(
@@ -2102,6 +2126,72 @@ impl Store {
         Ok(res)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_attack_report(
+        &self,
+        timestamp_unix: i64,
+        source_ip: &str,
+        attack_type: &str,
+        severity: &str,
+        target_ports: &str,
+        metrics: &str,
+        action_taken: &str,
+        notes: &str,
+    ) -> Result<()> {
+        let db = self.db()?;
+        db.execute(
+            "INSERT INTO attack_reports
+             (timestamp_unix,source_ip,attack_type,severity,target_ports,metrics,action_taken,notes)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                timestamp_unix,
+                source_ip,
+                attack_type,
+                severity,
+                target_ports,
+                metrics,
+                action_taken,
+                notes
+            ],
+        )?;
+        // Keep bounded to 2,000 most recent attack records.
+        db.execute(
+            "DELETE FROM attack_reports WHERE id NOT IN (SELECT id FROM attack_reports ORDER BY id DESC LIMIT 2000)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_attack_reports(&self, limit: usize) -> Result<Vec<AttackReportEntry>> {
+        let db = self.db()?;
+        let mut s = db.prepare(
+            "SELECT id,timestamp_unix,source_ip,attack_type,severity,target_ports,metrics,action_taken,notes
+             FROM attack_reports ORDER BY id DESC LIMIT ?1",
+        )?;
+        let res = s
+            .query_map([limit.clamp(1, 2000) as i64], |r| {
+                Ok(AttackReportEntry {
+                    id: r.get(0)?,
+                    timestamp_unix: r.get(1)?,
+                    source_ip: r.get(2)?,
+                    attack_type: r.get(3)?,
+                    severity: r.get(4)?,
+                    target_ports: r.get(5)?,
+                    metrics: r.get(6)?,
+                    action_taken: r.get(7)?,
+                    notes: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(res)
+    }
+
+    pub fn clear_attack_reports(&self) -> Result<usize> {
+        let db = self.db()?;
+        let count = db.execute("DELETE FROM attack_reports", [])?;
+        Ok(count)
+    }
+
     pub fn state(&self) -> Result<StateView> {
         let now = now();
         let shield_mode = self.get_shield_mode().as_str().to_string();
@@ -2660,6 +2750,25 @@ mod tests {
         store.remove_ban(ban_id, "admin").unwrap();
         assert_eq!(store.state().unwrap().bans.len(), 0);
         assert!(!store.query_audit_events(20).unwrap().is_empty());
+
+        store
+            .record_attack_report(
+                1_700_000_000,
+                "203.0.113.55",
+                "SYN Flood",
+                "CRITICAL",
+                "25565,25566",
+                "conns=320, SYN_RECV=185",
+                "Auto-Banned (ttl=600s)",
+                "Hard-Flood Auto-Ban test",
+            )
+            .unwrap();
+        let reports = store.list_attack_reports(10).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].source_ip, "203.0.113.55");
+        assert_eq!(reports[0].attack_type, "SYN Flood");
+        assert_eq!(store.clear_attack_reports().unwrap(), 1);
+        assert!(store.list_attack_reports(10).unwrap().is_empty());
     }
 
     #[test]

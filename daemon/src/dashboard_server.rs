@@ -577,6 +577,18 @@ fn router_from_state(app: AppState) -> Router {
         )
         .route("/api/firewall/loyal/promote", post(promote_loyal_handler))
         .route("/api/firewall/loyal/remove", post(remove_loyal_handler))
+        .route(
+            "/api/firewall/attack-reports",
+            get(list_attack_reports_handler),
+        )
+        .route(
+            "/api/firewall/attack-reports/export",
+            get(export_attack_reports_handler),
+        )
+        .route(
+            "/api/firewall/attack-reports/clear",
+            post(clear_attack_reports_handler),
+        )
         .route("/api/optimizations", get(get_optimizations_handler))
         .route(
             "/api/optimizations/apply",
@@ -2657,6 +2669,136 @@ async fn remove_loyal_handler(
         reconciled,
         detail,
     }))
+}
+
+#[derive(Deserialize)]
+struct AttackReportListQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct AttackReportExportQuery {
+    format: Option<String>,
+    limit: Option<usize>,
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+async fn list_attack_reports_handler(
+    headers: HeaderMap,
+    Query(q): Query<AttackReportListQuery>,
+    State(app): State<AppState>,
+) -> ApiResult<Json<Vec<crate::controller::AttackReportEntry>>> {
+    authorize_request(&headers, &app, false).await?;
+    let rows = app
+        .store
+        .list_attack_reports(q.limit.unwrap_or(500))
+        .map_err(ApiError::from)?;
+    Ok(Json(rows))
+}
+
+async fn export_attack_reports_handler(
+    headers: HeaderMap,
+    Query(q): Query<AttackReportExportQuery>,
+    State(app): State<AppState>,
+) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    authorize_request(&headers, &app, false).await?;
+    let rows = app
+        .store
+        .list_attack_reports(q.limit.unwrap_or(2000))
+        .map_err(ApiError::from)?;
+    let fmt = q.format.as_deref().unwrap_or("csv").to_ascii_lowercase();
+    if fmt == "json" {
+        let body = serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into());
+        return Ok((
+            [
+                (
+                    axum::http::header::CONTENT_TYPE,
+                    "application/json; charset=utf-8",
+                ),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"wirenet-attack-report.json\"",
+                ),
+            ],
+            body,
+        )
+            .into_response());
+    }
+    let mut csv = String::from(
+        "id,timestamp_unix,timestamp_utc,source_ip,attack_type,severity,target_ports,metrics,action_taken,notes\n",
+    );
+    for r in &rows {
+        let ts_utc = chrono_like_utc(r.timestamp_unix);
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{}\n",
+            r.id,
+            r.timestamp_unix,
+            csv_escape(&ts_utc),
+            csv_escape(&r.source_ip),
+            csv_escape(&r.attack_type),
+            csv_escape(&r.severity),
+            csv_escape(&r.target_ports),
+            csv_escape(&r.metrics),
+            csv_escape(&r.action_taken),
+            csv_escape(&r.notes),
+        ));
+    }
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"wirenet-attack-report.csv\"",
+            ),
+        ],
+        csv,
+    )
+        .into_response())
+}
+
+fn chrono_like_utc(unix_ts: i64) -> String {
+    let days = unix_ts.div_euclid(86_400) + 719_468;
+    let rem = unix_ts.rem_euclid(86_400);
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let doe = (days - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + if m <= 2 { 1 } else { 0 };
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    format!("{yr:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+async fn clear_attack_reports_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let cleared = app.store.clear_attack_reports().map_err(ApiError::from)?;
+    log_event(
+        &app,
+        "INFO",
+        "SHIELD",
+        &format!(
+            "{} cleared {cleared} attack report record(s)",
+            actor.label()
+        ),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "ok": true, "cleared": cleared })))
 }
 
 async fn set_whitelist_handler(
@@ -4901,6 +5043,7 @@ async fn run_shield_monitor(app: AppState) {
     let raw0 = FirewallEngine::read_counters();
     let mut prev = { app.telemetry.lock().await.record_firewall_sample(&raw0) };
     let mut auto_lockdown_until: Option<i64> = None;
+    let mut last_attack_report_ts: i64 = 0;
 
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -5260,6 +5403,65 @@ async fn run_shield_monitor(app: AppState) {
             _ => "All ingress vectors (HTTP, TCP, UDP) operating normally.".to_string(),
         };
 
+        if (matches!(overall_status.as_str(), "UNDER_ATTACK" | "LOCKDOWN")
+            || (overall_status == "ELEVATED" && drop_pps >= 25))
+            && now_ts - last_attack_report_ts >= 30
+        {
+            last_attack_report_ts = now_ts;
+            let atk_type = match dominant_vector.as_str() {
+                "TCP" => {
+                    if syn_recv >= 20 {
+                        "SYN Flood"
+                    } else {
+                        "TCP Connection Flood"
+                    }
+                }
+                "UDP" => "UDP Flood / Amplification",
+                "HTTP" => "HTTP Flood",
+                "MULTI" => "Multi-Vector Flood (TCP/UDP/HTTP)",
+                _ => "Unknown / Mixed Anomaly",
+            };
+            let sev = if overall_status == "LOCKDOWN" || overall_status == "UNDER_ATTACK" {
+                "CRITICAL"
+            } else {
+                "ELEVATED"
+            };
+            let src_ip = src_stats
+                .first()
+                .map(|s| s.ip.as_str())
+                .unwrap_or("DISTRIBUTED / MULTI-IP");
+            let ports = src_stats
+                .first()
+                .filter(|s| !s.ports.is_empty())
+                .map(|s| {
+                    s.ports
+                        .iter()
+                        .take(6)
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_else(|| "-".to_string());
+            let metrics_str = format!(
+                    "in={ingress_pps}/s, drop={drop_pps}/s, SYN_RECV={syn_recv}, tcp={tcp_pps}/s, udp={udp_pps}/s, http={http_pps}/s"
+                );
+            let action_str = if loyal_cfg.lockdown_active {
+                format!("Lockdown Gate ({})", loyal_cfg.lockdown_mode)
+            } else {
+                "Kernel Rate-Limit / Drop".to_string()
+            };
+            let _ = app.store.record_attack_report(
+                now_ts,
+                src_ip,
+                atk_type,
+                sev,
+                &ports,
+                &metrics_str,
+                &action_str,
+                &diagnosis,
+            );
+        }
+
         {
             let mut diag = app.attack_diag.lock().await;
             *diag = AttackDiagnostics {
@@ -5369,6 +5571,30 @@ async fn run_shield_monitor(app: AppState) {
                     .is_ok()
                 {
                     need_reconcile = true;
+                    let atk_type =
+                        if src.syn_recv_conns >= src.total_conns / 2 && src.syn_recv_conns > 0 {
+                            "SYN Flood"
+                        } else if src.udp_flows >= src.total_conns / 2 && src.udp_flows > 0 {
+                            "UDP Flood / Amplification"
+                        } else if src.total_conns > 0 {
+                            "TCP Connection Flood"
+                        } else {
+                            "Unknown / Mixed Flood"
+                        };
+                    let metrics_str = format!(
+                        "conns={}, SYN_RECV={}, UDP={}, bytes={}",
+                        src.total_conns, src.syn_recv_conns, src.udp_flows, src.total_bytes
+                    );
+                    let _ = app.store.record_attack_report(
+                        now_ts,
+                        &src.ip,
+                        atk_type,
+                        "CRITICAL",
+                        &ports_str,
+                        &metrics_str,
+                        &format!("Auto-Banned (ttl={ttl_secs}s)"),
+                        &reason,
+                    );
                     log_event(
                         &app,
                         "SECURITY",

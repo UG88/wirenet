@@ -1776,6 +1776,41 @@ dialog.glass-dialog::backdrop {
           </div>
           <div id="fwEventLog" class="terminal-box" style="height:240px">Waiting for Shield &amp; Firewall telemetry...</div>
         </div>
+
+        <div class="card">
+          <div class="card-head" style="flex-wrap:wrap">
+            <div>
+              <div class="card-title">Attack Reports &amp; Forensic Log <span id="attackReportCount" class="pill mono" style="margin-left:6px">0</span></div>
+              <div class="card-desc">Persisted attack history with timestamp, source IP, classified attack type, metrics, and mitigation action</div>
+            </div>
+            <div class="row-actions">
+              <select id="atkRepType" class="input" style="width:170px" onchange="renderAttackReports()">
+                <option value="ALL">All Attack Types</option>
+                <option value="SYN">SYN Flood</option>
+                <option value="UDP">UDP / Amplification</option>
+                <option value="TCP">TCP Connection Flood</option>
+                <option value="HTTP">HTTP Flood</option>
+                <option value="MULTI">Multi-Vector</option>
+                <option value="UNKNOWN">Unknown / Mixed</option>
+              </select>
+              <input id="atkRepSearch" class="input mono" style="width:170px" placeholder="Search IP / port / action..." oninput="renderAttackReports()">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="loadAttackReports()">Refresh</button>
+              <button type="button" class="btn btn-sm" onclick="downloadAttackReport('csv')">Download CSV</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="downloadAttackReport('json')">Download JSON</button>
+              <button type="button" class="btn btn-danger btn-sm" onclick="clearAttackReports()">Clear</button>
+            </div>
+          </div>
+          <div class="table-wrap table-scroll-panel" tabindex="0" role="region" aria-label="Attack reports table" style="max-height:320px">
+            <table>
+              <thead>
+                <tr><th>Time</th><th>Source IP</th><th>Attack Type</th><th>Severity</th><th>Ports</th><th>Metrics</th><th>Action &amp; Reason</th></tr>
+              </thead>
+              <tbody id="attackReportsBody">
+                <tr><td colspan="7" class="muted">No attack incidents recorded yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- TAB: KERNEL OPTIMIZER -->
@@ -2730,6 +2765,7 @@ function switchTab(tab) {
     if (tab === 'firewall') {
       if (latestSnap.telemetry) renderSourceStatsTable(latestSnap.telemetry.source_stats || [], latestSnap.state);
       renderFirewallLogs();
+      loadAttackReports();
       renderAttackAndLoyal(latestSnap.attack_status, latestSnap.loyal_whitelist, true);
     }
   }
@@ -4739,6 +4775,71 @@ async function refreshFirewallLogs() {
   if (!r.ok) return;
   latestShieldLogs = await r.json();
   renderFirewallLogs();
+  loadAttackReports();
+}
+
+let latestAttackReports = [];
+async function loadAttackReports() {
+  const r = await apiFetch('/api/firewall/attack-reports?limit=500');
+  if (!r.ok) return;
+  latestAttackReports = await r.json();
+  renderAttackReports();
+}
+
+function renderAttackReports() {
+  const tb = document.getElementById('attackReportsBody');
+  const badge = document.getElementById('attackReportCount');
+  if (!tb) return;
+  const tf = (document.getElementById('atkRepType')?.value || 'ALL').toUpperCase();
+  const q = (document.getElementById('atkRepSearch')?.value || '').trim().toLowerCase();
+  const rows = (latestAttackReports || []).filter(r => {
+    const t = String(r.attack_type || '').toUpperCase();
+    if (tf !== 'ALL' && !t.includes(tf)) return false;
+    if (q) {
+      const hay = `${r.source_ip} ${r.attack_type} ${r.severity} ${r.target_ports} ${r.metrics} ${r.action_taken} ${r.notes}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  if (badge) badge.textContent = String(rows.length);
+  tb.innerHTML = rows.length === 0
+    ? '<tr><td colspan="7" class="muted">No attack incidents match filter.</td></tr>'
+    : rows.map(r => {
+      const sev = String(r.severity || 'ELEVATED').toUpperCase();
+      const sevCls = sev === 'CRITICAL' ? 'err' : (sev === 'HIGH' ? 'warn' : 'accent');
+      return `<tr>
+        <td class="mono" style="font-size:11.5px;white-space:nowrap">${new Date(Number(r.timestamp_unix) * 1000).toLocaleString()}</td>
+        <td class="mono">${esc(r.source_ip)}</td>
+        <td><span class="pill warn">${esc(r.attack_type)}</span></td>
+        <td><span class="pill ${sevCls}">${esc(sev)}</span></td>
+        <td class="mono" style="font-size:11.5px">${esc(r.target_ports || '-')}</td>
+        <td class="mono" style="font-size:11.5px">${esc(r.metrics)}</td>
+        <td style="font-size:12px"><strong>${esc(r.action_taken)}</strong><div class="muted" style="font-size:11px;margin-top:2px">${esc(r.notes)}</div></td>
+      </tr>`;
+    }).join('');
+}
+
+async function downloadAttackReport(fmt) {
+  const r = await apiFetch(`/api/firewall/attack-reports/export?format=${encodeURIComponent(fmt)}`);
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fmt === 'json' ? 'wirenet-attack-report.json' : 'wirenet-attack-report.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast(`Downloaded ${a.download}`, true);
+}
+
+async function clearAttackReports() {
+  const r = await apiFetch('/api/firewall/attack-reports/clear', { method: 'POST', body: '{}' });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  latestAttackReports = [];
+  renderAttackReports();
+  showToast('Attack report log cleared', true);
 }
 
 const TUNING_PRESETS = {
