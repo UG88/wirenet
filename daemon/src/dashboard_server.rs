@@ -541,6 +541,10 @@ fn router_from_state(app: AppState) -> Router {
         .route("/api/auth/logout", post(auth_logout_handler))
         .route("/api/auth/revoke-all", post(auth_revoke_all_handler))
         .route("/api/auth/sessions", get(auth_sessions_list_handler))
+        .route(
+            "/api/auth/sessions/:prefix/revoke",
+            post(auth_session_revoke_handler),
+        )
         .route("/api/auth/password", post(auth_password_handler))
         .route("/api/auth/rotate-token", post(auth_rotate_token_handler))
         .route(
@@ -1339,6 +1343,32 @@ async fn auth_sessions_list_handler(
 ) -> ApiResult<Json<Vec<crate::controller::DashboardSessionView>>> {
     authorize_request(&headers, &app, false).await?;
     Ok(Json(app.store.list_sessions().map_err(ApiError::from)?))
+}
+
+async fn auth_session_revoke_handler(
+    headers: HeaderMap,
+    axum::extract::Path(prefix): axum::extract::Path<String>,
+    State(app): State<AppState>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let count = app
+        .store
+        .delete_session_by_prefix(&prefix)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if count == 0 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no active session matching {prefix:?}"),
+        ));
+    }
+    log_event(
+        &app,
+        "SECURITY",
+        "AUTH",
+        &format!("{} revoked browser session {prefix}...", actor.label()),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "ok": true, "revoked": count })))
 }
 
 async fn auth_password_handler(

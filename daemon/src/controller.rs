@@ -2030,6 +2030,19 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_session_by_prefix(&self, prefix: &str) -> Result<usize> {
+        let p = prefix.trim().to_ascii_lowercase();
+        if p.len() < 8 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid session prefix");
+        }
+        let db = self.db()?;
+        let count = db.execute(
+            "DELETE FROM dashboard_sessions WHERE token_hash LIKE ?1",
+            [format!("{p}%")],
+        )?;
+        Ok(count)
+    }
+
     pub fn delete_all_sessions(&self) -> Result<usize> {
         let db = self.db()?;
         let count = db.execute("DELETE FROM dashboard_sessions", [])?;

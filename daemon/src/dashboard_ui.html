@@ -694,13 +694,32 @@ body {
 /* Live Minecraft Strip & Insights */
 .mc-live-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
   gap: 10px;
   margin-bottom: 12px;
-  max-height: 245px;
+  max-height: 310px;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 2px 4px 2px 2px;
+}
+.card.flows-fullscreen {
+  position: fixed;
+  inset: 14px;
+  z-index: 900;
+  margin: 0 !important;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+.card.flows-fullscreen .mc-live-strip {
+  max-height: none;
+  overflow-y: visible;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+}
+.card.flows-fullscreen .table-scroll-panel {
+  max-height: none;
+  flex: 1 1 auto;
 }
 .mc-live-chip {
   position: relative;
@@ -1135,7 +1154,7 @@ dialog.glass-dialog::backdrop {
         </div>
 
         <div class="split-grid">
-          <div class="card" style="margin-bottom:0">
+          <div id="ovFlowsCard" class="card" style="margin-bottom:0">
             <div class="card-head" style="flex-wrap:wrap">
               <div>
                 <div class="card-title">Live Connected Players &amp; Flows <span id="ovPlayersCountBadge" class="pill mono" style="margin-left:6px">0</span></div>
@@ -1159,6 +1178,7 @@ dialog.glass-dialog::backdrop {
                   <option value="TIME_WAIT">TIME_WAIT</option>
                 </select>
                 <button type="button" class="btn btn-secondary btn-sm" onclick="refreshSnapshot();refreshMinecraftProbes(true)">Refresh</button>
+                <button type="button" id="ovFlowsFullBtn" class="btn btn-secondary btn-sm" onclick="toggleFlowsFullscreen()">Full View</button>
               </div>
             </div>
             <div id="ovMcPlayersStrip" class="mc-live-strip" aria-live="polite"></div>
@@ -2055,8 +2075,8 @@ dialog.glass-dialog::backdrop {
           </div>
           <div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable data table">
             <table>
-              <thead><tr><th>Session Hash</th><th>User</th><th>Client IP</th><th>User-Agent</th><th>Created</th><th>Expires</th></tr></thead>
-              <tbody id="sessionsBody"><tr><td colspan="6" class="muted">Loading sessions...</td></tr></tbody>
+              <thead><tr><th>Session Hash</th><th>User</th><th>Client IP</th><th>User-Agent</th><th>Created</th><th>Expires</th><th>Action</th></tr></thead>
+              <tbody id="sessionsBody"><tr><td colspan="7" class="muted">Loading sessions...</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -2730,8 +2750,20 @@ function parseOverviewFlowScope(value = selectedOverviewFlowScope) {
   if (!value || value === 'ALL') return { kind: 'all', id: '' };
   const [kind, ...rest] = String(value).split(':');
   const id = rest.join(':');
-  return (kind === 'server' || kind === 'mapping') && id ? { kind, id } : { kind: 'all', id: '' };
+  return (kind === 'node' || kind === 'server' || kind === 'mapping') && id ? { kind, id } : { kind: 'all', id: '' };
 }
+
+function toggleFlowsFullscreen(forceOff = false) {
+  const card = document.getElementById('ovFlowsCard');
+  const btn = document.getElementById('ovFlowsFullBtn');
+  if (!card) return;
+  const next = forceOff ? false : !card.classList.contains('flows-fullscreen');
+  card.classList.toggle('flows-fullscreen', next);
+  if (btn) btn.textContent = next ? 'Exit Full View' : 'Full View';
+}
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') toggleFlowsFullscreen(true);
+});
 
 function overviewActiveMappings() {
   return ((latestSnap.state && latestSnap.state.mappings) || []).filter(m => m.enabled);
@@ -2760,25 +2792,42 @@ function flowMatchesOverviewScope(mapping) {
   const scope = parseOverviewFlowScope();
   if (scope.kind === 'all') return true;
   if (!mapping) return false;
+  if (scope.kind === 'node') return mapping.node_id === scope.id;
   return scope.kind === 'server' ? mapping.server_id === scope.id : mapping.id === scope.id;
 }
 
 function renderOverviewScopeOptions(sel, maps) {
   const servers = (latestSnap.state && latestSnap.state.servers) || [];
+  const nodes = (latestSnap.state && latestSnap.state.nodes) || [];
+  const nodeById = new Map(nodes.map(n => [n.id, n]));
   const serverById = new Map(servers.map(s => [s.id, s]));
   const byServer = new Map();
+  const byNode = new Map();
   for (const m of maps) {
     if (!byServer.has(m.server_id)) byServer.set(m.server_id, []);
     byServer.get(m.server_id).push(m);
+    if (!byNode.has(m.node_id)) byNode.set(m.node_id, []);
+    byNode.get(m.node_id).push(m);
   }
   const html = ['<option value="ALL">All Servers &amp; Networks</option>'];
+  if (byNode.size > 0) {
+    html.push('<optgroup label="By Node (Primary &amp; Mesh IP)">');
+    for (const [nodeId, nodeMaps] of [...byNode.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const n = nodeById.get(nodeId);
+      const tip = (n && n.tunnel_ip) ? ` · ${n.tunnel_ip}` : '';
+      html.push(`<option value="node:${esc(nodeId)}">Node: ${esc(nodeId)}${esc(tip)} (${nodeMaps.length} net)</option>`);
+    }
+    html.push('</optgroup>');
+  }
   for (const [serverId, serverMaps] of [...byServer.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const srv = serverById.get(serverId);
     const title = (srv && srv.display_name) || serverId;
     html.push(`<optgroup label="${esc(title)} · ${serverMaps.length} network(s)">`);
     html.push(`<option value="server:${esc(serverId)}">All networks for ${esc(title)}</option>`);
     for (const m of serverMaps.sort((a, b) => `${a.public_ip}:${a.public_port}/${a.protocol}`.localeCompare(`${b.public_ip}:${b.public_port}/${b.protocol}`))) {
-      html.push(`<option value="mapping:${esc(m.id)}">${esc(m.public_ip)}:${Number(m.public_port)}/${esc(String(m.protocol).toUpperCase())} · ${esc(m.id)}</option>`);
+      const n = nodeById.get(m.node_id);
+      const sec = n && n.tunnel_ip ? `${n.tunnel_ip}:${Number(m.backend_port)}` : `${m.node_id}:${Number(m.backend_port)}`;
+      html.push(`<option value="mapping:${esc(m.id)}">${esc(m.public_ip)}:${Number(m.public_port)}/${esc(String(m.protocol).toUpperCase())} &rarr; ${esc(sec)}</option>`);
     }
     html.push('</optgroup>');
   }
@@ -2789,6 +2838,7 @@ function renderOverviewScopeOptions(sel, maps) {
   }
   const scope = parseOverviewFlowScope();
   const stillValid = scope.kind === 'all'
+    || (scope.kind === 'node' && maps.some(m => m.node_id === scope.id))
     || (scope.kind === 'server' && maps.some(m => m.server_id === scope.id))
     || (scope.kind === 'mapping' && maps.some(m => m.id === scope.id));
   if (!stillValid) selectedOverviewFlowScope = 'ALL';
@@ -4859,18 +4909,29 @@ function renderMcLiveStrip(probes) {
     return;
   }
   const srvMap = Object.fromEntries(((latestSnap.state && latestSnap.state.servers) || []).map(s => [s.id, s]));
-  const html = probes.map(p => {
+  const nodeMap = Object.fromEntries(((latestSnap.state && latestSnap.state.nodes) || []).map(n => [n.id, n]));
+  const selectedScope = parseOverviewFlowScope();
+  const visibleProbes = probes.filter(p => {
+    if (selectedScope.kind === 'node') return p.node_id === selectedScope.id;
+    if (selectedScope.kind === 'server') return p.server_id === selectedScope.id;
+    if (selectedScope.kind === 'mapping') return p.mapping_id === selectedScope.id;
+    return true;
+  });
+  const html = visibleProbes.map(p => {
     const st = p.status || {};
     const srv = srvMap[p.server_id];
+    const node = nodeMap[p.node_id];
     const ptero = srv ? pteroServersByUuid.get(String(srv.pterodactyl_id || '').toLowerCase()) : null;
     const title = (srv && srv.display_name && srv.display_name.toLowerCase() !== String(srv.pterodactyl_id || '').toLowerCase())
       ? srv.display_name
       : ((ptero && ptero.name) || p.server_id);
     const addr = `${p.public_ip}:${Number(p.public_port)}`;
-    const selectedScope = parseOverviewFlowScope();
+    const secIp = (node && node.tunnel_ip) ? node.tunnel_ip : p.node_id;
+    const secAddr = `${secIp}:${Number(p.backend_port)}`;
     const selected = selectedScope.kind === 'mapping'
       ? selectedScope.id === p.mapping_id
-      : selectedScope.kind === 'server' && selectedScope.id === p.server_id;
+      : (selectedScope.kind === 'server' && selectedScope.id === p.server_id)
+        || (selectedScope.kind === 'node' && selectedScope.id === p.node_id);
     const playersHtml = renderMcSampleSummary(st);
     const motdHtml = st.online
       ? mcToSafeHtml(st.motd || st.motd_clean || 'Minecraft Server')
@@ -4881,13 +4942,15 @@ function renderMcLiveStrip(probes) {
     const edBadge = st.edition ? `<span class="pill accent" style="font-size:9.5px;padding:1px 5px">${esc(st.edition)}</span>` : '';
     return `<article class="mc-live-chip${selected ? ' selected' : ''}">
       <div class="mc-live-top">
-        <div style="min-width:0">
-          <div style="font-weight:700;font-size:12.5px;display:flex;align-items:center;gap:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:700;font-size:12.5px;display:flex;align-items:center;flex-wrap:wrap;gap:5px">
             <button type="button" class="mc-chip-btn" aria-pressed="${selected ? 'true' : 'false'}" onclick="selectOverviewServer('mapping:${esc(p.mapping_id)}')">${esc(title)}</button>
             <span class="muted mono" style="font-size:10.5px">(${esc(p.node_id)})</span>
             ${edBadge}
           </div>
-          <div class="muted mono" style="font-size:11px">${esc(addr)} <span style="color:var(--brand-orange)">&#10140;</span> :${Number(p.backend_port)}</div>
+          <div class="muted mono" style="font-size:11px;margin-top:2px;word-break:break-all">
+            <span>Primary: ${esc(addr)}</span> <span style="color:var(--brand-orange)">&#10140;</span> <span>Secondary: ${esc(secAddr)}</span>
+          </div>
         </div>
         <div class="row-actions" style="flex-shrink:0">
           <span class="pill ${st.online ? 'ok' : 'err'}" style="font-size:10.5px">${dotHtml} ${st.online ? `${Number(st.online_players || 0)}/${Number(st.max_players || 0)} &bull; ${Number(st.latency_ms || 0)}ms` : 'OFFLINE'}</span>
@@ -4912,9 +4975,11 @@ function renderSelectedServerPanel(filteredFlowRows = null) {
     return;
   }
   const maps = overviewActiveMappings();
-  const selectedMaps = scope.kind === 'server'
-    ? maps.filter(m => m.server_id === scope.id)
-    : maps.filter(m => m.id === scope.id);
+  const selectedMaps = scope.kind === 'node'
+    ? maps.filter(m => m.node_id === scope.id)
+    : (scope.kind === 'server'
+      ? maps.filter(m => m.server_id === scope.id)
+      : maps.filter(m => m.id === scope.id));
   if (!selectedMaps.length) {
     panel.classList.add('hidden');
     setHtmlIfChanged(panel, '');
@@ -5349,7 +5414,7 @@ function renderSessionsTable() {
     ? latestSessions.filter(s => `${s.token_prefix} ${s.username} ${s.remote_ip} ${s.user_agent}`.toLowerCase().includes(q))
     : latestSessions;
   tb.innerHTML = rows.length === 0
-    ? '<tr><td colspan="6" class="muted">No browser cookie sessions match filter.</td></tr>'
+    ? '<tr><td colspan="7" class="muted">No browser cookie sessions match filter.</td></tr>'
     : rows.map(s => `
       <tr>
         <td class="mono">${esc(s.token_prefix)}...</td>
@@ -5358,7 +5423,16 @@ function renderSessionsTable() {
         <td style="font-size:12px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.user_agent)}</td>
         <td class="mono" style="font-size:12px">${new Date(s.created_at*1000).toLocaleString()}</td>
         <td class="mono" style="font-size:12px">${new Date(s.expires_at*1000).toLocaleString()}</td>
+        <td><button type="button" class="btn btn-danger btn-sm" onclick="revokeSession('${esc(s.token_prefix)}')">Revoke</button></td>
       </tr>`).join('');
+}
+
+async function revokeSession(prefix) {
+  const r = await apiFetch(`/api/auth/sessions/${encodeURIComponent(prefix)}/revoke`, { method: 'POST', body: '{}' });
+  if (!r.ok) { showToast(await errMsg(r), false); return; }
+  showToast(`Session ${prefix}... revoked`, true);
+  await loadAccessSessions();
+  if (typeof checkSession === 'function') checkSession();
 }
 
 async function saveOperatorPassword() {
