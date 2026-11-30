@@ -42,6 +42,7 @@ impl UninstallManager {
         FirewallEngine::remove_table("wirenet_gateway");
         FirewallEngine::remove_table("wirenet_node");
         let _ = PolicyRoutingManager::teardown_node_policy_routing(100, 0x1);
+        let _ = std::fs::remove_file("/etc/sysctl.d/99-wirenet.conf");
         let restored = PolicyRoutingManager::restore_sysctls_from(Path::new(SYSCTL_BACKUP_PATH));
         if restored > 0 {
             println!(" [✓] Restored {restored} pre-WireNet sysctl setting(s).");

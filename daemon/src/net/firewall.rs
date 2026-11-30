@@ -144,10 +144,10 @@ impl ShieldCustomConfig {
             block_invalid_tcp: true,
             drop_fragments: profile != ShieldProfile::Off,
             block_icmp: false,
-            icmp_rate_limit_per_sec: if profile == ShieldProfile::Strict {
-                5
-            } else {
-                0
+            icmp_rate_limit_per_sec: match profile {
+                ShieldProfile::Strict => 5,
+                ShieldProfile::Standard => 20,
+                ShieldProfile::Off => 0,
             },
             auto_ban_enabled: profile == ShieldProfile::Strict,
             auto_ban_conns_threshold: match profile {
@@ -659,6 +659,12 @@ impl FirewallEngine {
         }
         s.push_str("    }\n\n");
 
+        // Known UDP reflection/amplification source ports (QOTD, Chargen, DNS, TFTP, RPC, NTP, NetBIOS, SNMP, CLDAP, RIP, MSSQL, SSDP, ARD, WSD, mDNS, CoAP, Memcached).
+        s.push_str("    set amp_sports {\n");
+        s.push_str("        type inet_service\n");
+        s.push_str("        elements = { 17, 19, 53, 69, 111, 123, 137, 138, 161, 389, 520, 1434, 1900, 3283, 3702, 5353, 5683, 11211 }\n");
+        s.push_str("    }\n\n");
+
         if !mapped_tcp.is_empty() {
             s.push_str("    set wirenet_mapped_tcp {\n        type ipv4_addr . inet_service\n");
             s.push_str(&format!(
@@ -706,7 +712,8 @@ impl FirewallEngine {
             }
         }
 
-        // 0. Pre-Conntrack Stateless Drop Chain (priority raw -300: stops banned/fragment/bad-flag floods before conntrack allocates memory)
+        // 0. Pre-Conntrack Stateless Drop Chain (priority raw -300: stops amplification, bogons, bad flags, port-0,
+        // fragments, unmapped low/high UDP floods, and excess SYNs BEFORE nf_conntrack allocates memory).
         s.push_str("    chain prerouting_raw {\n");
         s.push_str("        type filter hook prerouting priority raw; policy accept;\n");
         s.push_str(&format!(
@@ -715,11 +722,46 @@ impl FirewallEngine {
         s.push_str(&format!(
             "        {iface_filter}ip saddr @whitelist_ipv4 accept\n"
         ));
+        s.push_str(&format!(
+            "        {iface_filter}ip saddr @loyal_ipv4 accept\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}ip saddr @mesh_node_ipv4 accept\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}udp sport 67 udp dport 68 accept\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}meta pkttype != unicast drop\n"
+        ));
+        // Spoofed/bogon WAN source IPs and port-0 invalid packets
+        s.push_str(&format!(
+            "        {iface_filter}ip saddr {{ 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} counter name \"wirenet_gw_drop_invalid\" drop\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}tcp sport 0 counter name \"wirenet_gw_drop_invalid\" drop\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}tcp dport 0 counter name \"wirenet_gw_drop_invalid\" drop\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}udp sport 0 counter name \"wirenet_gw_drop_invalid\" drop\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}udp dport 0 counter name \"wirenet_gw_drop_invalid\" drop\n"
+        ));
         if eff.drop_fragments {
             s.push_str(&format!(
                 "        {iface_filter}ip frag-off & 0x1fff != 0 counter name \"wirenet_gw_drop_invalid\" drop\n"
             ));
         }
+        // Drop Ping-of-Death / oversized ICMP & legacy ICMP control abuse
+        s.push_str(&format!(
+            "        {iface_filter}icmp type echo-request ip length > 256 counter name \"wirenet_gw_drop_invalid\" drop\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}icmp type {{ timestamp-request, info-request, address-mask-request, redirect }} counter name \"wirenet_gw_drop_invalid\" drop\n"
+        ));
         if eff.block_invalid_tcp {
             s.push_str(&format!(
                 "        {iface_filter}tcp flags & (fin|syn) == (fin|syn) counter name \"wirenet_gw_drop_invalid\" drop\n"
@@ -728,12 +770,60 @@ impl FirewallEngine {
                 "        {iface_filter}tcp flags & (syn|rst) == (syn|rst) counter name \"wirenet_gw_drop_invalid\" drop\n"
             ));
             s.push_str(&format!(
+                "        {iface_filter}tcp flags & (fin|rst) == (fin|rst) counter name \"wirenet_gw_drop_invalid\" drop\n"
+            ));
+            s.push_str(&format!(
                 "        {iface_filter}tcp flags & (fin|syn|rst|psh|ack|urg) == 0 counter name \"wirenet_gw_drop_invalid\" drop\n"
             ));
             s.push_str(&format!(
                 "        {iface_filter}tcp flags & (fin|syn|rst|psh|ack|urg) == (fin|psh|urg) counter name \"wirenet_gw_drop_invalid\" drop\n"
             ));
+            s.push_str(&format!(
+                "        {iface_filter}tcp flags & (fin|syn|rst|psh|ack|urg) == fin counter name \"wirenet_gw_drop_invalid\" drop\n"
+            ));
+            s.push_str(&format!(
+                "        {iface_filter}tcp flags & (fin|syn|rst|psh|ack|urg) == psh counter name \"wirenet_gw_drop_invalid\" drop\n"
+            ));
+            s.push_str(&format!(
+                "        {iface_filter}tcp flags & (fin|syn|rst|psh|ack|urg) == urg counter name \"wirenet_gw_drop_invalid\" drop\n"
+            ));
         }
+        // Pre-conntrack DNS/NTP/CLDAP/Memcached/SSDP/Chargen amplification scrub:
+        // blocks amplification to mapped game ports & non-ephemeral ports without breaking local DNS replies (32768..60999).
+        if !mapped_udp.is_empty() {
+            s.push_str(&format!(
+                "        {iface_filter}ip daddr . udp dport @wirenet_mapped_udp udp sport @amp_sports counter name \"wirenet_gw_drop_udp\" drop\n"
+            ));
+        }
+        s.push_str(&format!(
+            "        {iface_filter}udp sport @amp_sports udp dport < 32768 counter name \"wirenet_gw_drop_udp\" drop\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}udp sport @amp_sports udp dport > 60999 counter name \"wirenet_gw_drop_udp\" drop\n"
+        ));
+        if shield != ShieldProfile::Off && eff.global_syn_rate_per_sec > 0 && !mapped_tcp.is_empty()
+        {
+            let rate = eff.global_syn_rate_per_sec;
+            let burst = eff.global_syn_burst.max(rate);
+            s.push_str(&format!(
+                "        {iface_filter}ip daddr . tcp dport @wirenet_mapped_tcp tcp flags & (fin|syn|rst|psh|ack|urg) == syn limit rate over {rate}/second burst {burst} packets counter name \"wirenet_gw_drop_tcp\" drop\n"
+            ));
+        }
+        // Drop all unmapped non-ephemeral UDP floods (<32768, >60999, excluding wg_port & mapped UDP) before conntrack.
+        if !mapped_udp.is_empty() {
+            s.push_str(&format!(
+                "        {iface_filter}ip daddr . udp dport @wirenet_mapped_udp accept\n"
+            ));
+        }
+        s.push_str(&format!(
+            "        {iface_filter}udp dport {wg_port} accept\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}udp dport < 32768 counter name \"wirenet_gw_drop_udp\" drop\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}udp dport > 60999 counter name \"wirenet_gw_drop_udp\" drop\n"
+        ));
         s.push_str("    }\n\n");
 
         // 1. Pre-NAT Kernel Anti-DDoS & Anti-Bot Shield (runs after conntrack -200, before dstnat -100)
@@ -837,23 +927,27 @@ impl FirewallEngine {
             "        {iface_filter}ip saddr @mesh_node_ipv4 accept\n"
         ));
 
-        // A per-IP meter is intentionally not enough against a botnet.  These two
-        // aggregate limiters protect the VPS even when every packet has a new source IP.
-        if shield != ShieldProfile::Off {
-            if eff.global_syn_rate_per_sec > 0 && !mapped_tcp.is_empty() {
-                let rate = eff.global_syn_rate_per_sec;
-                let burst = eff.global_syn_burst.max(rate);
+        // Drop any unsolicited amplification replies targeting ephemeral ports (32768..60999);
+        // genuine Gateway outbound DNS/NTP replies match ct state established,related.
+        s.push_str(&format!(
+            "        {iface_filter}udp sport @amp_sports ct state new counter name \"wirenet_gw_drop_udp\" drop\n"
+        ));
+
+        // Aggregate UDP flood limiter (global SYN cap already runs pre-conntrack in prerouting_raw).
+        if shield != ShieldProfile::Off && eff.global_udp_rate_per_sec > 0 && !mapped_udp.is_empty()
+        {
+            let is_emergency =
+                policy.lockdown_enabled && policy.lockdown_mode.eq_ignore_ascii_case("emergency");
+            if !is_emergency {
                 s.push_str(&format!(
-                    "        {iface_filter}ip daddr . tcp dport @wirenet_mapped_tcp ct state new tcp flags & (fin|syn|rst|psh|ack|urg) == syn limit rate over {rate}/second burst {burst} packets counter name \"wirenet_gw_drop_tcp\" drop\n"
+                    "        {iface_filter}ip daddr . udp dport @wirenet_mapped_udp ct status assured accept\n"
                 ));
             }
-            if eff.global_udp_rate_per_sec > 0 && !mapped_udp.is_empty() {
-                let rate = eff.global_udp_rate_per_sec;
-                let burst = eff.global_udp_burst.max(rate);
-                s.push_str(&format!(
-                    "        {iface_filter}ip daddr . udp dport @wirenet_mapped_udp limit rate over {rate}/second burst {burst} packets counter name \"wirenet_gw_drop_udp\" drop\n"
-                ));
-            }
+            let rate = eff.global_udp_rate_per_sec;
+            let burst = eff.global_udp_burst.max(rate);
+            s.push_str(&format!(
+                "        {iface_filter}ip daddr . udp dport @wirenet_mapped_udp limit rate over {rate}/second burst {burst} packets counter name \"wirenet_gw_drop_udp\" drop\n"
+            ));
         }
 
         // Under-Attack Lockdown Gate:
@@ -1086,6 +1180,16 @@ impl FirewallEngine {
             "        {iface_filter}icmp type echo-request accept\n"
         ));
         s.push_str(&format!(
+            "        {iface_filter}meta nfproto ipv6 icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, echo-request, echo-reply }} limit rate 30/second accept\n"
+        ));
+        // Protect WireGuard daemon against non-mesh UDP handshake floods
+        s.push_str(&format!(
+            "        {iface_filter}udp dport {wg_port} ct state new meter wirenet_wg_hs {{ ip saddr limit rate over 20/second burst 40 packets }} counter name \"wirenet_gw_drop_udp\" drop\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}udp dport {wg_port} ct state new limit rate over 120/second burst 240 packets counter name \"wirenet_gw_drop_udp\" drop\n"
+        ));
+        s.push_str(&format!(
             "        {iface_filter}udp dport {wg_port} accept\n"
         ));
         s.push_str(&format!(
@@ -1100,7 +1204,7 @@ impl FirewallEngine {
             "        {iface_filter}ip protocol udp counter name \"wirenet_gw_drop_udp\" drop\n"
         ));
         s.push_str(&format!(
-            "        {iface_filter}ip protocol tcp counter name \"wirenet_gw_drop_unmapped\" drop\n"
+            "        {iface_filter}counter name \"wirenet_gw_drop_unmapped\" drop\n"
         ));
         s.push_str("    }\n\n");
 
@@ -1805,9 +1909,17 @@ table inet wirenet_gateway {
         assert!(lock_nft.contains("iifname \"wg0\" oifname \"wg0\" ip daddr 10.200.0.2 tcp dport 25565 ct state new accept"));
         assert!(lock_nft.contains("set wirenet_mapped_tcp"));
         assert!(lock_nft.contains("set wirenet_mapped_udp"));
+        assert!(lock_nft.contains("set amp_sports"));
+        assert!(lock_nft.contains(
+            "udp sport @amp_sports udp dport < 32768 counter name \"wirenet_gw_drop_udp\" drop"
+        ));
+        assert!(lock_nft.contains(
+            "udp sport @amp_sports ct state new counter name \"wirenet_gw_drop_udp\" drop"
+        ));
+        assert!(lock_nft.contains("udp dport 51820 ct state new meter wirenet_wg_hs"));
         assert!(lock_nft.contains("wirenet_gw_ingress_tcp"));
         assert!(lock_nft.contains("wirenet_gw_ingress_udp"));
-        assert!(lock_nft.contains("@wirenet_mapped_tcp ct state new tcp flags & (fin|syn|rst|psh|ack|urg) == syn limit rate over 150/second burst 300 packets"));
+        assert!(lock_nft.contains("@wirenet_mapped_tcp tcp flags & (fin|syn|rst|psh|ack|urg) == syn limit rate over 150/second burst 300 packets"));
         assert!(
             lock_nft.contains("@wirenet_mapped_udp limit rate over 2000/second burst 4000 packets")
         );

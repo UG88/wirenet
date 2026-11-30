@@ -232,6 +232,15 @@ impl GatewayServer {
         info!(" Shield Profile  : {}", store.get_shield_mode().as_str());
         info!("==========================================================");
 
+        let kt = store
+            .get_setting_json::<crate::net::sys::KernelTuningConfig>("kernel_tuning")
+            .unwrap_or_else(|| {
+                crate::net::sys::KernelTuningConfig::from_preset("low_latency").unwrap_or_default()
+            });
+        if let Err(e) = crate::net::sys::apply_kernel_tuning(&kt) {
+            warn!("Initial kernel tuning warning: {e:#}");
+        }
+
         match GatewayReconciler::apply_with_options(
             &store,
             &self.config.wg_conf_path,

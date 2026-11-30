@@ -26,6 +26,9 @@ const TRACKED_SYSCTLS: &[&str] = &[
     "net.ipv4.tcp_congestion_control",
     "net.netfilter.nf_conntrack_tcp_be_liberal",
     "net.ipv4.tcp_mtu_probing",
+    "net.ipv4.tcp_synack_retries",
+    "net.ipv4.tcp_rfc1337",
+    "net.netfilter.nf_conntrack_tcp_timeout_syn_recv",
 ];
 
 fn read_sysctl_value(key: &str) -> Option<String> {

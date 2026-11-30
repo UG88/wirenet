@@ -233,7 +233,7 @@ Direct health probing across the encrypted tunnel + isolated admin RCON console.
 Kernel-level packet filtering applied in `table inet wirenet_gateway` before DNAT, combined with 3-vector attack diagnostics (**HTTP**, **TCP**, **UDP**) and the **Under-Attack Lockdown Gate**.
 
 - **Packet Evaluation Order in `wirenet_gateway` `prerouting`:**
-  1. Loopback (`lo`) & `wg0` internal packets accepted cleanly.
+  1. **Pre-Conntrack Stateless Drop (`prerouting_raw`, priority `-300`):** Drops banned IPs (`@banned_ipv4`), shared-switch L2 noise, bogon/spoofed sources (`0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/4`, `240.0.0.0/4`), port-`0` traffic, IPv4 fragments, oversized/control ICMP (`Ping of Death`), malformed TCP flags (`SYN+FIN`, `SYN+RST`, `FIN+RST`, `NULL`, `XMAS`, unsolicited solo `FIN`/`PSH`/`URG`), UDP amplification source ports (`@amp_sports`: DNS `53`, NTP `123`, CLDAP `389`, SSDP `1900`, Memcached `11211`, Chargen `19`, QOTD `17`, SNMP `161`, etc.), unmapped low/high UDP (`<32768` / `>60999`), and aggregate global SYN excess before `nf_conntrack` allocates state.
   2. **Active Kernel IP Bans** (`banned_ipv4`, optional TTL timeout) -> `drop` (`wirenet_gw_drop_ban`).
   3. **Trusted IPv4 Whitelist** (`whitelist_ipv4`) -> early `accept` (bypasses rate limits, auto-ban, and Lockdown).
   4. **Loyal Player Whitelist** (`loyal_ipv4`) -> early `accept` (players who stayed connected continuously for 1h+ can disconnect & reconnect freely even during Under-Attack Lockdown!).

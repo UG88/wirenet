@@ -582,6 +582,13 @@ pub fn apply_kernel_tuning(cfg: &KernelTuningConfig) -> Result<KernelApplyReport
         // Prevent false out-of-window drops when WireGuard reorders bursts across multi-core queues.
         ("net.netfilter.nf_conntrack_tcp_be_liberal", "1".to_string()),
         ("net.ipv4.tcp_mtu_probing", "1".to_string()),
+        // Harden SYN-flood & half-open state table exhaustion under heavy attacks.
+        ("net.ipv4.tcp_synack_retries", "2".to_string()),
+        ("net.ipv4.tcp_rfc1337", "1".to_string()),
+        (
+            "net.netfilter.nf_conntrack_tcp_timeout_syn_recv",
+            "15".to_string(),
+        ),
     ];
 
     for (key, val) in params {
@@ -590,6 +597,14 @@ pub fn apply_kernel_tuning(cfg: &KernelTuningConfig) -> Result<KernelApplyReport
             Ok(_) => report.applied.push(arg),
             Err(e) => report.skipped.push(format!("{arg} ({e})")),
         }
+    }
+    if Path::new("/etc/sysctl.d").is_dir() && !report.applied.is_empty() {
+        let mut conf = String::from("# Managed by WireNet kernel tuning\n");
+        for line in &report.applied {
+            conf.push_str(line);
+            conf.push('\n');
+        }
+        let _ = std::fs::write("/etc/sysctl.d/99-wirenet.conf", conf);
     }
     Ok(report)
 }
