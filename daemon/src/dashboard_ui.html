@@ -1960,8 +1960,15 @@ dialog.glass-dialog::backdrop {
             </div>
             <span id="domLockBadge" class="pill warn">IP Allowed</span>
           </div>
-          <div class="form-grid" style="grid-template-columns:1fr">
+          <div class="form-grid" style="grid-template-columns:1fr 1fr">
             <div class="field"><label>Allowed Domain / Subdomain(s) (comma-separated, no https://)</label><input id="domAllowedHosts" class="input mono" placeholder="net.yourdomain.com" oninput="updateNginxProxySnippet()"></div>
+            <div class="field"><label>Managed Nginx &amp; TLS Mode</label>
+              <select id="domNginxTlsMode" class="select" onchange="updateNginxProxySnippet()">
+                <option value="origin_selfsigned">HTTPS :443 Origin Self-Signed (Cloudflare Full)</option>
+                <option value="http">HTTP :80 Only (Cloudflare Flexible / Plain)</option>
+                <option value="letsencrypt">HTTPS :443 Let's Encrypt (Certbot)</option>
+              </select>
+            </div>
           </div>
           <div style="margin-top:10px; padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2); display:grid; gap:8px">
             <label style="display:flex; align-items:center; justify-content:space-between; gap:12px; cursor:pointer; font-size:12.5px">
@@ -1976,11 +1983,17 @@ dialog.glass-dialog::backdrop {
               <span><strong>Behind HTTPS Reverse Proxy (Nginx / Caddy TLS)</strong><br><span class="muted" style="font-weight:400; font-size:11.5px">Enforces `Secure` cookies and HSTS when forwarded with `X-Forwarded-Proto: https`</span></span>
               <input id="domBehindProxy" type="checkbox" style="width:16px; height:16px">
             </label>
+            <label style="display:flex; align-items:center; justify-content:space-between; gap:12px; cursor:pointer; font-size:12.5px">
+              <span><strong>Cloudflare Proxy (CF-Connecting-IP)</strong><br><span class="muted" style="font-weight:400; font-size:11.5px">Forwards real visitor IP through Cloudflare + Nginx to Dashboard ACL &amp; logs</span></span>
+              <input id="domCfProxy" type="checkbox" style="width:16px; height:16px" checked onchange="updateNginxProxySnippet()">
+            </label>
           </div>
           <div class="row-actions" style="margin-top:12px">
             <button class="btn" onclick="saveDomainPolicy()">Save Domain Security Policy</button>
+            <button class="btn btn-secondary" onclick="deployNginxForDomain()">Deploy Nginx Config Now</button>
             <button class="btn btn-secondary btn-sm" onclick="copyText('nginxProxySnippet')">Copy Nginx Config</button>
           </div>
+          <div id="nginxDeployStatus" class="muted mono" style="margin-top:8px; font-size:12px"></div>
           <pre id="nginxProxySnippet" class="code-copy" style="margin-top:12px; white-space:pre-wrap"></pre>
         </div>
 
@@ -5263,20 +5276,30 @@ async function loadDomainPolicy() {
 function updateNginxProxySnippet() {
   const el = document.getElementById('nginxProxySnippet');
   if (!el) return;
-  const firstDomain = (document.getElementById('domAllowedHosts')?.value || '').split(',')[0].trim() || 'net.yourdomain.com';
-  el.textContent = `# 1. Bind WireNet Dashboard to loopback & disable port 8080 in UFW:\n` +
-    `#    sudo wirenet dashboard install --listen 127.0.0.1:8080 && sudo systemctl restart wirenet-dashboard\n` +
-    `#    sudo ufw delete allow 8080/tcp\n` +
-    `# 2. Nginx reverse proxy (/etc/nginx/sites-available/wirenet-dash.conf) + certbot --nginx -d ${firstDomain}:\n` +
+  const hosts = (document.getElementById('domAllowedHosts')?.value || '')
+    .split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  const serverNames = hosts.length ? hosts.join(' ') : 'net.yourdomain.com';
+  const tlsMode = document.getElementById('domNginxTlsMode')?.value || 'origin_selfsigned';
+  const cfProxy = document.getElementById('domCfProxy')?.checked !== false;
+  const sslLines = tlsMode === 'origin_selfsigned'
+    ? `    listen 443 ssl http2;\n    ssl_certificate /etc/wirenet/certs/dash.crt;\n    ssl_certificate_key /etc/wirenet/certs/dash.key;\n`
+    : '';
+  const cfLine = cfProxy ? `        proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;\n` : '';
+  el.textContent = `# Click "Deploy Nginx Config Now" to auto-write /etc/nginx/sites-available/wirenet-dash.conf, run nginx -t, and reload.\n` +
     `server {\n` +
     `    listen 80;\n` +
-    `    server_name ${firstDomain};\n` +
+    sslLines +
+    `    server_name ${serverNames};\n` +
     `    location / {\n` +
     `        proxy_pass http://127.0.0.1:8080;\n` +
+    `        proxy_http_version 1.1;\n` +
     `        proxy_set_header Host $host;\n` +
+    `        proxy_set_header X-Forwarded-Host $host;\n` +
     `        proxy_set_header X-Forwarded-Proto $scheme;\n` +
-    `        proxy_set_header X-Forwarded-For $remote_addr;\n` +
+    `        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n` +
+    cfLine +
     `        proxy_buffering off;\n` +
+    `        proxy_read_timeout 86400s;\n` +
     `    }\n` +
     `}`;
 }
@@ -5294,6 +5317,28 @@ async function saveDomainPolicy() {
   if (!r.ok) { showToast(await errMsg(r), false); return; }
   await loadDomainPolicy();
   showToast('Domain security policy updated', true);
+}
+
+async function deployNginxForDomain() {
+  const hosts = (document.getElementById('domAllowedHosts').value || '')
+    .split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  const tls_mode = document.getElementById('domNginxTlsMode')?.value || 'origin_selfsigned';
+  const cloudflare_proxy = document.getElementById('domCfProxy')?.checked !== false;
+  const st = document.getElementById('nginxDeployStatus');
+  if (st) st.textContent = 'Deploying Nginx configuration and testing syntax...';
+  const r = await apiFetch('/api/auth/domain/deploy-nginx', {
+    method: 'POST',
+    body: JSON.stringify({ hosts, tls_mode, cloudflare_proxy })
+  });
+  if (!r.ok) {
+    const msg = await errMsg(r);
+    if (st) st.textContent = `Deploy failed: ${msg}`;
+    showToast(msg, false);
+    return;
+  }
+  const res = await r.json();
+  if (st) st.textContent = res.message || 'Nginx deployed and reloaded.';
+  showToast('Nginx deployed & reloaded', true);
 }
 
 function renderSessionsTable() {

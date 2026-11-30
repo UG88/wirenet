@@ -547,6 +547,7 @@ fn router_from_state(app: AppState) -> Router {
             "/api/auth/domain",
             get(get_domain_policy_handler).post(set_domain_policy_handler),
         )
+        .route("/api/auth/domain/deploy-nginx", post(deploy_nginx_handler))
         .route(
             "/api/auth/acl",
             get(get_acl_policy_handler).post(set_acl_policy_handler),
@@ -723,11 +724,18 @@ fn resolved_client_ip(
     behind_tls_proxy: bool,
 ) -> Option<IpAddr> {
     let forwarded = || {
+        // Trust CF-Connecting-IP / X-Forwarded-For only when behind a local TLS reverse proxy.
         headers
-            .get("x-forwarded-for")
+            .get("cf-connecting-ip")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
             .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            .or_else(|| {
+                headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            })
     };
     match peer_ip {
         Some(ip) if ip.is_loopback() && behind_tls_proxy => forwarded().or(Some(ip)),
@@ -1513,14 +1521,9 @@ async fn get_domain_policy_handler(
     Ok(Json(current_domain_policy(&app)))
 }
 
-async fn set_domain_policy_handler(
-    headers: HeaderMap,
-    State(app): State<AppState>,
-    Json(input): Json<DashboardDomainPolicy>,
-) -> ApiResult<Json<DashboardDomainPolicy>> {
-    let actor = authorize_request(&headers, &app, true).await?;
+fn normalize_domain_hosts(raw_hosts: &[String]) -> ApiResult<Vec<String>> {
     let mut clean_hosts = Vec::new();
-    for raw in &input.allowed_hosts {
+    for raw in raw_hosts {
         let h = raw
             .trim()
             .trim_start_matches("https://")
@@ -1556,6 +1559,16 @@ async fn set_domain_policy_handler(
             clean_hosts.push(h);
         }
     }
+    Ok(clean_hosts)
+}
+
+async fn set_domain_policy_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<DashboardDomainPolicy>,
+) -> ApiResult<Json<DashboardDomainPolicy>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let clean_hosts = normalize_domain_hosts(&input.allowed_hosts)?;
     if input.block_ip_access && clean_hosts.is_empty() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -1585,6 +1598,296 @@ async fn set_domain_policy_handler(
     )
     .await;
     Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct DeployNginxInput {
+    #[serde(default)]
+    hosts: Vec<String>,
+    #[serde(default = "default_tls_mode")]
+    tls_mode: String,
+    #[serde(default = "default_true")]
+    cloudflare_proxy: bool,
+}
+
+fn default_tls_mode() -> String {
+    "origin_selfsigned".to_string()
+}
+
+#[derive(Serialize)]
+struct DeployNginxResponse {
+    ok: bool,
+    site_path: String,
+    tls_mode: String,
+    hosts: Vec<String>,
+    dash_port: u16,
+    message: String,
+}
+
+fn render_nginx_dash_config(
+    hosts: &[String],
+    dash_port: u16,
+    tls_mode: &str,
+    cert_paths: Option<(&str, &str)>,
+    cloudflare_proxy: bool,
+) -> String {
+    let server_names = hosts.join(" ");
+    let cf_hdr = if cloudflare_proxy {
+        "        proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;\n"
+    } else {
+        ""
+    };
+    let tls_block = if tls_mode == "origin_selfsigned" {
+        if let Some((crt, key)) = cert_paths {
+            format!(
+                "    listen 443 ssl http2;\n    ssl_certificate {crt};\n    ssl_certificate_key {key};\n    ssl_protocols TLSv1.2 TLSv1.3;\n"
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        "# Managed by WireNet Dashboard\n\
+server {{\n\
+    listen 80;\n\
+{tls_block}\
+    server_name {server_names};\n\
+\n\
+    location / {{\n\
+        proxy_pass http://127.0.0.1:{dash_port};\n\
+        proxy_http_version 1.1;\n\
+        proxy_set_header Host $host;\n\
+        proxy_set_header X-Forwarded-Host $host;\n\
+        proxy_set_header X-Forwarded-Proto $scheme;\n\
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
+        proxy_set_header X-Real-IP $remote_addr;\n\
+{cf_hdr}\
+        proxy_set_header Upgrade $http_upgrade;\n\
+        proxy_set_header Connection \"upgrade\";\n\
+        proxy_buffering off;\n\
+        proxy_cache off;\n\
+        proxy_read_timeout 86400s;\n\
+    }}\n\
+}}\n"
+    )
+}
+
+fn ensure_origin_selfsigned_cert(primary_host: &str) -> ApiResult<(String, String)> {
+    let dir = std::path::Path::new("/etc/wirenet/certs");
+    std::fs::create_dir_all(dir).map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("mkdir certs: {e}"),
+        )
+    })?;
+    let crt = "/etc/wirenet/certs/dash.crt";
+    let key = "/etc/wirenet/certs/dash.key";
+    if std::path::Path::new(crt).exists() && std::path::Path::new(key).exists() {
+        return Ok((crt.to_string(), key.to_string()));
+    }
+    let subj = format!("/CN={primary_host}");
+    let san = format!("subjectAltName=DNS:{primary_host}");
+    let out = std::process::Command::new("openssl")
+        .args([
+            "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "3650", "-keyout", key,
+            "-out", crt, "-subj", &subj, "-addext", &san,
+        ])
+        .output()
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to execute openssl: {e}"),
+            )
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("openssl cert generation failed: {stderr}"),
+        ));
+    }
+    Ok((crt.to_string(), key.to_string()))
+}
+
+async fn deploy_nginx_handler(
+    headers: HeaderMap,
+    State(app): State<AppState>,
+    Json(input): Json<DeployNginxInput>,
+) -> ApiResult<Json<DeployNginxResponse>> {
+    let actor = authorize_request(&headers, &app, true).await?;
+    let mut hosts = normalize_domain_hosts(&input.hosts)?;
+    if hosts.is_empty() {
+        hosts = current_domain_policy(&app).allowed_hosts;
+    }
+    if hosts.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "enter at least one domain/subdomain before deploying Nginx".into(),
+        ));
+    }
+    let tls_mode = match input.tls_mode.trim().to_ascii_lowercase().as_str() {
+        "http" | "origin_selfsigned" | "letsencrypt" => input.tls_mode.trim().to_ascii_lowercase(),
+        other => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "invalid tls_mode {other:?} (expected http, origin_selfsigned, or letsencrypt)"
+                ),
+            ));
+        }
+    };
+
+    // Check nginx availability before touching /etc/nginx.
+    let nginx_bin = if std::path::Path::new("/usr/sbin/nginx").exists() {
+        "/usr/sbin/nginx"
+    } else {
+        "nginx"
+    };
+    let check_nginx = std::process::Command::new(nginx_bin).arg("-v").output();
+    if check_nginx.is_err() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "nginx is not installed on this gateway (install with: apt-get install -y nginx)"
+                .into(),
+        ));
+    }
+
+    let dash_port = app.store.get_dashboard_port();
+    let cert_paths = if tls_mode == "origin_selfsigned" {
+        Some(ensure_origin_selfsigned_cert(&hosts[0])?)
+    } else {
+        None
+    };
+    let cert_ref = cert_paths.as_ref().map(|(c, k)| (c.as_str(), k.as_str()));
+    let cfg = render_nginx_dash_config(
+        &hosts,
+        dash_port,
+        &tls_mode,
+        cert_ref,
+        input.cloudflare_proxy,
+    );
+
+    let avail = "/etc/nginx/sites-available/wirenet-dash.conf";
+    let enabled = "/etc/nginx/sites-enabled/wirenet-dash.conf";
+    let prev_cfg = std::fs::read_to_string(avail).ok();
+    let had_symlink = std::fs::symlink_metadata(enabled).is_ok();
+
+    std::fs::write(avail, &cfg).map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("write {avail}: {e}"),
+        )
+    })?;
+    if !had_symlink {
+        #[cfg(unix)]
+        if let Err(e) = std::os::unix::fs::symlink(avail, enabled) {
+            return Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("symlink {enabled}: {e}"),
+            ));
+        }
+    }
+
+    // Validate nginx config and roll back if nginx -t rejects it.
+    let test_out = std::process::Command::new(nginx_bin)
+        .arg("-t")
+        .output()
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("nginx -t: {e}")))?;
+    if !test_out.status.success() {
+        match prev_cfg {
+            Some(old) => {
+                let _ = std::fs::write(avail, old);
+            }
+            None => {
+                let _ = std::fs::remove_file(avail);
+                if !had_symlink {
+                    let _ = std::fs::remove_file(enabled);
+                }
+            }
+        }
+        let err = String::from_utf8_lossy(&test_out.stderr);
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("nginx -t failed (rolled back): {err}"),
+        ));
+    }
+
+    let reload = std::process::Command::new("systemctl")
+        .args(["reload", "nginx"])
+        .output();
+    let reloaded = reload.as_ref().is_ok_and(|o| o.status.success());
+    if !reloaded {
+        let fallback = std::process::Command::new(nginx_bin)
+            .args(["-s", "reload"])
+            .output()
+            .map_err(|e| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("nginx reload: {e}"),
+                )
+            })?;
+        if !fallback.status.success() {
+            let err = String::from_utf8_lossy(&fallback.stderr);
+            return Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("nginx reload failed: {err}"),
+            ));
+        }
+    }
+
+    let mut message = format!(
+        "Nginx deployed at {avail} for {} -> 127.0.0.1:{dash_port} ({tls_mode})",
+        hosts.join(", ")
+    );
+    if tls_mode == "letsencrypt" {
+        let mut args = vec![
+            "--nginx".to_string(),
+            "--non-interactive".to_string(),
+            "--agree-tos".to_string(),
+            "--register-unsafely-without-email".to_string(),
+            "--redirect".to_string(),
+        ];
+        for h in &hosts {
+            args.push("-d".to_string());
+            args.push(h.clone());
+        }
+        match std::process::Command::new("certbot").args(&args).output() {
+            Ok(out) if out.status.success() => {
+                message.push_str(" + Let's Encrypt TLS certificate issued.");
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("HTTP Nginx deployed, but certbot failed (ensure DNS A record points here & Cloudflare proxy is temporarily DNS-only if needed): {err}"),
+                ));
+            }
+            Err(_) => {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "HTTP Nginx deployed, but `certbot` is not installed. Use 'Origin Self-Signed (:443, Cloudflare Full)' or install certbot.".into(),
+                ));
+            }
+        }
+    }
+
+    log_event(
+        &app,
+        "SECURITY",
+        "AUTH",
+        &format!("{} {message}", actor.label()),
+    )
+    .await;
+    Ok(Json(DeployNginxResponse {
+        ok: true,
+        site_path: avail.to_string(),
+        tls_mode,
+        hosts,
+        dash_port,
+        message,
+    }))
 }
 
 #[derive(Serialize)]
@@ -6004,5 +6307,40 @@ mod tests {
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).await.unwrap();
         String::from_utf8_lossy(&buf).to_string()
+    }
+
+    #[test]
+    fn resolved_client_ip_prefers_cf_connecting_ip_behind_local_proxy() {
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", "203.0.113.42".parse().unwrap());
+        h.insert(
+            "x-forwarded-for",
+            "172.70.0.1, 203.0.113.42".parse().unwrap(),
+        );
+        let loop_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            resolved_client_ip(&h, Some(loop_ip), true),
+            Some("203.0.113.42".parse().unwrap())
+        );
+        // Untrusted external peer cannot spoof CF-Connecting-IP.
+        let ext_ip: IpAddr = "198.51.100.9".parse().unwrap();
+        assert_eq!(resolved_client_ip(&h, Some(ext_ip), true), Some(ext_ip));
+    }
+
+    #[test]
+    fn render_nginx_dash_config_includes_ssl_and_cf_headers() {
+        let cfg = render_nginx_dash_config(
+            &["net.example.com".to_string()],
+            8080,
+            "origin_selfsigned",
+            Some(("/etc/wirenet/certs/dash.crt", "/etc/wirenet/certs/dash.key")),
+            true,
+        );
+        assert!(cfg.contains("listen 80;"));
+        assert!(cfg.contains("listen 443 ssl http2;"));
+        assert!(cfg.contains("server_name net.example.com;"));
+        assert!(cfg.contains("proxy_pass http://127.0.0.1:8080;"));
+        assert!(cfg.contains("CF-Connecting-IP $http_cf_connecting_ip;"));
+        assert!(cfg.contains("proxy_buffering off;"));
     }
 }
