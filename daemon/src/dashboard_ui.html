@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<link rel="icon" type="image/png" href="/assets/icon.png">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230D0D0F' stroke='%23F38020' stroke-width='3'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-family='Arial,sans-serif' font-weight='900' font-size='26' fill='%23F38020'%3EWN%3C/text%3E%3C/svg%3E">
+<link rel="alternate icon" type="image/png" href="/assets/icon.png">
 <link rel="apple-touch-icon" href="/assets/icon.png">
 <script id="theme-init">try{const s=localStorage.getItem('color-scheme')||localStorage.getItem('wirenet_theme');if(s==='light'||s==='dark'){document.querySelector('meta[name="color-scheme"]').content=s;document.documentElement.dataset.theme=s;}}catch(_){}</script>
 <title>WireNet — High-Performance WireGuard &amp; Game Proxy Gateway</title>
@@ -930,6 +931,9 @@ dialog.glass-dialog::backdrop {
 .main-col { min-width: 0; flex: 1; display: flex; flex-direction: column; }
 @media (max-width: 1240px) {
   .split-grid { grid-template-columns: 1fr; }
+  .topbar { padding: 8px 14px; gap: 8px; }
+  .topbar-left, .topbar-right { gap: 6px; }
+  .seg .seg-btn { padding: 4px 8px; font-size: 11px; }
 }
 @media (max-width: 1024px) {
   .sidebar {
@@ -963,7 +967,7 @@ dialog.glass-dialog::backdrop {
   .topbar { padding: 8px 10px; flex-wrap: wrap; }
   .topbar-left { width: 100%; justify-content: space-between; gap: 6px; }
   .topbar-right { width: 100%; justify-content: space-between; gap: 6px; }
-  .crumbs { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55vw; }
+  .nav-crumb { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55vw; }
   .seg .seg-btn { padding: 4px 7px; font-size: 11px; }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .kpi-card { padding: 12px; }
@@ -1090,7 +1094,7 @@ dialog.glass-dialog::backdrop {
   <div class="main-col">
     <header class="topbar">
       <div class="topbar-left">
-        <button type="button" class="btn btn-secondary btn-sm mobile-menu-btn" onclick="document.getElementById('sidebar').classList.toggle('open');document.getElementById('sidebarBackdrop').classList.toggle('open')">Menu</button>
+        <button type="button" class="btn btn-secondary btn-sm mobile-menu-btn" onclick="document.getElementById('sidebar').classList.toggle('open');document.getElementById('sidebarBackdrop').classList.toggle('open')" aria-label="Open navigation menu" title="Menu" style="padding:5px 8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="12" cy="19" r="2.2"/></svg></button>
         <button type="button" id="sidebarCompactBtn" class="btn btn-secondary btn-sm rail-toggle-btn" onclick="toggleSidebarCompact()" title="Toggle Navbar Icon View" aria-label="Toggle navbar icon view" aria-pressed="false"><span data-ico="panelLeft"></span></button>
         <div class="nav-crumb">
           <span id="navSectionLabel">Operations</span>
