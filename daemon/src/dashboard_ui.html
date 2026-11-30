@@ -475,7 +475,7 @@ body {
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: 8px;
 }
-@media (min-width: 961px) {
+@media (min-width: 1025px) {
   .app-shell {
     height: 100dvh;
     min-height: 0;
@@ -927,10 +927,11 @@ dialog.glass-dialog::backdrop {
 
 .mobile-menu-btn { display: none; }
 .sidebar-backdrop { display: none; }
+.main-col { min-width: 0; flex: 1; display: flex; flex-direction: column; }
 @media (max-width: 1240px) {
   .split-grid { grid-template-columns: 1fr; }
 }
-@media (max-width: 960px) {
+@media (max-width: 1024px) {
   .sidebar {
     position: fixed;
     inset-inline-start: 0;
@@ -945,6 +946,34 @@ dialog.glass-dialog::backdrop {
   }
   .mobile-menu-btn { display: inline-flex; }
   .rail-toggle-btn { display: none; }
+  .content { padding: 14px; }
+  .topbar { padding: 10px 14px; gap: 8px; }
+  .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .mc-grid { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+}
+@media (max-width: 640px) {
+  html, body, .app-shell, .main-col { max-width: 100%; overflow-x: hidden; }
+  .content { padding: 10px; }
+  .card { padding: 12px; margin-bottom: 12px; }
+  .card-head { flex-direction: column; align-items: stretch; gap: 8px; }
+  .row-actions { width: 100%; flex-wrap: wrap; gap: 6px; }
+  .row-actions .input, .row-actions .select, .row-actions select, .row-actions input {
+    flex: 1 1 135px; max-width: 100% !important; width: auto !important; min-width: 0;
+  }
+  .topbar { padding: 8px 10px; flex-wrap: wrap; }
+  .topbar-left { width: 100%; justify-content: space-between; gap: 6px; }
+  .topbar-right { width: 100%; justify-content: space-between; gap: 6px; }
+  .crumbs { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55vw; }
+  .seg .seg-btn { padding: 4px 7px; font-size: 11px; }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .kpi-card { padding: 12px; }
+  .kpi-val { font-size: 20px; }
+  .form-grid { grid-template-columns: 1fr !important; gap: 10px; }
+  .mc-grid, .mc-live-strip { grid-template-columns: 1fr !important; max-height: none; }
+  .mc-live-top { flex-direction: column; align-items: flex-start; }
+  .card.flows-fullscreen { inset: 6px; padding: 10px; }
+  .table-wrap { -webkit-overflow-scrolling: touch; max-width: 100%; }
+  .modal-card, dialog.glass-dialog { width: calc(100vw - 16px) !important; max-width: 100% !important; margin: 8px auto; }
 }
 
 @media (forced-colors: active) {
