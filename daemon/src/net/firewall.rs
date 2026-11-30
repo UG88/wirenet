@@ -751,8 +751,9 @@ impl FirewallEngine {
             "        {iface_filter}udp dport 0 counter name \"wirenet_gw_drop_invalid\" drop\n"
         ));
         if eff.drop_fragments {
+            // 0x3fff = MF (0x2000) | frag_offset (0x1fff): drops fragment #1 (MF=1, offset=0) AND trailing fragments before IP reassembly/conntrack.
             s.push_str(&format!(
-                "        {iface_filter}ip frag-off & 0x1fff != 0 counter name \"wirenet_gw_drop_invalid\" drop\n"
+                "        {iface_filter}ip frag-off & 0x3fff != 0 counter name \"wirenet_gw_drop_invalid\" drop\n"
             ));
         }
         // Drop Ping-of-Death / oversized ICMP & legacy ICMP control abuse
@@ -809,6 +810,16 @@ impl FirewallEngine {
                 "        {iface_filter}ip daddr . tcp dport @wirenet_mapped_tcp tcp flags & (fin|syn|rst|psh|ack|urg) == syn limit rate over {rate}/second burst {burst} packets counter name \"wirenet_gw_drop_tcp\" drop\n"
             ));
         }
+        if shield != ShieldProfile::Off && eff.http_rate_per_sec > 0 {
+            let hg_rate = eff.http_rate_per_sec.saturating_mul(6).max(120);
+            let hg_burst = hg_rate.saturating_mul(2);
+            s.push_str(&format!(
+                "        {iface_filter}tcp dport {{ 80, 443 }} tcp flags & (fin|syn|rst|psh|ack|urg) == syn limit rate over {hg_rate}/second burst {hg_burst} packets counter name \"wirenet_gw_drop_http\" drop\n"
+            ));
+            s.push_str(&format!(
+                "        {iface_filter}tcp dport {{ 22, {dash_port} }} tcp flags & (fin|syn|rst|psh|ack|urg) == syn limit rate over 120/second burst 240 packets counter name \"wirenet_gw_drop_ratelimit\" drop\n"
+            ));
+        }
         // Drop all unmapped non-ephemeral UDP floods (<32768, >60999, excluding wg_port & mapped UDP) before conntrack.
         if !mapped_udp.is_empty() {
             s.push_str(&format!(
@@ -837,6 +848,13 @@ impl FirewallEngine {
         ));
         s.push_str(&format!(
             "        {iface_filter}ip saddr @loyal_ipv4 accept\n"
+        ));
+        s.push_str(&format!(
+            "        {iface_filter}ip saddr @mesh_node_ipv4 accept\n"
+        ));
+        // Drop conntrack-invalid ACK/RST/sequence-spoof floods early.
+        s.push_str(&format!(
+            "        {iface_filter}ct state invalid counter name \"wirenet_gw_drop_invalid\" drop\n"
         ));
         // Count only NEW handshakes / unanswered UDP datagrams so normal established gameplay packets never false-trigger attack detection.
         if !mapped_tcp.is_empty() {
@@ -1752,7 +1770,7 @@ table inet wirenet_gateway {
 
         assert!(nft.contains("counter wirenet_gw_drop_custom {}"));
         assert!(
-            nft.contains("ip frag-off & 0x1fff != 0 counter name \"wirenet_gw_drop_invalid\" drop")
+            nft.contains("ip frag-off & 0x3fff != 0 counter name \"wirenet_gw_drop_invalid\" drop")
         );
         assert!(nft.contains("icmp type echo-request counter name \"wirenet_gw_drop_custom\" drop"));
         assert!(nft.contains("ip saddr 198.51.100.0/24 tcp dport 25565 accept"));

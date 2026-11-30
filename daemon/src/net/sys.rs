@@ -589,6 +589,9 @@ pub fn apply_kernel_tuning(cfg: &KernelTuningConfig) -> Result<KernelApplyReport
             "net.netfilter.nf_conntrack_tcp_timeout_syn_recv",
             "15".to_string(),
         ),
+        ("net.ipv4.ipfrag_time", "5".to_string()),
+        ("net.ipv4.conf.all.accept_redirects", "0".to_string()),
+        ("net.ipv4.conf.all.accept_source_route", "0".to_string()),
     ];
 
     for (key, val) in params {
