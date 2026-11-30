@@ -1536,7 +1536,7 @@ dialog.glass-dialog::backdrop {
               </div>
               <span id="loyalCountBadge" class="pill mono">Tracker Off</span>
             </div>
-            <div class="form-grid">
+            <div class="form-grid" onchange="loyalFormDirty=true" oninput="loyalFormDirty=true">
               <div class="field"><label>Enable Loyal Auto-Whitelist</label><select id="loyalEnabled" class="input"><option value="false">Disabled</option><option value="true">Enabled (Auto-Learn Players)</option></select></div>
               <div class="field"><label>Lockdown Gate Mode</label><select id="loyalLockMode" class="input"><option value="smart">Smart Real-Traffic Gate (Allow Clean Players, Drop Floods)</option><option value="strict">Strict Whitelist-Only (Trusted &amp; Connected Only)</option><option value="emergency">Emergency (Drop Every Non-Trusted Flow)</option></select></div>
               <div class="field"><label>Auto-Engage Lockdown On Massive Attack</label><select id="loyalAutoLock" class="input"><option value="false">Manual Control Only</option><option value="true">Enabled (Auto-Gate Floods)</option></select></div>
@@ -1545,8 +1545,9 @@ dialog.glass-dialog::backdrop {
               <div class="field"><label>Continuous Play Needed (s)</label><input id="loyalMinSecs" class="input mono" type="number" min="10" max="86400" value="3600"></div>
               <div class="field"><label>Saved Whitelist Window (s)</label><input id="loyalRetSecs" class="input mono" type="number" min="60" max="2592000" value="86400"></div>
               <div class="field"><label>Post-24h Offline Clear Grace (s)</label><input id="loyalGraceSecs" class="input mono" type="number" min="30" max="86400" value="600"></div>
-              <div class="field" style="display:flex; align-items:flex-end"><button class="btn" style="width:100%" onclick="saveLoyalConfig()">Save Auto-Whitelist Policy</button></div>
+              <div class="field" style="display:flex; align-items:flex-end"><button type="button" class="btn" style="width:100%" onclick="saveLoyalConfig()">Save Auto-Whitelist Policy</button></div>
             </div>
+            <div id="loyalSavedSummary" class="muted mono" style="margin-top:8px; font-size:11.5px"></div>
             <div style="display:flex; gap:8px; margin:12px 0; flex-wrap:wrap">
               <input id="loyalAddIp" class="input mono" style="width:270px;max-width:100%" placeholder="Trust IPv4 manually (203.0.113.9)">
               <button class="btn btn-secondary btn-sm" onclick="promoteLoyalIp()">Promote to Trusted Loyal IP</button>
@@ -4608,7 +4609,12 @@ function renderAttackAndLoyal(att, loyal, forceFormSync = false) {
       ? `LOCKDOWN ON | ${activeSet.size} Loyal IPs`
       : (cfg.enabled ? `Tracking ON | ${activeSet.size} Loyal (${clients.length} total)` : 'Tracker Off');
 
-    if (forceFormSync || document.activeElement.tagName === 'BODY') {
+    const sumEl = document.getElementById('loyalSavedSummary');
+    if (sumEl) {
+      sumEl.textContent = `Saved Policy: ${cfg.enabled ? 'ENABLED' : 'DISABLED'} · Mode: ${(cfg.lockdown_mode || 'smart').toUpperCase()} · Auto-Lock: ${cfg.auto_lockdown_on_attack ? `${cfg.auto_lockdown_trigger_pps ?? 300} drop/s` : 'Manual'} · Learn: ${fmtDur(cfg.min_continuous_secs ?? 3600)} · Saved: ${fmtDur(cfg.retention_secs ?? 86400)} · Offline Grace: ${fmtDur(cfg.post_expiry_offline_grace_secs ?? 600)}`;
+    }
+
+    if (forceFormSync || !loyalFormDirty) {
       document.getElementById('loyalEnabled').value = cfg.enabled ? 'true' : 'false';
       document.getElementById('loyalLockMode').value = cfg.lockdown_mode || 'smart';
       document.getElementById('loyalAutoLock').value = cfg.auto_lockdown_on_attack ? 'true' : 'false';
@@ -4660,6 +4666,8 @@ async function toggleLockdownGate() {
   if (d.detail) refreshSnapshot();
 }
 
+let loyalFormDirty = false;
+
 async function saveLoyalConfig() {
   const curLock = !!(latestSnap.loyal_whitelist && latestSnap.loyal_whitelist.config && latestSnap.loyal_whitelist.config.lockdown_active);
   const payload = {
@@ -4674,8 +4682,16 @@ async function saveLoyalConfig() {
     post_expiry_offline_grace_secs: parseInt(document.getElementById('loyalGraceSecs').value || '600', 10)
   };
   const r = await apiFetch('/api/firewall/loyal/config', { method: 'POST', body: JSON.stringify(payload) });
-  showToast(r.ok ? 'Saved Loyal Whitelist & Auto-Lockdown policy' : await errMsg(r), r.ok);
-  refreshSnapshot();
+  if (!r.ok) {
+    showToast(await errMsg(r), false);
+    return;
+  }
+  loyalFormDirty = false;
+  showToast('Saved Loyal Whitelist & Auto-Lockdown policy', true);
+  await refreshSnapshot();
+  if (latestSnap.attack_status || latestSnap.loyal_whitelist) {
+    renderAttackAndLoyal(latestSnap.attack_status, latestSnap.loyal_whitelist, true);
+  }
 }
 
 async function promoteLoyalIp(explicitIp = null) {

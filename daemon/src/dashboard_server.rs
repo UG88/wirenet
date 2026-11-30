@@ -5300,18 +5300,33 @@ async fn run_shield_monitor(app: AppState) {
         }
 
         let cfg = app.store.get_shield_custom();
-        if cfg.auto_ban_enabled && cfg.auto_ban_conns_threshold > 0 {
+        let shield_active = app.store.get_shield_mode() != crate::net::firewall::ShieldProfile::Off;
+        // Hard-flood safety net: even if soft auto-ban is off, unmistakably abusive single-IP floods
+        // (150+ SYN_RECV, 200+ UDP flows, or 300+ simultaneous conns) are auto-banned with full reason logs.
+        const HARD_SYN_FLOOD: u32 = 150;
+        const HARD_UDP_FLOOD: u32 = 200;
+        const HARD_CONN_FLOOD: u32 = 300;
+        if shield_active {
             let wl = app.store.get_whitelist_ips();
             let loyal_wl = app.store.active_loyal_ips();
             let mesh_ips =
                 crate::net::telemetry::read_wireguard_endpoint_ipv4s(DEFAULT_WG_IFACE, &[]);
-            let expires_at =
-                (cfg.auto_ban_ttl_secs > 0).then_some(now_ts + cfg.auto_ban_ttl_secs as i64);
+            let ttl_secs = if cfg.auto_ban_ttl_secs > 0 {
+                cfg.auto_ban_ttl_secs
+            } else {
+                600
+            };
+            let expires_at = Some(now_ts + ttl_secs as i64);
 
             for src in src_stats {
-                let trigger = src.total_conns >= cfg.auto_ban_conns_threshold
-                    || src.syn_recv_conns >= cfg.auto_ban_conns_threshold;
-                if !trigger {
+                let soft_trigger = cfg.auto_ban_enabled
+                    && cfg.auto_ban_conns_threshold > 0
+                    && (src.total_conns >= cfg.auto_ban_conns_threshold
+                        || src.syn_recv_conns >= cfg.auto_ban_conns_threshold);
+                let hard_trigger = src.syn_recv_conns >= HARD_SYN_FLOOD
+                    || src.udp_flows >= HARD_UDP_FLOOD
+                    || src.total_conns >= HARD_CONN_FLOOD;
+                if !soft_trigger && !hard_trigger {
                     continue;
                 }
                 if wl.iter().any(|w| w == &src.ip)
@@ -5321,9 +5336,24 @@ async fn run_shield_monitor(app: AppState) {
                 {
                     continue;
                 }
+                let ports_str = if src.ports.is_empty() {
+                    "none".to_string()
+                } else {
+                    src.ports
+                        .iter()
+                        .take(6)
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let kind = if hard_trigger {
+                    "Hard-Flood Auto-Ban"
+                } else {
+                    "Auto-Mitigation"
+                };
                 let reason = format!(
-                    "Auto-Mitigation ({} conns, {} SYN_RECV >= threshold {})",
-                    src.total_conns, src.syn_recv_conns, cfg.auto_ban_conns_threshold
+                    "{kind} (conns={}, SYN_RECV={}, UDP={}, bytes={}, ports=[{}])",
+                    src.total_conns, src.syn_recv_conns, src.udp_flows, src.total_bytes, ports_str
                 );
                 if app
                     .store
@@ -5343,10 +5373,7 @@ async fn run_shield_monitor(app: AppState) {
                         &app,
                         "SECURITY",
                         "AUTO-BAN",
-                        &format!(
-                            "Auto-banned {} (ttl={}s): {reason}",
-                            src.ip, cfg.auto_ban_ttl_secs
-                        ),
+                        &format!("Auto-banned {} (ttl={}s): {reason}", src.ip, ttl_secs),
                     )
                     .await;
                 }
