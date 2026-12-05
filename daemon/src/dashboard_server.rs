@@ -1685,7 +1685,7 @@ fn render_nginx_dash_config(
     let cf_hdr = if cloudflare_proxy {
         "        proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;\n"
     } else {
-        ""
+        "        proxy_set_header CF-Connecting-IP \"\";\n"
     };
     let tls_block = if tls_mode == "origin_selfsigned" {
         if let Some((crt, key)) = cert_paths {
@@ -4699,10 +4699,10 @@ async fn run_rcon_console(
     rcon_cmd: &str,
     start: Instant,
 ) -> ApiResult<Json<CommandOutput>> {
-    let host = host.unwrap_or("127.0.0.1");
+    let host = validate_allowed_target_host(app, host.unwrap_or("127.0.0.1"))?;
     let port = port.unwrap_or(25575);
     let pass = password.unwrap_or("");
-    match crate::protocol::minecraft::exec_rcon(host, port, pass, rcon_cmd, Duration::from_secs(4))
+    match crate::protocol::minecraft::exec_rcon(&host, port, pass, rcon_cmd, Duration::from_secs(4))
         .await
     {
         Ok(output) => {
@@ -4907,31 +4907,38 @@ async fn cached_mc_probe(
     st
 }
 
+fn validate_allowed_target_host(app: &AppState, raw_host: &str) -> ApiResult<String> {
+    let host = validate_probe_host(raw_host)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    if is_loopback || list_wan_ipv4s(None).iter().any(|ip| ip == &host) {
+        return Ok(host);
+    }
+    if let Ok(st) = app.store.state() {
+        if st.nodes.iter().any(|n| n.tunnel_ip == host)
+            || st.mappings.iter().any(|m| m.public_ip == host)
+        {
+            return Ok(host);
+        }
+    }
+    Err(ApiError(
+        StatusCode::BAD_REQUEST,
+        "target host must be loopback, a gateway IP, or a configured node/mapping IP".into(),
+    ))
+}
+
 async fn minecraft_status_handler(
     headers: HeaderMap,
     State(app): State<AppState>,
     Query(query): Query<McStatusQuery>,
 ) -> ApiResult<Json<crate::protocol::minecraft::MinecraftStatus>> {
     authorize_request(&headers, &app, false).await?;
-    let mut host = validate_probe_host(query.host.as_deref().unwrap_or("127.0.0.1"))
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut host =
+        validate_allowed_target_host(&app, query.host.as_deref().unwrap_or("127.0.0.1"))?;
     let mut port = query.port.unwrap_or(25565);
     let mut proto = query.proto;
-    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
-    let mut allowed_target = is_loopback || list_wan_ipv4s(None).iter().any(|ip| ip == &host);
     // Resolve local Gateway public mapping probes to the active node tunnel IP (Linux OUTPUT bypasses prerouting DNAT).
     if let Ok(st) = app.store.state() {
-        if st
-            .nodes
-            .iter()
-            .any(|n| n.tunnel_ip == host)
-            || st
-                .mappings
-                .iter()
-                .any(|m| m.public_ip == host)
-        {
-            allowed_target = true;
-        }
         if let Some(m) = st
             .mappings
             .iter()
@@ -4957,12 +4964,6 @@ async fn minecraft_status_handler(
                 }
             }
         }
-    }
-    if !allowed_target {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "probe host must be loopback, a gateway IP, or a configured node/mapping IP".into(),
-        ));
     }
     Ok(Json(
         cached_mc_probe(&app, &host, port, proto.as_deref()).await,
@@ -6705,5 +6706,35 @@ mod tests {
         );
         assert!(resolve_console_command("wirenet ping --help").is_err());
         assert!(resolve_console_command("wirenet ping 127.0.0.1 25565").is_ok());
+    }
+
+    #[test]
+    fn render_nginx_dash_config_clears_cf_header_when_disabled() {
+        let cfg = render_nginx_dash_config(
+            &["net.example.com".to_string()],
+            8080,
+            "http",
+            None,
+            false,
+        );
+        assert!(cfg.contains("proxy_set_header CF-Connecting-IP \"\";"));
+    }
+
+    #[test]
+    fn validate_allowed_target_host_blocks_arbitrary_ssrf() {
+        let dir = std::env::temp_dir().join(format!("wirenet_rcon_ssrf_{}", random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("state.db")).unwrap();
+        let app = create_app_state(
+            store,
+            dir.join("state.db"),
+            dir.join("wg0.conf"),
+            "tok".into(),
+            None,
+        );
+        assert!(validate_allowed_target_host(&app, "127.0.0.1").is_ok());
+        assert!(validate_allowed_target_host(&app, "169.254.169.254").is_err());
+        assert!(validate_allowed_target_host(&app, "198.51.100.250").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
