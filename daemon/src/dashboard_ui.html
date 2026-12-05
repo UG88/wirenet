@@ -173,13 +173,14 @@ body {
   background-image:
     radial-gradient(ellipse 65% 42% at 18% -8%, var(--ambient-a), transparent 72%),
     radial-gradient(ellipse 52% 40% at 88% 8%, var(--ambient-b), transparent 70%);
-  background-attachment: fixed;
+  background-repeat: no-repeat;
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 13.5px;
   line-height: 1.48;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
+  overflow-x: clip;
 }
 ::selection { background: rgba(243, 128, 32, 0.25); color: var(--accent); }
 
@@ -205,12 +206,20 @@ body {
   100% { transform: scale(2.15); opacity: 0; }
 }
 @keyframes fade-in-up {
-  from { opacity: 0; translate: 0 10px; }
-  to { opacity: 1; translate: 0 0; }
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes tab-enter {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(12px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
 }
 @keyframes bar-shimmer {
-  0% { background-position: -200% 0; }
-  100% { background-position: 200% 0; }
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(220%); }
 }
 @keyframes spin-slow {
   to { transform: rotate(360deg); }
@@ -231,6 +240,7 @@ body {
   border-radius: 9999px;
   background: currentColor;
   opacity: 0;
+  will-change: transform, opacity;
 }
 .radar-core {
   position: relative;
@@ -245,15 +255,30 @@ body {
     animation: radar-ring 2s cubic-bezier(0, 0, 0.2, 1) infinite;
   }
   body:not([data-live-paused="true"]) .pulse-live {
+    will-change: transform, opacity;
     animation: pulse-subtle 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
   }
-  body:not([data-live-paused="true"]) .meter-fill,
-  body:not([data-live-paused="true"]) .node-bar-fill {
-    background-size: 200% 100%;
-    animation: bar-shimmer 2.8s linear infinite;
+  body:not([data-live-paused="true"]) .meter-fill::after,
+  body:not([data-live-paused="true"]) .node-bar-fill::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 45%;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.35), transparent);
+    will-change: transform;
+    animation: bar-shimmer 2.4s linear infinite;
   }
   .spin-wait {
+    will-change: transform;
     animation: spin-slow 1.6s linear infinite;
+  }
+  section[id^="tab-"]:not(.hidden) {
+    animation: tab-enter 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  #globalToast.ok,
+  #globalToast.err,
+  #globalToast.warn {
+    animation: toast-in 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
   }
   .stagger-grid > .card,
   .split-grid > .card {
@@ -271,6 +296,14 @@ body {
     .stagger-grid > .card:nth-child(2), .split-grid > .card:nth-child(2) { animation-delay: 50ms; }
     .stagger-grid > .card:nth-child(3) { animation-delay: 100ms; }
     .stagger-grid > .card:nth-child(4) { animation-delay: 150ms; }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
@@ -678,18 +711,29 @@ body {
 .kpi-sub { font-size: 11.5px; color: var(--text-muted); font-family: var(--font-mono); margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
 .meter-track { height: 5px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); overflow: hidden; margin-top: 8px; }
 .meter-fill {
+  position: relative;
+  overflow: hidden;
   height: 100%;
+  width: 100%;
   background: linear-gradient(90deg, #10B981, #34D399, #10B981);
-  width: 0%;
-  transition: width 0.35s ease;
+  transform-origin: left center;
+  transform: scaleX(var(--fill, 0));
+  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
   border-radius: 999px;
+  will-change: transform;
 }
 .node-bar-track { height: 4px; border-radius: 999px; background: var(--surface-2); overflow: hidden; margin-top: 8px; }
 .node-bar-fill {
+  position: relative;
+  overflow: hidden;
   height: 100%;
+  width: 100%;
   background: linear-gradient(90deg, var(--brand-orange), var(--brand-amber), var(--ok-dot));
   border-radius: 999px;
-  transition: width 0.35s ease;
+  transform-origin: left center;
+  transform: scaleX(var(--fill, 0));
+  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
 }
 
 /* Live Minecraft Strip & Insights */
@@ -876,7 +920,7 @@ tr:hover td { background: var(--surface-hover); }
 .toast.err { display: flex; background: var(--err-bg); color: var(--err); border-color: var(--err-border); }
 .toast.warn { display: flex; background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
 #globalToast {
-  position: fixed; right: 20px; bottom: 20px; z-index: 70;
+  position: fixed; right: 20px; bottom: 20px; z-index: 1000;
   max-width: 480px; margin: 0;
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
@@ -891,10 +935,21 @@ dialog.glass-dialog {
   max-height: 90dvh;
   margin: auto;
   overflow: hidden;
+  opacity: 0;
+  transform: translateY(8px) scale(0.98);
+  transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), display 0.18s allow-discrete, overlay 0.18s allow-discrete;
 }
 dialog.glass-dialog[open] {
   display: flex;
   flex-direction: column;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+@starting-style {
+  dialog.glass-dialog[open] {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
 }
 dialog.glass-dialog:modal {
   overscroll-behavior: contain;
@@ -905,6 +960,16 @@ dialog.glass-dialog::backdrop {
   backdrop-filter: blur(6px);
   overflow: hidden;
   overscroll-behavior: contain;
+  opacity: 0;
+  transition: opacity 0.18s ease, display 0.18s allow-discrete, overlay 0.18s allow-discrete;
+}
+dialog.glass-dialog[open]::backdrop {
+  opacity: 1;
+}
+@starting-style {
+  dialog.glass-dialog[open]::backdrop {
+    opacity: 0;
+  }
 }
 .dialog-head {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -941,12 +1006,18 @@ dialog.glass-dialog::backdrop {
     inset-inline-start: 0;
     translate: -105% 0;
     z-index: 50;
-    transition: translate 0.22s ease;
+    will-change: transform, translate;
+    transition: translate 0.22s cubic-bezier(0.22, 1, 0.36, 1);
   }
   .sidebar.open { translate: 0 0; }
-  .sidebar-backdrop.open {
+  .sidebar-backdrop {
     display: block; position: fixed; inset: 0; z-index: 45;
     background: rgba(0, 0, 0, 0.52);
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transition: opacity 0.22s ease, visibility 0.22s ease;
+  }
+  .sidebar-backdrop.open {
+    opacity: 1; visibility: visible; pointer-events: auto;
   }
   .mobile-menu-btn { display: inline-flex; }
   .rail-toggle-btn { display: none; }
@@ -956,7 +1027,7 @@ dialog.glass-dialog::backdrop {
   .mc-grid { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
 }
 @media (max-width: 640px) {
-  html, body, .app-shell, .main-col { max-width: 100%; overflow-x: hidden; }
+  html, body, .app-shell, .main-col { max-width: 100%; overflow-x: hidden; overflow-x: clip; }
   .content { padding: 10px; }
   .card { padding: 12px; margin-bottom: 12px; }
   .card-head { flex-direction: column; align-items: stretch; gap: 8px; }
@@ -2222,6 +2293,17 @@ function esc(v) {
   return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
+function escJs(v) {
+  return esc(String(v ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029'));
+}
+
 function setHtmlIfChanged(elOrId, html) {
   const el = typeof elOrId === 'string' ? document.getElementById(elOrId) : elOrId;
   if (!el) return false;
@@ -2972,7 +3054,7 @@ function renderTelemetry(t, gwHost, state) {
   }
 
   updatePlayersKpiHeader((t.active_players || []).length);
-  document.getElementById('ovLoadBar').style.width = `${Math.max(8, Math.min(100, t.interface.load_percentage || 0))}%`;
+  document.getElementById('ovLoadBar').style.setProperty('--fill', (Math.max(8, Math.min(100, t.interface.load_percentage || 0)) / 100).toFixed(3));
   const nodes = (state && state.nodes) || [];
   const hbs = (state && state.node_heartbeats) || [];
   const maps = (state && state.mappings) || [];
@@ -3088,7 +3170,7 @@ function renderPlayersTable() {
           : (wlSet.has(p.client_ip) ? '<span class="pill ok" style="font-size:10px">ALLOW</span>' : ''));
       const stCls = (p.state || '').toUpperCase() === 'ESTABLISHED' || (p.state || '').toUpperCase() === 'ACTIVE' ? 'ok' : 'warn';
       const allowBtn = (!wlSet.has(p.client_ip) && !banSet.has(p.client_ip))
-        ? `<button type="button" class="btn btn-secondary btn-sm" onclick="allowFlowIp('${esc(p.client_ip)}')">Allow</button>`
+        ? `<button type="button" class="btn btn-secondary btn-sm" onclick="allowFlowIp('${escJs(p.client_ip)}')">Allow</button>`
         : '';
       return `
       <tr>
@@ -3099,8 +3181,8 @@ function renderPlayersTable() {
         <td class="mono"><div>${fmtBytes(p.bytes)}</div><div class="muted" style="font-size:11px">${esc(fmtRate(rateBps))}</div></td>
         <td class="row-actions">
           ${allowBtn}
-          <button type="button" class="btn btn-danger btn-sm" onclick="dropFlow('${esc(p.client_ip)}',${Number(p.client_port)},'${esc(p.protocol)}','${esc(ep)}')">Drop</button>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="quickBan('${esc(p.client_ip)}')">Ban</button>
+          <button type="button" class="btn btn-danger btn-sm" onclick="dropFlow('${escJs(p.client_ip)}',${Number(p.client_port)},'${escJs(p.protocol)}','${escJs(ep)}')">Drop</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="quickBan('${escJs(p.client_ip)}')">Ban</button>
         </td>
       </tr>`;
     }).join('');
@@ -3190,9 +3272,9 @@ function renderSourceStatsTable(sources, state) {
       <td class="mono" style="font-size:12px">${esc((s.ports || []).join(', '))}</td>
       <td>${badge}</td>
       <td class="row-actions">
-        <button type="button" class="btn btn-danger btn-sm" onclick="dropIpFlows('${esc(s.ip)}',${Number(s.total_conns)})">Drop All</button>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="quickBan('${esc(s.ip)}')">Ban</button>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="whitelistAddIp('${esc(s.ip)}')">Allow</button>
+        <button type="button" class="btn btn-danger btn-sm" onclick="dropIpFlows('${escJs(s.ip)}',${Number(s.total_conns)})">Drop All</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="quickBan('${escJs(s.ip)}')">Ban</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="whitelistAddIp('${escJs(s.ip)}')">Allow</button>
       </td>
     </tr>`;
   }).join('');
@@ -3241,7 +3323,7 @@ function renderStateTables(state) {
         const cpuBar = m ? Math.max(10, Math.min(100, Number(m.cpu_percent || 0))) : 0;
         const stDot = online ? '<span class="radar-wrap"><span class="radar-ring"></span><span class="radar-core"></span></span>' : '<span class="pill-dot"></span>';
         return `<tr>
-          <td><a href="#" style="color:var(--text);font-weight:600;text-decoration:none" onclick="event.preventDefault();switchTab('nodes');inspectNode('${esc(n.id)}')">${esc(n.name)}</a><div class="muted mono" style="font-size:11px">${esc(n.id)} (${esc(n.tunnel_ip)})</div>${m ? `<div class="node-bar-track"><div class="node-bar-fill" style="width:${cpuBar.toFixed(0)}%"></div></div>` : ''}</td>
+          <td><a href="#" style="color:var(--text);font-weight:600;text-decoration:none" onclick="event.preventDefault();switchTab('nodes');inspectNode('${escJs(n.id)}')">${esc(n.name)}</a><div class="muted mono" style="font-size:11px">${esc(n.id)} (${esc(n.tunnel_ip)})</div>${m ? `<div class="node-bar-track"><div class="node-bar-fill" style="--fill:${(cpuBar / 100).toFixed(3)}"></div></div>` : ''}</td>
           <td><span class="pill ${stCls}">${stDot}${stLabel}</span></td>
           <td class="mono" style="font-size:12px;line-height:1.35">${m ? `<div>${Number(m.cpu_percent || 0).toFixed(1)}% CPU</div><div class="muted" style="font-size:11px">${m.mem_used_mb}/${m.mem_total_mb}M</div>` : '<span class="muted">No telemetry</span>'}</td>
           <td class="mono" style="font-size:12px;white-space:nowrap">${esc(hs)}${rtt ? `<div class="muted" style="font-size:11px;color:var(--ok)">${esc(rtt)}</div>` : ''}</td>
@@ -3350,10 +3432,10 @@ function renderStateTables(state) {
           <td class="mono" style="font-size:12px">${esc(hs)}</td>
           <td class="mono" style="font-size:12px">${srvCount} srv / ${mapCount} map<div class="muted" style="font-size:11px">${portsCount} Docker port(s)</div></td>
           <td class="row-actions">
-            <button type="button" class="btn btn-sm" onclick="inspectNode('${esc(n.id)}')">Manage</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="openNodeModal('${esc(n.id)}')">Edit</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleNodeStatusQuick('${esc(n.id)}','${nextSt}')">${nextLbl}</button>
-            <button type="button" class="btn btn-danger btn-sm" onclick="confirmDeleteNode('${esc(n.id)}')">Remove</button>
+            <button type="button" class="btn btn-sm" onclick="inspectNode('${escJs(n.id)}')">Manage</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openNodeModal('${escJs(n.id)}')">Edit</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleNodeStatusQuick('${escJs(n.id)}','${nextSt}')">${nextLbl}</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="confirmDeleteNode('${escJs(n.id)}')">Remove</button>
           </td>
         </tr>`;
       }).join('');
@@ -3417,9 +3499,9 @@ function renderStateTables(state) {
           <td><span class="pill accent mono">${esc(m.protocol.toUpperCase())}</span></td>
           <td><div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center"><span class="pill ${m.enabled ? 'ok' : 'err'}">${m.enabled ? 'ACTIVE' : 'DISABLED'}</span>${rtPill}</div></td>
           <td class="row-actions">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="openMappingModal('${esc(m.id)}')">Edit</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleMapping('${esc(m.id)}',${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>
-            <button type="button" class="btn btn-danger btn-sm" onclick="deleteMapping('${esc(m.id)}')">Delete</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openMappingModal('${escJs(m.id)}')">Edit</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleMapping('${escJs(m.id)}',${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="deleteMapping('${escJs(m.id)}')">Delete</button>
           </td>
         </tr>`;
       }).join('');
@@ -3450,8 +3532,8 @@ function renderStateTables(state) {
           <td><div class="mono">${esc(oUser)}${p && p.owner_name ? ` <span class="muted">(${esc(p.owner_name)})</span>` : ''}</div><div class="muted cell-wrap" style="font-size:11px">${esc(oEmail || 'No owner email')}</div></td>
           <td><div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center"><span class="pill ${s.state === 'suspended' ? 'warn' : 'ok'}">${esc((s.state || 'active').toUpperCase())}</span>${srvRt}</div></td>
           <td class="row-actions">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="openServerModal('${esc(s.id)}')">Edit</button>
-            <button type="button" class="btn btn-danger btn-sm" onclick="deleteServer('${esc(s.id)}')">Delete</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openServerModal('${escJs(s.id)}')">Edit</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="deleteServer('${escJs(s.id)}')">Delete</button>
           </td>
         </tr>`;
       }).join('');
@@ -3485,7 +3567,7 @@ function renderStateTables(state) {
           <td>${esc(b.reason)}</td>
           <td class="mono">${esc(b.mapping_id || 'All Mappings')}</td>
           <td class="mono" style="font-size:12px">${b.expires_at ? new Date(b.expires_at * 1000).toLocaleString() : 'Permanent'}</td>
-          <td><button type="button" class="btn btn-danger btn-sm" onclick="deleteBan(${Number(b.id)},'${esc(b.ip)}')">Revoke</button></td>
+          <td><button type="button" class="btn btn-danger btn-sm" onclick="deleteBan(${Number(b.id)},'${escJs(b.ip)}')">Revoke</button></td>
         </tr>`).join('');
     setHtmlIfChanged(bb, bbHtml);
 
@@ -3515,8 +3597,8 @@ function renderStateTables(state) {
             <td style="font-size:12px">${esc(r.comment || '-')}</td>
             <td><span class="pill ${r.enabled ? 'ok' : 'err'}">${r.enabled ? 'ACTIVE' : 'OFF'}</span></td>
             <td class="row-actions">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="toggleFirewallRule('${esc(r.id)}',${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
-              <button type="button" class="btn btn-danger btn-sm" onclick="deleteFirewallRule('${esc(r.id)}')">Delete</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="toggleFirewallRule('${escJs(r.id)}',${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
+              <button type="button" class="btn btn-danger btn-sm" onclick="deleteFirewallRule('${escJs(r.id)}')">Delete</button>
             </td>
           </tr>`;
         }).join('');
@@ -3818,7 +3900,7 @@ function openNodeModal(editId = null) {
       </select></div>` : ''}
     </div>`,
     `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-     <button class="btn" onclick="saveNodeModal('${esc(existing ? existing.id : '')}')">${existing ? 'Update Node' : 'Enroll & Apply'}</button>`
+     <button class="btn" onclick="saveNodeModal('${escJs(existing ? existing.id : '')}')">${existing ? 'Update Node' : 'Enroll & Apply'}</button>`
   );
 }
 
@@ -3912,7 +3994,7 @@ function openServerModal(editId = null) {
       </select></div>` : ''}
     </div>`,
     `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-     <button class="btn" onclick="saveServerModal('${esc(existing ? existing.id : '')}')">${existing ? 'Update Server' : 'Register Server'}</button>`
+     <button class="btn" onclick="saveServerModal('${escJs(existing ? existing.id : '')}')">${existing ? 'Update Server' : 'Register Server'}</button>`
   );
 }
 
@@ -4085,8 +4167,8 @@ function renderDiscoveredPorts() {
             <div style="display:flex; align-items:center; gap:6px; margin:2px 0">
               <span class="mono" style="font-size:12px">${esc(m.public_ip)}:${Number(m.public_port)}</span>
               <span class="pill ${m.enabled ? 'ok' : 'err'}" style="font-size:10px; padding:1px 6px">${m.enabled ? 'ACTIVE' : 'OFF'}</span>
-              <button class="btn btn-secondary btn-sm" style="padding:1px 6px; font-size:11px" onclick="toggleMapping('${esc(m.id)}',${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>
-              <button class="btn btn-danger btn-sm" style="padding:1px 6px; font-size:11px" onclick="deleteMapping('${esc(m.id)}')">Del</button>
+              <button class="btn btn-secondary btn-sm" style="padding:1px 6px; font-size:11px" onclick="toggleMapping('${escJs(m.id)}',${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>
+              <button class="btn btn-danger btn-sm" style="padding:1px 6px; font-size:11px" onclick="deleteMapping('${escJs(m.id)}')">Del</button>
             </div>`).join('');
 
       const rowIdx = nextPayloads.length;
@@ -4105,7 +4187,7 @@ function renderDiscoveredPorts() {
         }
       });
       const editSrvBtn = det.managed
-        ? `<button class="btn btn-secondary btn-sm" onclick="openServerModal('${esc(det.managed.id)}')">Edit Server</button>`
+        ? `<button class="btn btn-secondary btn-sm" onclick="openServerModal('${escJs(det.managed.id)}')">Edit Server</button>`
         : '';
 
       rows.push(`
@@ -4235,7 +4317,7 @@ function openMappingModal(editId = null, prefill = null) {
       <div id="mm_suggestHint" class="card-desc" style="grid-column:span 2; margin-top:2px"></div>
     </div>`,
     `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-     <button class="btn" onclick="saveMappingModal('${esc(existing ? existing.id : '')}')">${existing ? 'Update & Apply' : 'Reserve & Apply'}</button>`
+     <button class="btn" onclick="saveMappingModal('${escJs(existing ? existing.id : '')}')">${existing ? 'Update & Apply' : 'Reserve & Apply'}</button>`
   );
   if (!existing) refreshSuggestedPort(false);
 }
@@ -4406,7 +4488,7 @@ function quickBan(ip) {
        <div class="field"><label>Expiry Seconds (Empty = Permanent)</label><input id="qb_exp" class="input mono" type="number" min="1" placeholder="e.g. 3600"></div>
      </div>`,
     `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-     <button class="btn btn-danger" onclick="executeQuickBan('${esc(ip)}')">Ban IP Now</button>`
+     <button class="btn btn-danger" onclick="executeQuickBan('${escJs(ip)}')">Ban IP Now</button>`
   );
 }
 
@@ -4719,8 +4801,8 @@ function renderAttackAndLoyal(att, loyal, forceFormSync = false) {
             <td class="mono">${off < 15 ? '<span style="color:var(--ok)">Online now</span>' : `${fmtDur(off)} offline`}</td>
             <td class="mono">${c.last_port ? `${Number(c.last_port)}/${esc(c.last_protocol || 'TCP')}` : 'Manual'}</td>
             <td class="row-actions">
-              ${isWl ? '' : `<button type="button" class="btn btn-secondary btn-sm" onclick="promoteLoyalIp('${esc(c.ip)}')">Trust Now</button>`}
-              <button type="button" class="btn btn-danger btn-sm" onclick="removeLoyalIp('${esc(c.ip)}')">Clear</button>
+              ${isWl ? '' : `<button type="button" class="btn btn-secondary btn-sm" onclick="promoteLoyalIp('${escJs(c.ip)}')">Trust Now</button>`}
+              <button type="button" class="btn btn-danger btn-sm" onclick="removeLoyalIp('${escJs(c.ip)}')">Clear</button>
             </td>
           </tr>`;
         }).join('');
@@ -5116,7 +5198,7 @@ function renderMcLiveStrip(probes) {
            ${secondaries.map(sp => {
              const sOn = sp.status && sp.status.online;
              const sAddr = `${sp.public_ip}:${Number(sp.public_port)}`;
-             return `<button type="button" class="pill ${sOn ? 'ok' : 'accent'} mono mc-chip-action" style="font-size:10.5px;padding:1px 7px;cursor:pointer" onclick="selectOverviewServer('mapping:${esc(sp.mapping_id)}')">${esc(sAddr)}/${esc(String(sp.protocol).toUpperCase())}</button>`;
+             return `<button type="button" class="pill ${sOn ? 'ok' : 'accent'} mono mc-chip-action" style="font-size:10.5px;padding:1px 7px;cursor:pointer" onclick="selectOverviewServer('mapping:${escJs(sp.mapping_id)}')">${esc(sAddr)}/${esc(String(sp.protocol).toUpperCase())}</button>`;
            }).join('')}
          </div>`
       : '';
@@ -5124,7 +5206,7 @@ function renderMcLiveStrip(probes) {
       <div class="mc-live-top">
         <div style="min-width:0;flex:1">
           <div style="font-weight:700;font-size:12.5px;display:flex;align-items:center;flex-wrap:wrap;gap:5px">
-            <button type="button" class="mc-chip-btn" aria-pressed="${selected ? 'true' : 'false'}" onclick="selectOverviewServer('server:${esc(serverId)}')">${esc(title)}</button>
+            <button type="button" class="mc-chip-btn" aria-pressed="${selected ? 'true' : 'false'}" onclick="selectOverviewServer('server:${escJs(serverId)}')">${esc(title)}</button>
             <span class="muted mono" style="font-size:10.5px">(${esc(primary.node_id)})</span>
             ${edBadge}
           </div>
@@ -5135,7 +5217,7 @@ function renderMcLiveStrip(probes) {
         </div>
         <div class="row-actions" style="flex-shrink:0">
           <span class="pill ${st.online ? 'ok' : 'err'}" style="font-size:10.5px">${dotHtml} ${st.online ? `${Number(st.online_players || 0)}/${Number(st.max_players || 0)} &bull; ${Number(st.latency_ms || 0)}ms` : 'OFFLINE'}</span>
-          <button type="button" class="btn btn-secondary btn-sm mc-chip-action" style="padding:2px 8px;font-size:11px" onclick="copyRawValue('${esc(addr)}','Copied ${esc(addr)}',this)">Copy IP</button>
+          <button type="button" class="btn btn-secondary btn-sm mc-chip-action" style="padding:2px 8px;font-size:11px" onclick="copyRawValue('${escJs(addr)}','Copied ${escJs(addr)}',this)">Copy IP</button>
         </div>
       </div>
       <div class="mc-motd-inline">${motdHtml}</div>
@@ -5297,7 +5379,7 @@ function renderMinecraftGrid(probes, preserveInputs = false) {
         <input id="rp_${esc(p.mapping_id)}" class="input mono" style="width:74px" type="number" value="25575">
         <input id="rw_${esc(p.mapping_id)}" class="input mono" style="width:105px" type="password" placeholder="Password">
         <input id="rc_${esc(p.mapping_id)}" class="input mono" style="flex:1;min-width:110px" placeholder="list">
-        <button type="button" class="btn btn-sm" onclick="sendRcon('${esc(p.mapping_id)}')">RCON</button>
+        <button type="button" class="btn btn-sm" onclick="sendRcon('${escJs(p.mapping_id)}')">RCON</button>
       </div>
       <div id="ro_${esc(p.mapping_id)}" class="terminal-box hidden" style="margin-top:8px;max-height:110px"></div>
     </div>`;
@@ -5610,7 +5692,7 @@ function renderSessionsTable() {
         <td style="font-size:12px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.user_agent)}</td>
         <td class="mono" style="font-size:12px">${new Date(s.created_at*1000).toLocaleString()}</td>
         <td class="mono" style="font-size:12px">${new Date(s.expires_at*1000).toLocaleString()}</td>
-        <td><button type="button" class="btn btn-danger btn-sm" onclick="revokeSession('${esc(s.token_prefix)}')">Revoke</button></td>
+        <td><button type="button" class="btn btn-danger btn-sm" onclick="revokeSession('${escJs(s.token_prefix)}')">Revoke</button></td>
       </tr>`).join('');
 }
 
