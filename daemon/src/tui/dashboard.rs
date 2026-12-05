@@ -55,7 +55,7 @@ impl TuiDashboard {
         let mut frame_idx: usize = 0;
         let mut last_collect = Instant::now() - TICK_RATE;
         let mut force_refresh = true;
-        let mut cached_data: Option<(String, crate::net::telemetry::TelemetrySnapshot)> = None;
+        let mut cached_data = None;
 
         loop {
             let mut needs_redraw = false;
