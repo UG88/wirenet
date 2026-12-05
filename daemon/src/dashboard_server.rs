@@ -102,6 +102,7 @@ impl Default for DashboardDomainPolicy {
 struct LoginAttemptBucket {
     failures: u32,
     locked_until: Option<Instant>,
+    last_attempt: Option<Instant>,
 }
 
 struct SlowHostCache {
@@ -679,9 +680,13 @@ fn current_domain_policy(app: &AppState) -> DashboardDomainPolicy {
         .unwrap_or_default()
 }
 
-fn extract_host_only(headers: &HeaderMap) -> String {
-    let raw = headers
-        .get("x-forwarded-host")
+fn extract_host_only(headers: &HeaderMap, behind_tls_proxy: bool) -> String {
+    let forwarded_host = if behind_tls_proxy {
+        headers.get("x-forwarded-host")
+    } else {
+        None
+    };
+    let raw = forwarded_host
         .or_else(|| headers.get(header::HOST))
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
@@ -822,7 +827,7 @@ async fn host_and_security_middleware(
         }
     }
 
-    let host = extract_host_only(req.headers());
+    let host = extract_host_only(req.headers(), policy.behind_tls_proxy);
     let is_https = is_https_request(req.headers(), &policy);
     let is_sse = req.uri().path() == "/api/stream";
     let is_asset = req.uri().path().starts_with("/assets/") || req.uri().path() == "/favicon.ico";
@@ -1020,18 +1025,6 @@ async fn health() -> &'static str {
     "ok"
 }
 
-fn client_ip_from_headers_and_req(headers: &HeaderMap, req_ip: Option<IpAddr>) -> IpAddr {
-    if let Some(ip) = req_ip {
-        return ip;
-    }
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
-}
-
 fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     for pair in raw.split(';') {
@@ -1156,15 +1149,17 @@ async fn auth_login_handler(
     State(app): State<AppState>,
     Json(input): Json<LoginInput>,
 ) -> Response {
-    let remote_ip = client_ip_from_headers_and_req(&headers, connect.map(|c| c.0.ip()));
+    let policy = current_domain_policy(&app);
+    let remote_ip = resolved_client_ip(&headers, connect.map(|c| c.0.ip()), policy.behind_tls_proxy)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let (stored_opt, _has_password, password_login_enabled, allow_token_web_login) =
         auth_policy(&app);
 
     {
         let mut lim = app.login_limiter.lock().await;
-        if let Some(bucket) = lim.get(&remote_ip) {
+        let now = Instant::now();
+        if let Some(bucket) = lim.get_mut(&remote_ip) {
             if let Some(until) = bucket.locked_until {
-                let now = Instant::now();
                 if until > now {
                     let wait = until.duration_since(now).as_secs().max(1);
                     return (
@@ -1176,9 +1171,15 @@ async fn auth_login_handler(
                     )
                         .into_response();
                 }
+                bucket.locked_until = None;
+                bucket.failures = 0;
             }
         }
-        lim.retain(|_, b| b.failures > 0 || b.locked_until.is_some());
+        lim.retain(|_, b| {
+            b.locked_until.is_some_and(|u| u > now)
+                || b.last_attempt
+                    .is_some_and(|t| now.duration_since(t) < Duration::from_secs(900))
+        });
     }
 
     let mut authed_user: Option<String> = None;
@@ -1228,11 +1229,16 @@ async fn auth_login_handler(
         let mut wait_secs = 0u64;
         {
             let mut lim = app.login_limiter.lock().await;
+            let now = Instant::now();
+            if lim.len() >= 10_000 && !lim.contains_key(&remote_ip) {
+                lim.retain(|_, b| b.locked_until.is_some_and(|u| u > now));
+            }
             let bucket = lim.entry(remote_ip).or_default();
+            bucket.last_attempt = Some(now);
             bucket.failures = bucket.failures.saturating_add(1);
             if bucket.failures >= 5 {
                 wait_secs = if bucket.failures >= 10 { 300 } else { 60 };
-                bucket.locked_until = Some(Instant::now() + Duration::from_secs(wait_secs));
+                bucket.locked_until = Some(now + Duration::from_secs(wait_secs));
             }
         }
         log_event(
@@ -3092,6 +3098,27 @@ async fn node_command_handler(
     Ok(Json(serde_json::json!({ "ok": ok, "output": output })))
 }
 
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn validate_probe_host(host: &str) -> Result<String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 || trimmed.starts_with('-') {
+        bail!("invalid host");
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Ok(trimmed.to_string());
+    }
+    bail!("invalid host characters");
+}
+
 async fn node_onboarding_handler(
     headers: HeaderMap,
     State(app): State<AppState>,
@@ -3114,8 +3141,13 @@ async fn node_onboarding_handler(
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "<CONTROL_TOKEN>".to_string());
     let install_command = format!(
-        "wirenet-node setup --gateway {gw_ip}:51820 --gateway-key \"{gw_pub}\" --virtual-ip {} --node-id {} --name \"{}\" --token \"{ctrl_tok}\"",
-        node.tunnel_ip, node.id, node.name
+        "WIRENET_CONTROL_TOKEN={} wirenet-node setup --gateway {} --gateway-key {} --virtual-ip {} --node-id {} --node-name {}",
+        shell_single_quote(&ctrl_tok),
+        shell_single_quote(&format!("{gw_ip}:51820")),
+        shell_single_quote(&gw_pub),
+        shell_single_quote(&node.tunnel_ip),
+        shell_single_quote(&node.id),
+        shell_single_quote(&node.name),
     );
     Ok(Json(
         serde_json::json!({ "install_command": install_command }),
@@ -4326,15 +4358,16 @@ pub fn resolve_console_command(raw: &str) -> Result<ConsoleAction> {
         ["wirenet", "controller", "show"] => {
             Ok(ConsoleAction::Wirenet(vec!["controller".into(), "show".into()]))
         }
-        ["wirenet", "ping", host] => Ok(ConsoleAction::Wirenet(vec![
-            "ping".into(),
-            (*host).to_string(),
-        ])),
+        ["wirenet", "ping", host] => {
+            let clean_host = validate_probe_host(host)?;
+            Ok(ConsoleAction::Wirenet(vec!["ping".into(), clean_host]))
+        }
         ["wirenet", "ping", host, port] => {
+            let clean_host = validate_probe_host(host)?;
             let _: u16 = port.parse().context("invalid port")?;
             Ok(ConsoleAction::Wirenet(vec![
                 "ping".into(),
-                (*host).to_string(),
+                clean_host,
                 (*port).to_string(),
             ]))
         }
@@ -4880,11 +4913,25 @@ async fn minecraft_status_handler(
     Query(query): Query<McStatusQuery>,
 ) -> ApiResult<Json<crate::protocol::minecraft::MinecraftStatus>> {
     authorize_request(&headers, &app, false).await?;
-    let mut host = query.host.unwrap_or_else(|| "127.0.0.1".to_string());
+    let mut host = validate_probe_host(query.host.as_deref().unwrap_or("127.0.0.1"))
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
     let mut port = query.port.unwrap_or(25565);
     let mut proto = query.proto;
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    let mut allowed_target = is_loopback || list_wan_ipv4s(None).iter().any(|ip| ip == &host);
     // Resolve local Gateway public mapping probes to the active node tunnel IP (Linux OUTPUT bypasses prerouting DNAT).
     if let Ok(st) = app.store.state() {
+        if st
+            .nodes
+            .iter()
+            .any(|n| n.tunnel_ip == host)
+            || st
+                .mappings
+                .iter()
+                .any(|m| m.public_ip == host)
+        {
+            allowed_target = true;
+        }
         if let Some(m) = st
             .mappings
             .iter()
@@ -4910,6 +4957,12 @@ async fn minecraft_status_handler(
                 }
             }
         }
+    }
+    if !allowed_target {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "probe host must be loopback, a gateway IP, or a configured node/mapping IP".into(),
+        ));
     }
     Ok(Json(
         cached_mc_probe(&app, &host, port, proto.as_deref()).await,
@@ -6633,5 +6686,24 @@ mod tests {
         assert!(cfg.contains("proxy_pass http://127.0.0.1:8080;"));
         assert!(cfg.contains("CF-Connecting-IP $http_cf_connecting_ip;"));
         assert!(cfg.contains("proxy_buffering off;"));
+    }
+
+    #[test]
+    fn extract_host_only_ignores_xfh_unless_behind_proxy() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "203.0.113.10:8080".parse().unwrap());
+        h.insert("x-forwarded-host", "dash.example.com".parse().unwrap());
+        assert_eq!(extract_host_only(&h, false), "203.0.113.10");
+        assert_eq!(extract_host_only(&h, true), "dash.example.com");
+    }
+
+    #[test]
+    fn shell_single_quote_and_probe_host_block_injection() {
+        assert_eq!(
+            shell_single_quote("n1\"; id; $(whoami) 'x'"),
+            "'n1\"; id; $(whoami) '\\''x'\\'''"
+        );
+        assert!(resolve_console_command("wirenet ping --help").is_err());
+        assert!(resolve_console_command("wirenet ping 127.0.0.1 25565").is_ok());
     }
 }

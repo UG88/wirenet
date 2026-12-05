@@ -19,6 +19,10 @@ USE_MUSL="0"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --local-dir)
+      if [[ $# -lt 2 ]]; then
+        echo -e "${RED}[-] Error: $1 requires a value.${NC}" >&2
+        exit 1
+      fi
       LOCAL_DIR="$2"
       shift 2
       ;;

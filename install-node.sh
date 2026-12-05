@@ -22,15 +22,22 @@ NODE_ID="node-1"
 CONTROL_TOKEN=""
 LOCAL_DIR=""
 
+require_arg() {
+  if [[ "$1" -lt 2 ]]; then
+    echo -e "${RED}[-] Error: $2 requires a value.${NC}" >&2
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --gateway) GATEWAY="$2"; shift 2 ;;
-    --gateway-key|-k) GATEWAY_KEY="$2"; shift 2 ;;
-    --virtual-ip) VIRTUAL_IP="$2"; shift 2 ;;
-    --gateway-tunnel-ip) GATEWAY_TUNNEL_IP="$2"; shift 2 ;;
-    --node-id) NODE_ID="$2"; shift 2 ;;
-    --token) CONTROL_TOKEN="$2"; shift 2 ;;
-    --local-dir) LOCAL_DIR="$2"; shift 2 ;;
+    --gateway) require_arg $# "$1"; GATEWAY="$2"; shift 2 ;;
+    --gateway-key|-k) require_arg $# "$1"; GATEWAY_KEY="$2"; shift 2 ;;
+    --virtual-ip) require_arg $# "$1"; VIRTUAL_IP="$2"; shift 2 ;;
+    --gateway-tunnel-ip) require_arg $# "$1"; GATEWAY_TUNNEL_IP="$2"; shift 2 ;;
+    --node-id) require_arg $# "$1"; NODE_ID="$2"; shift 2 ;;
+    --token) require_arg $# "$1"; CONTROL_TOKEN="$2"; shift 2 ;;
+    --local-dir) require_arg $# "$1"; LOCAL_DIR="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -134,17 +141,12 @@ echo -e "${GREEN}${BOLD}[✓] wirenet-node installed on ${OS_PRETTY}${NC}"
 
 if [[ -n "$GATEWAY" && -n "$GATEWAY_KEY" ]]; then
   echo -e "${YELLOW}[+] Configuring node against Gateway: ${GATEWAY}${NC}"
-  TOKEN_ARG=()
-  if [[ -n "$CONTROL_TOKEN" ]]; then
-    TOKEN_ARG=(--token "$CONTROL_TOKEN")
-  fi
-  /usr/local/bin/wirenet-node setup \
+  WIRENET_CONTROL_TOKEN="$CONTROL_TOKEN" /usr/local/bin/wirenet-node setup \
     --gateway "$GATEWAY" \
     --gateway-key "$GATEWAY_KEY" \
     --virtual-ip "$VIRTUAL_IP" \
     --gateway-tunnel-ip "$GATEWAY_TUNNEL_IP" \
-    --node-id "$NODE_ID" \
-    "${TOKEN_ARG[@]}"
+    --node-id "$NODE_ID"
   /usr/local/bin/wirenet-node install-service
 else
   /usr/local/bin/wirenet-node --help

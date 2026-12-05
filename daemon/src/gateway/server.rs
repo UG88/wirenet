@@ -290,167 +290,235 @@ impl GatewayServer {
             .with_context(|| format!("binding control plane listener on {addr}"))?;
 
         info!("[Control Plane] Listening for Node Agents on {addr}");
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(256));
 
         loop {
             let (socket, peer_addr) = listener.accept().await?;
+            let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                warn!("[Control Plane] Connection limit reached; dropping {peer_addr}");
+                continue;
+            };
             let _ = socket.set_nodelay(true);
             let store = store.clone();
             let expected_token = expected_token.clone();
 
             tokio::spawn(async move {
-                let mut framed = Framed::new(socket, WireNetCodec::new());
-                let mut registered_node: Option<(String, String)> = None;
-                let mut last_ports_by_node: HashMap<String, String> = HashMap::new();
-                let mut cmd_tick = tokio::time::interval(Duration::from_millis(250));
+                let _permit = permit;
+                handle_control_connection(socket, peer_addr, store, expected_token).await;
+            });
+        }
+    }
+}
 
-                loop {
-                    tokio::select! {
-                        _ = cmd_tick.tick() => {
-                            if let Some((ref auth_id, _)) = registered_node {
-                                if let Ok(cmds) = store.claim_pending_node_commands(auth_id) {
-                                    for (request_id, action) in cmds {
-                                        if matches!(
-                                            action,
-                                            crate::protocol::NodeRemoteAction::Reconcile
-                                        ) {
-                                            let assigned =
-                                                assigned_mappings_for_node(&store, auth_id);
-                                            let _ = framed
-                                                .send(Message::HeartbeatAck {
-                                                    timestamp_ms: 0,
-                                                    assigned_mappings: assigned,
-                                                    wg_mtu: store.get_wg_mtu(),
-                                                    agent_config: None,
-                                                })
-                                                .await;
-                                        }
-                                        if framed.send(Message::NodeCommand { request_id: request_id.clone(), action }).await.is_err() {
-                                            let _ = store.complete_node_command(&request_id, false, "node stream disconnected during send");
-                                            break;
-                                        }
-                                    }
-                                }
+const CONTROL_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn verify_node_registration(
+    store: &Store,
+    node_id: &str,
+    virtual_ip: &str,
+    peer_ip: std::net::IpAddr,
+) -> std::result::Result<(), &'static str> {
+    let Ok(state) = store.state() else {
+        return Err("controller state unavailable");
+    };
+    let Some(node) = state.nodes.iter().find(|n| n.id == node_id) else {
+        return Err("unknown node_id");
+    };
+    if node.status.eq_ignore_ascii_case("disabled") {
+        return Err("node is disabled");
+    }
+    if node.tunnel_ip != virtual_ip {
+        return Err("virtual_ip mismatch");
+    }
+    if !peer_ip.is_loopback() && peer_ip.to_string() != node.tunnel_ip {
+        return Err("peer IP mismatch");
+    }
+    Ok(())
+}
+
+async fn handle_control_connection(
+    socket: tokio::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
+    store: Store,
+    expected_token: String,
+) {
+    let mut framed = Framed::new(socket, WireNetCodec::new());
+    let mut registered_node: Option<(String, String)> = None;
+    let mut last_ports_by_node: HashMap<String, String> = HashMap::new();
+    let mut cmd_tick = tokio::time::interval(Duration::from_millis(250));
+    let auth_deadline = tokio::time::sleep(CONTROL_AUTH_TIMEOUT);
+    tokio::pin!(auth_deadline);
+    let mut last_rx = tokio::time::Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = &mut auth_deadline, if registered_node.is_none() => {
+                warn!("[Control Plane] Auth timeout from {peer_addr}");
+                break;
+            }
+            _ = cmd_tick.tick(), if registered_node.is_some() => {
+                if let Some((ref auth_id, _)) = registered_node {
+                    if last_rx.elapsed() > CONTROL_IDLE_TIMEOUT {
+                        warn!("[Control Plane] Idle timeout for {auth_id} ({peer_addr})");
+                        break;
+                    }
+                    if let Ok(cmds) = store.claim_pending_node_commands(auth_id) {
+                        for (request_id, action) in cmds {
+                            if matches!(
+                                action,
+                                crate::protocol::NodeRemoteAction::Reconcile
+                            ) {
+                                let assigned = assigned_mappings_for_node(&store, auth_id);
+                                let _ = framed
+                                    .send(Message::HeartbeatAck {
+                                        timestamp_ms: 0,
+                                        assigned_mappings: assigned,
+                                        wg_mtu: store.get_wg_mtu(),
+                                        agent_config: None,
+                                    })
+                                    .await;
                             }
-                        }
-                        msg_opt = framed.next() => {
-                            let Some(msg_res) = msg_opt else { break; };
-                            match msg_res {
-                                Ok(Message::NodeRegister {
-                                    node_id,
-                                    node_name,
-                                    virtual_ip,
-                                    auth_token,
-                                }) => {
-                                    let valid: bool = auth_token
-                                        .as_bytes()
-                                        .ct_eq(expected_token.as_bytes())
-                                        .into();
-                                    if !valid {
-                                        warn!("[Control Plane] Rejected unauthorized node {node_id} ({peer_addr})");
-                                        let _ = framed
-                                            .send(Message::RegisterAck {
-                                                success: false,
-                                                gateway_version: env!("CARGO_PKG_VERSION").to_string(),
-                                                assigned_mappings: Vec::new(),
-                                                error: Some("invalid control token".to_string()),
-                                                wg_mtu: None,
-                                                agent_config: None,
-                                            })
-                                            .await;
-                                        break;
-                                    }
-
-                                    info!("[Control Plane] Node authenticated: {node_id} ({node_name}) @ {virtual_ip}");
-                                    let _ = store.mark_node_online(&node_id, &virtual_ip);
-                                    registered_node = Some((node_id.clone(), virtual_ip));
-                                    let assigned = assigned_mappings_for_node(&store, &node_id);
-
-                                    let _ = framed
-                                        .send(Message::RegisterAck {
-                                            success: true,
-                                            gateway_version: env!("CARGO_PKG_VERSION").to_string(),
-                                            assigned_mappings: assigned,
-                                            error: None,
-                                            wg_mtu: store.get_wg_mtu(),
-                                            agent_config: node_agent_cfg_for(&store, &node_id),
-                                        })
-                                        .await;
-                                }
-                                Ok(Message::PortSync {
-                                    node_id,
-                                    virtual_ip,
-                                    ports,
-                                }) => {
-                                    if registered_node.as_ref().map(|(id, _)| id) != Some(&node_id) {
-                                        warn!("[Control Plane] Unauthenticated PortSync from {peer_addr}");
-                                        break;
-                                    }
-                                    let _ = store.record_node_heartbeat(&node_id, &virtual_ip, &ports);
-                                    let summary = format!("{} ports", ports.len());
-                                    if last_ports_by_node.get(&node_id) != Some(&summary) {
-                                        info!("[Control Plane] Node {node_id} reported {summary}");
-                                        last_ports_by_node.insert(node_id, summary);
-                                    }
-                                }
-                                Ok(Message::Heartbeat {
-                                    node_id,
-                                    timestamp_ms,
-                                    metrics,
-                                    ..
-                                }) => {
-                                    let Some((auth_id, vip)) = &registered_node else {
-                                        break;
-                                    };
-                                    if auth_id != &node_id {
-                                        break;
-                                    }
-                                    let prev_ports = store
-                                        .state()
-                                        .ok()
-                                        .and_then(|s| {
-                                            s.node_heartbeats
-                                                .into_iter()
-                                                .find(|h| h.node_id == node_id)
-                                                .map(|h| h.reported_ports)
-                                        })
-                                        .unwrap_or_default();
-                                    let _ = store.record_node_heartbeat_with_metrics(
-                                        &node_id,
-                                        vip,
-                                        &prev_ports,
-                                        metrics.as_ref(),
-                                    );
-                                    let assigned = assigned_mappings_for_node(&store, &node_id);
-                                    let _ = framed
-                                        .send(Message::HeartbeatAck {
-                                            timestamp_ms,
-                                            assigned_mappings: assigned,
-                                            wg_mtu: store.get_wg_mtu(),
-                                            agent_config: node_agent_cfg_for(&store, &node_id),
-                                        })
-                                        .await;
-                                }
-                                Ok(Message::NodeCommandResult {
-                                    request_id,
-                                    node_id,
-                                    success,
-                                    output,
-                                }) => {
-                                    if registered_node.as_ref().map(|(id, _)| id) != Some(&node_id) {
-                                        continue;
-                                    }
-                                    let _ = store.complete_node_command(&request_id, success, &output);
-                                }
-                                Ok(_) => {}
-                                Err(e) => {
-                                    warn!("[Control Plane] Stream error from {peer_addr}: {e:#}");
-                                    break;
-                                }
+                            if framed.send(Message::NodeCommand { request_id: request_id.clone(), action }).await.is_err() {
+                                let _ = store.complete_node_command(&request_id, false, "node stream disconnected during send");
+                                return;
                             }
                         }
                     }
                 }
-            });
+            }
+            msg_opt = framed.next() => {
+                let Some(msg_res) = msg_opt else { break; };
+                last_rx = tokio::time::Instant::now();
+                match msg_res {
+                    Ok(Message::NodeRegister {
+                        node_id,
+                        node_name,
+                        virtual_ip,
+                        auth_token,
+                    }) => {
+                        let valid: bool = auth_token
+                            .as_bytes()
+                            .ct_eq(expected_token.as_bytes())
+                            .into();
+                        if !valid {
+                            warn!("[Control Plane] Rejected unauthorized node {node_id} ({peer_addr})");
+                            let _ = framed
+                                .send(Message::RegisterAck {
+                                    success: false,
+                                    gateway_version: env!("CARGO_PKG_VERSION").to_string(),
+                                    assigned_mappings: Vec::new(),
+                                    error: Some("invalid control token".to_string()),
+                                    wg_mtu: None,
+                                    agent_config: None,
+                                })
+                                .await;
+                            break;
+                        }
+                        if let Err(reason) = verify_node_registration(&store, &node_id, &virtual_ip, peer_addr.ip()) {
+                            warn!("[Control Plane] Rejected node {node_id} ({peer_addr}): {reason}");
+                            let _ = framed
+                                .send(Message::RegisterAck {
+                                    success: false,
+                                    gateway_version: env!("CARGO_PKG_VERSION").to_string(),
+                                    assigned_mappings: Vec::new(),
+                                    error: Some(reason.to_string()),
+                                    wg_mtu: None,
+                                    agent_config: None,
+                                })
+                                .await;
+                            break;
+                        }
+
+                        info!("[Control Plane] Node authenticated: {node_id} ({node_name}) @ {virtual_ip}");
+                        let _ = store.mark_node_online(&node_id, &virtual_ip);
+                        registered_node = Some((node_id.clone(), virtual_ip));
+                        let assigned = assigned_mappings_for_node(&store, &node_id);
+
+                        let _ = framed
+                            .send(Message::RegisterAck {
+                                success: true,
+                                gateway_version: env!("CARGO_PKG_VERSION").to_string(),
+                                assigned_mappings: assigned,
+                                error: None,
+                                wg_mtu: store.get_wg_mtu(),
+                                agent_config: node_agent_cfg_for(&store, &node_id),
+                            })
+                            .await;
+                    }
+                    Ok(Message::PortSync {
+                        node_id,
+                        virtual_ip,
+                        ports,
+                    }) => {
+                        if registered_node.as_ref() != Some(&(node_id.clone(), virtual_ip.clone())) {
+                            warn!("[Control Plane] Unauthenticated PortSync from {peer_addr}");
+                            break;
+                        }
+                        let _ = store.record_node_heartbeat(&node_id, &virtual_ip, &ports);
+                        let summary = format!("{} ports", ports.len());
+                        if last_ports_by_node.get(&node_id) != Some(&summary) {
+                            info!("[Control Plane] Node {node_id} reported {summary}");
+                            last_ports_by_node.insert(node_id, summary);
+                        }
+                    }
+                    Ok(Message::Heartbeat {
+                        node_id,
+                        timestamp_ms,
+                        metrics,
+                        ..
+                    }) => {
+                        let Some((auth_id, vip)) = &registered_node else {
+                            break;
+                        };
+                        if auth_id != &node_id {
+                            break;
+                        }
+                        let prev_ports = store
+                            .state()
+                            .ok()
+                            .and_then(|s| {
+                                s.node_heartbeats
+                                    .into_iter()
+                                    .find(|h| h.node_id == node_id)
+                                    .map(|h| h.reported_ports)
+                            })
+                            .unwrap_or_default();
+                        let _ = store.record_node_heartbeat_with_metrics(
+                            &node_id,
+                            vip,
+                            &prev_ports,
+                            metrics.as_ref(),
+                        );
+                        let assigned = assigned_mappings_for_node(&store, &node_id);
+                        let _ = framed
+                            .send(Message::HeartbeatAck {
+                                timestamp_ms,
+                                assigned_mappings: assigned,
+                                wg_mtu: store.get_wg_mtu(),
+                                agent_config: node_agent_cfg_for(&store, &node_id),
+                            })
+                            .await;
+                    }
+                    Ok(Message::NodeCommandResult {
+                        request_id,
+                        node_id,
+                        success,
+                        output,
+                    }) => {
+                        if registered_node.as_ref().map(|(id, _)| id) != Some(&node_id) {
+                            warn!("[Control Plane] Unauthenticated NodeCommandResult from {peer_addr}");
+                            break;
+                        }
+                        let _ = store.complete_node_command(&request_id, success, &output);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!("[Control Plane] Stream error from {peer_addr}: {e:#}");
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -474,4 +542,100 @@ fn assigned_mappings_for_node(store: &Store, node_id: &str) -> Vec<AssignedMappi
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::NodeInput;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_store() -> Store {
+        let dir = std::env::temp_dir().join(format!("wirenet_gw_test_{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("state.db")).unwrap();
+        store
+            .add_node(
+                NodeInput {
+                    id: "node-1".into(),
+                    name: "Node 1".into(),
+                    public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                    tunnel_ip: "10.200.0.2".into(),
+                },
+                "test",
+            )
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn verify_node_registration_blocks_impersonation() {
+        let store = test_store();
+        // Matching node_id, virtual_ip, and tunnel peer_ip succeeds
+        assert!(verify_node_registration(
+            &store,
+            "node-1",
+            "10.200.0.2",
+            IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2))
+        )
+        .is_ok());
+        // Loopback peer_ip allowed for local tests when node_id + virtual_ip match
+        assert!(verify_node_registration(
+            &store,
+            "node-1",
+            "10.200.0.2",
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        )
+        .is_ok());
+        // Unknown node_id rejected
+        assert!(verify_node_registration(
+            &store,
+            "node-unknown",
+            "10.200.0.2",
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        )
+        .is_err());
+        // Mismatched virtual_ip rejected
+        assert!(verify_node_registration(
+            &store,
+            "node-1",
+            "10.200.0.99",
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        )
+        .is_err());
+        // Spoofed non-loopback peer_ip rejected
+        assert!(verify_node_registration(
+            &store,
+            "node-1",
+            "10.200.0.2",
+            IpAddr::V4(Ipv4Addr::new(10, 200, 0, 99))
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn control_connection_rejects_unauth_command_result_and_impersonation() {
+        let store = test_store();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store_srv = store.clone();
+        tokio::spawn(async move {
+            let (sock, peer) = listener.accept().await.unwrap();
+            handle_control_connection(sock, peer, store_srv, "secret-control-token".into()).await;
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut framed = Framed::new(stream, WireNetCodec::new());
+        // Unauthenticated NodeCommandResult must close the connection
+        framed
+            .send(Message::NodeCommandResult {
+                request_id: "req-1".into(),
+                node_id: "node-1".into(),
+                success: true,
+                output: "pwned".into(),
+            })
+            .await
+            .unwrap();
+        assert!(framed.next().await.is_none());
+    }
 }

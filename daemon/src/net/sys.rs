@@ -214,17 +214,43 @@ pub fn detect_role(
 
 pub fn write_secret_file(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating directory {}", parent.display()))?;
+        }
     }
-    std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting 0600 permissions on {}", path.display()))?;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("secret");
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", random_hex(8)));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("creating temp secret file {}", tmp_path.display()))?;
+        if let Err(e) = f.write_all(contents.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| format!("writing {}", tmp_path.display()));
+        }
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| format!("renaming {} to {}", tmp_path.display(), path.display()));
+        }
+        return Ok(());
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
 }
 
 pub fn load_token(path: &Path) -> Result<String> {
@@ -905,5 +931,25 @@ mod tests {
             resolve_gateway_ingress_ip("198.51.100.10", &addrs, None),
             "198.51.100.10"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_secret_file_permissions_and_no_symlink_follow() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("wirenet_sec_test_{}", random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "original").unwrap();
+        let secret_link = dir.join("secret.token");
+        std::os::unix::fs::symlink(&victim, &secret_link).unwrap();
+
+        write_secret_file(&secret_link, "top-secret").unwrap();
+        // Victim file must not be overwritten through the symlink
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&secret_link).unwrap(), "top-secret");
+        let mode = std::fs::metadata(&secret_link).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

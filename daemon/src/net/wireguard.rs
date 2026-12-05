@@ -66,8 +66,21 @@ impl WireGuardInterface {
                 bail!("WireGuard MTU must be between 1280 and 1500 (got {mtu})");
             }
         }
+        if let Some(table) = &self.table {
+            if table.is_empty()
+                || table.len() > 32
+                || !table
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                bail!("invalid WireGuard Table value: {table:?}");
+            }
+        }
         for peer in &self.peers {
             validate_wg_key(&peer.public_key)?;
+            if let Some(ep) = &peer.endpoint {
+                validate_wg_endpoint(ep)?;
+            }
             for cidr in &peer.allowed_ips {
                 validate_ipv4_cidr(cidr)?;
             }
@@ -131,10 +144,14 @@ impl WireGuardInterface {
         self.validate()?;
         self.write_config(conf_path)?;
 
-        let tmp_wg_conf = std::env::temp_dir().join(format!(
-            "wirenet_wg_{}_{}.conf",
+        let tmp_parent = conf_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/etc/wireguard"));
+        let tmp_wg_conf = tmp_parent.join(format!(
+            ".wirenet_wg_{}_{}.conf",
             self.name,
-            rand::random::<u32>()
+            crate::net::sys::random_hex(8)
         ));
         write_secret_file(&tmp_wg_conf, &self.render_wg_setconf())?;
         let tmp_str = tmp_wg_conf.to_string_lossy().to_string();
@@ -293,4 +310,65 @@ mod tests {
         assert!(!conf.contains("ListenPort ="));
         assert!(iface.validate().is_ok());
     }
+
+    #[test]
+    fn test_rejects_ini_injection_in_table_and_endpoint() {
+        let mut bad_table = WireGuardInterface::new(
+            "wg0",
+            "bm9kZXByaXZhdGVrZXkxMjM0NTY3ODkwMTIzNDU2Nzg=",
+            51820,
+            "10.200.0.2/32",
+        )
+        .with_table("off\nPostUp = id");
+        assert!(bad_table.validate().is_err());
+
+        bad_table.table = Some("off".into());
+        bad_table.add_peer(WireGuardPeer {
+            public_key: "Z2F0ZXdheXB1YmtleTEyMzQ1Njc4OTAxMjM0NTY3ODk=".to_string(),
+            endpoint: Some("198.51.100.1:51820\nPostUp = id".to_string()),
+            allowed_ips: vec!["0.0.0.0/0".to_string()],
+            persistent_keepalive: Some(25),
+        });
+        assert!(bad_table.validate().is_err());
+    }
+}
+
+fn validate_wg_endpoint(ep: &str) -> Result<()> {
+    let trimmed = ep.trim();
+    if trimmed.is_empty()
+        || trimmed != ep
+        || trimmed.starts_with('-')
+        || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        bail!("invalid WireGuard endpoint: {ep:?}");
+    }
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (h, p) = rest
+            .split_once("]:")
+            .with_context(|| format!("invalid IPv6 WireGuard endpoint: {ep:?}"))?;
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            bail!("invalid IPv6 host in WireGuard endpoint: {ep:?}");
+        }
+        (h, p)
+    } else {
+        let (h, p) = trimmed
+            .rsplit_once(':')
+            .with_context(|| format!("WireGuard endpoint must be host:port: {ep:?}"))?;
+        if h.is_empty()
+            || h.starts_with('-')
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            bail!("invalid host in WireGuard endpoint: {ep:?}");
+        }
+        (h, p)
+    };
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid port in WireGuard endpoint: {ep:?}"))?;
+    if port == 0 || host.is_empty() {
+        bail!("invalid WireGuard endpoint: {ep:?}");
+    }
+    Ok(())
 }

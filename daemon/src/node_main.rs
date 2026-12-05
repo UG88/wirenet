@@ -35,7 +35,7 @@ enum Commands {
         node_id: String,
         #[arg(long, default_value = "Pterodactyl Node 1")]
         node_name: String,
-        #[arg(long)]
+        #[arg(long, env = "WIRENET_CONTROL_TOKEN")]
         token: Option<String>,
     },
     /// Run continuous Docker container discovery, nftables reconciliation & gateway heartbeat
@@ -52,7 +52,7 @@ enum Commands {
         gateway_tunnel_ip: Option<String>,
         #[arg(long, default_value = "/var/run/docker.sock")]
         docker_sock: PathBuf,
-        #[arg(long)]
+        #[arg(long, env = "WIRENET_CONTROL_TOKEN")]
         token: Option<String>,
         #[arg(long, default_value = DEFAULT_CONTROL_TOKEN_PATH)]
         token_file: PathBuf,

@@ -36,9 +36,21 @@ impl UpdateManager {
         println!(" WireNet Safe Self-Updater");
         println!("==========================================================");
 
-        let tmp_dir =
-            std::env::temp_dir().join(format!("wirenet_update_{}", rand::random::<u32>()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wirenet_update_{}",
+            crate::net::sys::random_hex(12)
+        ));
+        {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(&tmp_dir)
+                .with_context(|| format!("creating private update dir {}", tmp_dir.display()))?;
+        }
 
         println!("[1/4] Cloning upstream source...");
         let clone_out = Command::new(resolve_bin("git"))
